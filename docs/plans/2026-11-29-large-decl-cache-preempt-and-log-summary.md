@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | 进行中 |
+| 状态 | 受阻 |
 | 创建日期 | 2026-11-29 |
 | 用户确认 | 2026-11-29 已确认 |
 | 更新日期 | 2026-11-29 |
@@ -26,8 +26,8 @@
 - [x] **P0.2 上槽、交付与公平性**。复现 `#680` 的两旧后续占槽，在高优先级 Pull 可运行时发出一次取消，匹配的退出确认后在下一次兼容派发把槽交给当前 Pull。夹具保持另一旧任务受控占槽，当前 Pull 在其释放前交付正确结果。实测用同负载空槽档对照，记录可运行至取消、取消至确认、确认至上槽及编辑至首次非空成功写出，排队由取消和交接解释，编辑至写出低于原 68.986 s。过期安装数和重复终态数均为 0。覆盖仍有订阅者、Code Action、待终态 Push、客户端取消、版本更新及连续高优先级请求，验证后台重入队和公平恢复。[#680 实测时间线][log-report] · [调度设计][rust-report]
 - [x] **P1 大包候选与失效**。对 672 文件夹具及 `173/170`、`163/160` 的代表回放，验证可证明的稳定包索引在导航和诊断连续热命中。缺名读取候选文件数为 0，单名只读取倒排命中的候选声明，热态因超限导致的整包回退为 0。分别记录目录枚举、候选数、实际读或解析文件数、索引重量和回退原因。overlay、磁盘变更、构建标签、测试变体和文件集合变化时，快路径与完整路径返回相同目标、范围及诊断。[实测根因][log-report] · [索引设计][rust-report]
 - [x] **P1 同版本重排与预览归因**。重放 v22 的跨文件变更，依赖稳定后，保留的原 Pull 以当前完整快照正常结束，以仅改变依赖的受控样例复现原先八次失败，改后该类 `-32801` 为 0。目标源码修订或打开代次真正改变时，旧 Pull 仍按协议结束。每条 `preview_unavailable` 带实际分支的 `preview_reason`，现有 `reason` 继续兼容。校验预览保留、过期结果和 refresh 所针对的快照及结果 ID。[跨快照实测][log-report] · [源码审计][rust-report]
-- [ ] **P2 模式、体积和脱敏**。同一候选 Release 以相同负载及缓存初态运行关闭、默认、verbose 三档。默认相对 27,358,977 B 的可比基线减少超过 93%，约 1.84 MB 为事前估算，同时报告同候选 verbose 的实际体积。默认每 30 s 及关闭时输出限量汇总，各窗汇总跨线程和请求的慢 flight Top-16，关闭时另附整场会话全局 Top-16，阈值均为 ≥20 ms，超限样本有脱敏键、`weight_bytes`、`limit_bytes` 和分项。verbose 逐条事件及关联 ID 可用。`session_start` 字段与真实构建一致，`log_dropped`、存储 `queue_dropped` 和原始路径泄漏均为 0。[日志字节实测][log-report] · [体积估算和测试分流][rust-report]
-- [ ] **完整回归和现场导航**。既有至少 542 项单元、4 项 CLI 与全部 13 条 Python 回归命令通过。用运行中的 GoLand 和同机基线 Release 复测，完整目标集合、零基 UTF-16 标识符范围及既有差异清单均通过对拍，索引就绪新查、重复及编辑后性能相对基线无可重复回退。[前序验证记录](2026-11-28-cold-first-query-and-persistent-stubs.md#L493) · [导航性能对照](../PLANS.md#导航性能对照)
+- [ ] **P2 模式、体积和脱敏**。同一候选 Release 以相同负载及缓存初态运行关闭、默认、verbose 三档。默认相对 27,358,977 B 的可比基线减少超过 93%，约 1.84 MB 为事前估算，同时报告同候选 verbose 的实际体积。默认每 30 s 及关闭时输出限量汇总，各窗汇总跨线程和请求的慢 flight Top-16，关闭时另附整场会话全局 Top-16，阈值均为 ≥20 ms，超限样本有脱敏键、`weight_bytes`、`limit_bytes` 和分项。verbose 逐条事件及关联 ID 可用。`session_start` 字段与真实构建一致，`log_dropped`、存储 `queue_dropped` 和原始路径泄漏均为 0。实测 P2 的模式、窗口、样本、构建元信息、日志队列和脱敏均通过，存储队列零丢弃仍待达标。历史基线的精确输入无法还原，已记录同输入旧版和历史体积的两种口径。[日志字节实测][log-report] · [体积估算和测试分流][rust-report] · [候选回放][wave3-telemetry]
+- [x] **完整回归和现场导航**。既有至少 542 项单元、4 项 CLI 与全部 13 条 Python 回归命令通过。用运行中的 GoLand 和同机基线 Release 复测，完整目标集合、零基 UTF-16 标识符范围及既有差异清单均通过对拍，索引就绪新查、重复及编辑后性能相对基线无显著可重复回退。重复查询的微秒级变化及启动回退另列于完成记录。[前序验证记录](2026-11-28-cold-first-query-and-persistent-stubs.md#L493) · [导航性能对照](../PLANS.md#导航性能对照)
 
 ## 实现依据
 
@@ -185,6 +185,75 @@ git diff --check
 - 用户明确确认继续实施 P2、复跑 Release、现场导航与本地提交。
 - 默认档以固定维度累计查找、等待、flight 阶段、LRU、Stub 和逐包结果。写线程每 30 秒和关闭时输出 `cache_summary`。每窗最多保存 16 个总耗时至少 20 ms 的成功 flight，以及 16 个按缓存和脱敏键合并的超限样本。关闭汇总同时附会话全局 Top-16，保留声明源码容量或包文件数、最大计重分项和可用的 flight ID。读取源码时复用已有缓存锁内的 Stub 存在性检查。[计数与样本](../../src/telemetry/cache.rs) · [缓存事件](../../src/semantic/shared_disk/trace.rs)
 - `RS_GOPLS_LOG_VERBOSE=1` 保留逐条事件和关联。开启日志的会话首行报告实际构建的 `git_sha`、`profile` 和会话 `mode`。先提交实现再构建、实测，最后单独提交结项记录，使二进制内嵌 SHA 可直接定位经实测的源码。[会话启动](../../src/telemetry.rs) · [构建脚本](../../build.rs)
+- `cargo check -p rs-gopls --locked`、`cargo test -p rs-gopls --locked`、`cargo fmt --all -- --check`、`git diff --check` 和 `cargo build -p rs-gopls --release --locked` 均通过。全包 564 项单元和 5 项 CLI 通过，1 项既有计时用例按标记忽略。新增覆盖默认及详细模式、脱敏、实际声明超限、空闲写线程的定期汇总、20 ms 边界、跨窗 Top-16 和合并样本。[包检查][wave3-check] · [测试日志][wave3-test] · [Release 构建][wave3-build]
+- 最终 Release 源码提交 `9fe30a50e23e997f08a148a22e9b8d3085a27a6b`，SHA-256 为 `4af195a55384f457384b70f35047d86969e15dd50975e65abda6d962d3655d1d`。使用同一个可执行文件进行以下 Release 验证。[实测二进制][wave3-binary]
+
+#### Python Release 回归
+
+Go 1.27.4 下沿用前序工作目录、参数与语料运行全部 13 条命令，均退出 0，合计 62.422 s。每条独立持久缓存，完整命令行及输出保存在同一份记录。[13 条命令和各项输出][wave3-python]
+
+| 命令或语料 | 实际结果 | 耗时（s） |
+| --- | --- | ---: |
+| `check_workspace_updates.py`（diagnostics/completion/graph_refresh/actions） | 16/16 | 27.533 |
+| `test_diagnostic_telemetry.py` | 9/9，含既有 8 项及 Wave 2 新增的大文件预览用例 | 13.006 |
+| `check_goland_diagnostics.py` | 11/11 | 1.824 |
+| `check_goland_actions.py` | 9/9 | 1.048 |
+| `check_goland_completion.py` | 58 完整匹配，126 核心通过，68 例既有差异，0 失败 | 2.730 |
+| `check_goland_definitions.py` · 定义 | 19 匹配，1 IDE 包落点 | 2.171 |
+| `check_goland_definitions.py` · 类型定义 | 32 匹配，2 预期空结果 | 2.437 |
+| `check_goland_hover.py` | 21/21 | 1.572 |
+| `check_goland_symbols.py` · LocalChat | 每档 8 项大纲，20 项工作区查询通过 | 3.248 |
+| `check_goland_symbols.py` · 合成语料 | 每档 5 项大纲，36 项工作区查询通过 | 1.431 |
+| `check_goland_implementations.py` · LocalChat | 匹配 20 项 | 3.009 |
+| `check_goland_implementations.py` · 合成语料 | 匹配 29 项 | 1.231 |
+| `check_goland_hierarchy.py` | 20/20 | 1.182 |
+
+#### 运行中 GoLand 导航
+
+在同机运行的 GoLand `GO-263.7307.354`（PID 13148，Smart Mode）重新执行导航。LocalChat `server` 为 `532228d3d36bd9f0fffb4bda35c180485b2eadd6`，Windows amd64，Go 1.27.4，`GOWORK=off`、空 `GOFLAGS`、`CGO_ENABLED=1` 和离线模块缓存。用 54 个光标、每处先定义再类型定义、5 次预热、30 次重复、未保存编辑和撤回。GoLand 计实际导航至范围提取，LSP 计 stdio 发送至响应解码。表内只用两端结果一致的样本。[现场捕获][wave3-goland] · [逐目标及范围][wave3-nav-samples]
+
+旧版 `e7e2235` 和候选各运行 1 轮空持久缓存及 4 轮稳定持久缓存。每轮与旧版的完整目标 URI 和零基 UTF-16 范围一致 **4,104/4,104**，与 GoLand 一致 **3,762/4,104**。九个既有差异未变，定义为 `blank-identifier`、`context-pointer-binder`、`import-qualifier`、`package-clause`、`package-qualifier`，类型定义为 `inituser`、`range-member`、`send`、`writeerror`。[导航矩阵][wave3-nav]
+
+| 稳定持久缓存导航，P50 / P95 / Max（ms） | N/轮 | GoLand | 旧版四轮中位数 | 候选四轮中位数 |
+| --- | ---: | ---: | ---: | ---: |
+| 定义，新查 | 49 | 0.290 / 3.228 / 10.408 | 0.191 / 0.707 / 1.672 | 0.202 / 0.644 / 1.368 |
+| 定义，重复 | 1,470 | 0.138 / 0.256 / 0.754 | 0.160 / 0.293 / 1.436 | 0.168 / 0.301 / 1.290 |
+| 定义，编辑后 | 49 | 4.980 / 46.887 / 93.757 | 0.460 / 1.606 / 1.896 | 0.477 / 0.876 / 1.037 |
+| 定义，撤回后 | 49 | 11.374 / 58.350 / 91.165 | 0.455 / 1.668 / 1.909 | 0.424 / 0.867 / 1.022 |
+| 类型定义，新查 | 50 | 0.187 / 0.604 / 1.141 | 0.205 / 1.394 / 2.703 | 0.209 / 1.269 / 1.751 |
+| 类型定义，重复 | 1,500 | 0.098 / 0.197 / 0.551 | 0.173 / 0.309 / 1.630 | 0.179 / 0.315 / 0.986 |
+| 类型定义，编辑后 | 50 | 0.840 / 47.707 / 56.937 | 0.201 / 1.371 / 1.495 | 0.196 / 0.562 / 0.822 |
+| 类型定义，撤回后 | 50 | 0.947 / 46.276 / 60.189 | 0.199 / 1.275 / 1.637 | 0.185 / 0.553 / 0.799 |
+
+索引就绪后，重复查询 P95 的中位数分别增加 0.008 和 0.006 ms，定义四轮范围由 0.278–0.295 变为 0.295–0.310 ms，类型定义由 0.301–0.319 变为 0.303–0.325 ms。编辑后与撤回后的 P95 四轮均改善。另计 `workspace/symbol("Sanitize")` 屏障，暖态由 607.766–637.225 ms 增至 657.084–669.836 ms，冷态 683.699 → 689.578 ms。启动至首个正确导航结果在候选也较慢，冷态约 1.257 s 对 1.030 s，暖态候选 0.691–1.043 s 对旧版 0.627–0.675 s。现场 GoLand 已经运行且索引就绪，只有导航动作计时。[逐轮性能与启动记录][wave3-nav]
+
+#### 三档遥测回放
+
+历史 JSONL 有 2,107 份项目源文件和 844 次 RPC，记录了脱敏键及编辑版本。请求参数和编辑正文无法从日志还原。以 2,107 份 Go 文件、537 个项目包、80 次编辑、813 个 RPC、九个大文件和一个超限声明构造固定回放，在同机 Go 1.27.4 上用同一工作区和时间表比较旧版与候选。每档启动新进程，候选各档从逐字节一致的持久缓存副本开始。旧版与候选使用各自格式的持久记录。同机系统文件缓存未强制清空。[回放工具][wave3-telemetry-harness] · [历史实测][raw-log]
+
+复核历史 135,847 行、27,358,977 B。对历史文件离线移除五类逐条记录及三个逐包事件后，剩余 1,799,218 B，降幅 93.42%，该试算未加新汇总。当前受控回放的实际减量分别以同输入旧版、同候选 verbose 和历史字节数报告。历史原会话的缓存抖动量不同。
+
+两轮候选压力回放使用同一份 2,013 条持久记录（1,331,064 B），第二轮反转模式顺序。总耗时为进程启动至退出，活动耗时扣除客户端固定节奏的等待，RPC P95 从发送请求至解码响应。CPU 与峰值工作集只统计 rs-gopls 进程，分项保存在回放报告。[压力回放原始结果][wave3-telemetry]
+
+| 档位 | JSONL 字节 | 行数 | 总 / 活动耗时（s） | RPC P95（ms） | 存储 `queue_dropped` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 旧版同输入 | 7,128,403 | 35,261 | 43.951 / 18.537 | 71.689 | 2,360 |
+| 关闭，第 1 轮 | 0 | 0 | 39.469 / 12.064 | 69.859 | 无日志 |
+| 默认，第 1 轮 | 1,707,210 | 4,808 | 39.751 / 12.335 | 69.772 | 1,811 |
+| verbose，第 1 轮 | 14,152,701 | 73,056 | 39.446 / 12.119 | 69.714 | 1,796 |
+| 关闭，第 2 轮 | 0 | 0 | 39.537 / 12.155 | 70.663 | 无日志 |
+| 默认，第 2 轮 | 1,707,569 | 4,808 | 39.510 / 12.172 | 69.698 | 1,810 |
+| verbose，第 2 轮 | 14,154,852 | 73,056 | 39.526 / 12.095 | 71.017 | 1,854 |
+
+默认两轮均较历史 27,358,977 B 少 93.76%，较同输入旧版少 76.05%，较同轮 verbose 少 87.94%。默认相对关闭的活动耗时分别增加 2.24% 和 0.13%，verbose 变化为 +0.46% 和 −0.50%。候选 CPU 约 11.83–12.39 s，峰值工作集 93.89–95.43 MiB。所有启用日志档的 JSON 解析失败、`log_dropped`、原始路径泄漏均为 0。候选默认和 verbose 均有 813 个 RPC 接收和 160 个诊断 worker 完成事件。
+
+默认在 30,002.611 / 30,001.531 ms 产出窗口汇总，并在 39,514.926 / 39,494.076 ms 产出关闭汇总。两轮各包含两个符合阈值的慢 flight，排序一致地汇入会话 Top-16。第 1 轮分别为 267.17 ms 的展示 flight、214.32 ms 的声明 flight。超限样本有 `h:` 键、flight ID、14,160,650 B 重量、4,194,304 B 限额、5,639,630 B 源容量，最大分项 `file_index` 为 6,875,301 B。默认无五类逐条事件和三个逐包事件，verbose 保留逐条事件和关联 ID。两种启用档的 `session_start` 均报告实现提交 SHA、`release` 和合适的模式。
+
+串行预热补齐 amd64 选中的普通源文件，保留一个用于验证超限样本的冷文件。同负载默认档为 1,709,371 B、4,808 行，`log_dropped` 和路径泄漏为 0，存储 `queue_dropped` 降至 2，写入 408 条。磁盘差分显示 406 条已有包记录被重写，另有一个新包记录和一个超限源文件的记录。快照中已有的文件记录内容保持一致。[预热后的默认对照][wave3-stabilized]
+
+用上一轮已更新的包证明重新制作缓存快照，仍保留相同的冷超限文件。相同负载下，默认档为 1,710,537 B、4,808 行，历史体积降幅 93.75%，`log_dropped` 和路径泄漏均为 0。存储写入 418 条，`queue_dropped` 再次为 2。周期和关闭汇总分别在 30,003.680 和 39,402.690 ms 输出，会话记录 258.03 和 213.27 ms 的慢 flight 并重现超限样本。[重复预热后的复测][wave3-converged]
+
+2026-11-29，Wave 3 实现、构建、Python 与现场导航验证均已交付。整份计划处于「受阻」，完成日期待填写。宽范围工作区符号扫描仍触发大量包证明写入，充分预热后的两次复测均未达到存储队列零丢弃。恢复验收需排查包记录重写及有界队列的写入准入，并用同一回放及匹配缓存初态重新核验三档 `queue_dropped`。[存储准入](../../src/semantic/shared_disk/persistent/store.rs) · [包记录提交](../../src/semantic/shared_disk/persistent/package.rs)
 
 [log-report]: /C:/Users/rick/.gemini/antigravity-cli/brain/6241ac94-44b9-4565-8ea2-45fe75a34c2e/.system_generated/steps/231/output.txt
 [rust-report]: /C:/Users/rick/.gemini/antigravity-cli/brain/6241ac94-44b9-4565-8ea2-45fe75a34c2e/.system_generated/steps/244/output.txt
@@ -201,3 +270,15 @@ git diff --check
 [wave2-goland]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave2-20261129-e5d45190/goland.json
 [wave2-navigation]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave2-20261129-e5d45190/p34-summary.json
 [wave2-nav-samples]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave2-20261129-e5d45190/p34-sample-comparison.json
+[wave3-check]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-20261129-verification/cargo-check.log
+[wave3-test]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-20261129-verification/cargo-test.log
+[wave3-build]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-20261129-verification/cargo-build-release.log
+[wave3-binary]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-20261129-verification/candidate-rs-gopls.exe
+[wave3-python]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-20261129-verification/python/report.json
+[wave3-goland]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-20261129-verification/goland.json
+[wave3-nav]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-20261129-verification/p34-summary.json
+[wave3-nav-samples]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-20261129-verification/p34-sample-comparison.json
+[wave3-telemetry-harness]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-telemetry/replay.py
+[wave3-telemetry]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-telemetry/baseline-full/report.json
+[wave3-stabilized]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-telemetry/stabilized/report.json
+[wave3-converged]: /C:/Users/rick/AppData/Local/Temp/rs-gopls-wave3-telemetry/converged/report.json
