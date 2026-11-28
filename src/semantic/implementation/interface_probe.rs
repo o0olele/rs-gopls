@@ -1,43 +1,158 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::super::source::decoded_import_path;
+use tree_sitter::{Node, Tree};
 
-pub(super) type Arity = (usize, usize, bool);
+use super::super::{
+    presentation::syntax_text,
+    source::{Source, decoded_import_path},
+};
 
-#[derive(Default)]
-pub(super) struct InterfaceSpellings {
-    pub(super) receiver_methods: Vec<ReceiverMethod>,
-    pub(super) interface_methods: Vec<ReceiverMethod>,
-    pub(super) type_names: HashSet<String>,
-    pub(super) uncertain_types: HashSet<String>,
-    pub(super) type_references: Vec<TypeReference>,
-    pub(super) has_local_types: bool,
-    pub(super) default_imports: HashSet<String>,
-    pub(super) alias_imports: HashMap<String, String>,
-    pub(super) dot_imports: HashSet<String>,
+pub(in crate::semantic) type Arity = (usize, usize, bool);
+
+#[derive(Default, Eq, PartialEq)]
+pub(in crate::semantic) struct InterfaceSpellings {
+    pub(in crate::semantic) receiver_methods: Vec<ReceiverMethod>,
+    pub(in crate::semantic) interface_methods: Vec<ReceiverMethod>,
+    pub(in crate::semantic) type_names: HashSet<String>,
+    pub(in crate::semantic) uncertain_types: HashSet<String>,
+    pub(in crate::semantic) type_references: Vec<TypeReference>,
+    pub(in crate::semantic) has_local_types: bool,
+    pub(in crate::semantic) default_imports: HashSet<String>,
+    pub(in crate::semantic) alias_imports: HashMap<String, String>,
+    pub(in crate::semantic) dot_imports: HashSet<String>,
+    pub(in crate::semantic) local_declarations: Vec<String>,
 }
 
-pub(super) struct ReceiverMethod {
-    pub(super) receiver: String,
-    pub(super) name: String,
-    pub(super) arity: Option<Arity>,
+#[derive(Eq, PartialEq)]
+pub(in crate::semantic) struct ReceiverMethod {
+    pub(in crate::semantic) receiver: String,
+    pub(in crate::semantic) name: String,
+    pub(in crate::semantic) arity: Option<Arity>,
 }
 
-pub(super) struct TypeReference {
-    pub(super) owner: String,
-    pub(super) qualifier: Option<String>,
-    pub(super) target: String,
-    pub(super) alias: bool,
+#[derive(Eq, PartialEq)]
+pub(in crate::semantic) struct TypeReference {
+    pub(in crate::semantic) owner: String,
+    pub(in crate::semantic) qualifier: Option<String>,
+    pub(in crate::semantic) target: String,
+    pub(in crate::semantic) alias: bool,
+}
+
+impl InterfaceSpellings {
+    pub(in crate::semantic) fn heap_weight(&self) -> usize {
+        fn strings(values: &HashSet<String>) -> usize {
+            values.capacity() * size_of::<String>()
+                + values.iter().map(String::capacity).sum::<usize>()
+        }
+
+        fn methods(values: &Vec<ReceiverMethod>) -> usize {
+            values.capacity() * size_of::<ReceiverMethod>()
+                + values
+                    .iter()
+                    .map(|method| method.receiver.capacity() + method.name.capacity())
+                    .sum::<usize>()
+        }
+
+        methods(&self.receiver_methods)
+            + methods(&self.interface_methods)
+            + strings(&self.type_names)
+            + strings(&self.uncertain_types)
+            + strings(&self.default_imports)
+            + strings(&self.dot_imports)
+            + self.alias_imports.capacity() * size_of::<(String, String)>()
+            + self
+                .alias_imports
+                .iter()
+                .map(|(alias, path)| alias.capacity() + path.capacity())
+                .sum::<usize>()
+            + self.type_references.capacity() * size_of::<TypeReference>()
+            + self
+                .type_references
+                .iter()
+                .map(|reference| {
+                    reference.owner.capacity()
+                        + reference.target.capacity()
+                        + reference.qualifier.as_ref().map_or(0, String::capacity)
+                })
+                .sum::<usize>()
+            + self.local_declarations.capacity() * size_of::<String>()
+            + self
+                .local_declarations
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+    }
+
+    pub(super) fn for_overlay(source: &Source) -> Option<Self> {
+        Self::overlay(&source.text, &source.tree, None)
+    }
+
+    pub(super) fn for_overlay_cancellable(
+        text: &str,
+        tree: &Tree,
+        cancelled: &AtomicBool,
+    ) -> Option<Self> {
+        Self::overlay(text, tree, Some(cancelled))
+    }
+
+    fn overlay(text: &str, tree: &Tree, cancelled: Option<&AtomicBool>) -> Option<Self> {
+        let root = tree.root_node();
+        if root.has_error() {
+            return None;
+        }
+        let mut spellings = scan(text, cancelled).ok()?;
+        if spellings.has_local_types {
+            // Postings only need the presence of local types. Comparing edits
+            // also needs their spelling because declaration summaries omit bodies.
+            spellings.local_declarations = local_type_declarations(root, text, cancelled)?;
+        }
+        Some(spellings)
+    }
+}
+
+fn local_type_declarations(
+    root: Node<'_>,
+    text: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Option<Vec<String>> {
+    let mut declarations = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        if cancelled.is_some_and(|flag| flag.load(Relaxed)) {
+            return None;
+        }
+        let node = cursor.node();
+        if node.kind() == "type_declaration" && node.parent() != Some(root) {
+            declarations.push(syntax_text(node, text));
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(declarations);
+            }
+        }
+    }
 }
 
 pub(super) fn interface_spellings(text: &str) -> Option<InterfaceSpellings> {
-    scan(text).ok()
+    scan(text, None).ok()
 }
 
-fn scan(text: &str) -> Result<InterfaceSpellings, ()> {
+pub(in crate::semantic) fn interface_spellings_cancellable(
+    text: &str,
+    cancelled: &AtomicBool,
+) -> Option<InterfaceSpellings> {
+    scan(text, Some(cancelled)).ok()
+}
+
+fn scan(text: &str, cancelled: Option<&AtomicBool>) -> Result<InterfaceSpellings, ()> {
     let mut spellings = InterfaceSpellings::default();
     let mut lexer = Lexer {
         rest: text.strip_prefix('\u{feff}').unwrap_or(text),
+        cancelled,
     };
     let mut groups = Vec::new();
     let mut previous = None;
@@ -484,12 +599,16 @@ struct Token<'a> {
 #[derive(Clone, Copy)]
 struct Lexer<'a> {
     rest: &'a str,
+    cancelled: Option<&'a AtomicBool>,
 }
 
 impl<'a> Lexer<'a> {
     fn next(&mut self) -> Result<Option<Token<'a>>, ()> {
         let mut newline = false;
         loop {
+            if self.cancelled.is_some_and(|flag| flag.load(Relaxed)) {
+                return Err(());
+            }
             let rest = self
                 .rest
                 .trim_start_matches(|ch: char| ch.is_ascii_whitespace());

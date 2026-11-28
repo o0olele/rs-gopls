@@ -7,8 +7,9 @@ use anyhow::Result;
 use lsp_types::Range;
 use tree_sitter::{Node, Tree};
 
+use super::worker::{DiagnosticAnalysis, PreviewUnavailable};
 use super::{DiagnosticCode, DiagnosticFixData, DiagnosticReport, DiagnosticSnapshotKey};
-use crate::semantic::source::{LineIndex, Source, check_cancelled};
+use crate::semantic::source::{LineIndex, Source, check_cancelled, text_change_ranges};
 
 // Keep a cheap text/tree revision for an open document's last visible report.
 // Larger documents can still deliver a complete report without keeping a second tree alive.
@@ -49,6 +50,10 @@ pub(super) struct DeliveredReport {
 impl DeliveredReport {
     pub(super) fn new(report: Arc<DiagnosticReport>, source: Option<DiagnosticSource>) -> Self {
         Self { report, source }
+    }
+
+    pub(super) fn report_for_key(&self, key: &DiagnosticSnapshotKey) -> Option<&DiagnosticReport> {
+        (&self.report.snapshot == key).then_some(&self.report)
     }
 
     pub(super) fn retention<'a>(
@@ -106,7 +111,7 @@ impl Retention<'_> {
         mut report: DiagnosticReport,
         not_verified: HashSet<(usize, usize)>,
         cancelled: &AtomicBool,
-    ) -> Result<Option<DiagnosticReport>> {
+    ) -> Result<DiagnosticAnalysis> {
         let mut retained = Vec::new();
         let visible: HashSet<_> = report
             .items
@@ -124,14 +129,19 @@ impl Retention<'_> {
             if item.code == DiagnosticCode::PackageLoad {
                 // A graph-backed fast report already reevaluated these errors.
                 if report.snapshot.partial {
-                    return Ok(None);
+                    return Ok(DiagnosticAnalysis::Unavailable(
+                        PreviewUnavailable::RetainedPackageContextUnavailable,
+                    ));
                 }
                 continue;
             }
             let Some(old_bytes) = self.previous.bytes(item.range) else {
-                return Ok(None);
+                return Ok(DiagnosticAnalysis::Unavailable(
+                    PreviewUnavailable::RetainedRangeUnmappable,
+                ));
             };
-            if let Some(new_bytes) = self.changed.map(old_bytes.clone()) {
+            let mapped = self.changed.map(old_bytes.clone());
+            if let Some(new_bytes) = &mapped {
                 let range = self.current.byte_range(new_bytes.clone());
                 if visible.contains(&item.visible_identity(range)) {
                     continue;
@@ -142,7 +152,7 @@ impl Retention<'_> {
                 }
                 if self.reusable_inputs
                     && (!self.changed.has_edit()
-                        || self.same_function(old_bytes.clone(), &new_bytes))
+                        || self.same_function(old_bytes.clone(), new_bytes))
                 {
                     let mut item = item.clone();
                     item.range = range;
@@ -158,13 +168,20 @@ impl Retention<'_> {
                 // A removed spelling cannot produce the earlier missing-name finding.
                 continue;
             }
-            return Ok(None);
+            let reason = if mapped.is_none() {
+                PreviewUnavailable::RetainedRangeUnmappable
+            } else if !self.reusable_inputs {
+                PreviewUnavailable::RetainedDependenciesChanged
+            } else {
+                PreviewUnavailable::RetentionMergeFailed
+            };
+            return Ok(DiagnosticAnalysis::Unavailable(reason));
         }
         if retained.is_empty() {
-            return Ok(Some(report));
+            return Ok(DiagnosticAnalysis::Report(report));
         }
         report.items.extend(retained);
-        Ok(Some(DiagnosticReport::at_stage(
+        Ok(DiagnosticAnalysis::Report(DiagnosticReport::at_stage(
             report.snapshot,
             report.items,
             report.diagnostic_stage,
@@ -206,25 +223,8 @@ struct Difference {
 
 impl Difference {
     fn between(previous: &str, current: &str) -> Self {
-        let start = previous.floor_char_boundary(
-            previous
-                .bytes()
-                .zip(current.bytes())
-                .take_while(|(a, b)| a == b)
-                .count(),
-        );
-        let shared_tail = previous[start..]
-            .bytes()
-            .rev()
-            .zip(current[start..].bytes().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let previous_end = previous.ceil_char_boundary(previous.len() - shared_tail);
-        let current_end = current.len() - (previous.len() - previous_end);
-        Self {
-            previous: start..previous_end,
-            current: start..current_end,
-        }
+        let (previous, current) = text_change_ranges(previous, current);
+        Self { previous, current }
     }
 
     fn has_edit(&self) -> bool {

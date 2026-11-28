@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+
 use tree_sitter::Node;
 
 use super::Source;
@@ -9,9 +11,34 @@ const BYTE_LIMIT: usize = 256 * 1024;
 const DEPTH_LIMIT: usize = 128;
 
 #[derive(Debug, Eq, PartialEq)]
-pub(in crate::semantic) struct DeclarationSummary(Box<[u8]>);
+pub(in crate::semantic) struct DeclarationSummary {
+    digest: [u8; 32],
+    records: Box<[u8]>,
+}
 
 impl DeclarationSummary {
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub(in crate::semantic) fn records(&self) -> &[u8] {
+        &self.records
+    }
+
+    pub(in crate::semantic) fn from_records(records: Box<[u8]>) -> Option<Self> {
+        if records.len() > BYTE_LIMIT {
+            return None;
+        }
+        Some(Self {
+            digest: Sha256::digest(&records).into(),
+            records,
+        })
+    }
+
+    pub(in crate::semantic) fn heap_weight(&self) -> usize {
+        self.records.len()
+    }
+
     pub(super) fn collect(source: &Source) -> Option<Self> {
         // The cgo preamble is a comment and can declare entities used by Go.
         if source
@@ -87,7 +114,10 @@ impl DeclarationSummary {
 
             records.node(node, &source.text, body, 0)?;
         }
-        (seen_package && !root.is_error()).then(|| Self(records.0.into_boxed_slice()))
+        if !seen_package || root.is_error() {
+            return None;
+        }
+        Self::from_records(records.0.into_boxed_slice())
     }
 }
 

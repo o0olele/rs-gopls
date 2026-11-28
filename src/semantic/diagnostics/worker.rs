@@ -12,17 +12,62 @@ use super::{
     snapshot_key_for_path,
 };
 use crate::go_environment::GoEnvironment;
-use crate::semantic::Engine;
+use crate::semantic::disk_selection::DiskPackageSelection;
 use crate::semantic::index::IndexedSourceRevision;
 use crate::semantic::shared_disk::SharedDiskCache;
 use crate::semantic::snapshot::DocumentSnapshot;
 use crate::semantic::source::{check_cancelled, is_test_source};
+use crate::semantic::{Engine, GraphChanges};
 use crate::workspace::{DiagnosticFileObservation, Workspace, WorkspaceLoad, path_key};
 
 pub(crate) enum DiagnosticsPreparation<'a> {
     Pending(WorkspaceLoad),
     Ready(&'a DiagnosticReport),
     Cold(DiagnosticSnapshotKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewUnavailable {
+    Cancelled,
+    DiskRevisionChanged,
+    LargeFileRetentionBudget,
+    RetainedPackageContextUnavailable,
+    RetainedRangeUnmappable,
+    RetainedDependenciesChanged,
+    RetentionMergeFailed,
+    AnalysisFailed,
+    ReportKeyMismatch,
+    ReportStageMismatch,
+    IncompleteContext,
+    ReportEvicted,
+    ReportReplaced,
+    NoEligibleSubscriber,
+}
+
+impl PreviewUnavailable {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::DiskRevisionChanged => "disk_revision_changed",
+            Self::LargeFileRetentionBudget => "large_file_retention_budget",
+            Self::RetainedPackageContextUnavailable => "retained_package_context_unavailable",
+            Self::RetainedRangeUnmappable => "retained_range_unmappable",
+            Self::RetainedDependenciesChanged => "retained_dependencies_changed",
+            Self::RetentionMergeFailed => "retention_merge_failed",
+            Self::AnalysisFailed => "analysis_failed",
+            Self::ReportKeyMismatch => "report_key_mismatch",
+            Self::ReportStageMismatch => "report_stage_mismatch",
+            Self::IncompleteContext => "incomplete_context",
+            Self::ReportEvicted => "report_evicted",
+            Self::ReportReplaced => "report_replaced",
+            Self::NoEligibleSubscriber => "no_eligible_subscriber",
+        }
+    }
+}
+
+pub(super) enum DiagnosticAnalysis {
+    Report(DiagnosticReport),
+    Unavailable(PreviewUnavailable),
 }
 
 pub(crate) struct DiagnosticInput {
@@ -35,7 +80,16 @@ pub(crate) struct DiagnosticInput {
     overlays: HashMap<PathBuf, IndexedSourceRevision>,
     new_documents: HashSet<PathBuf>,
     file_changes: Arc<HashMap<PathBuf, DiagnosticFileObservation>>,
+    package_views: Option<CapturedPackageViews>,
     delivered: Option<DeliveredReport>,
+}
+
+struct CapturedPackageViews {
+    graph: u64,
+    epoch: u64,
+    graph_changes: GraphChanges,
+    overlay_selections: HashMap<PathBuf, DiskPackageSelection>,
+    blocked_paths: HashSet<PathBuf>,
 }
 
 impl Engine {
@@ -101,6 +155,36 @@ impl Engine {
             (overlays, self.state.new_documents.clone())
         };
         let delivered = self.diagnostics_cache.delivered(&key.path_key).cloned();
+        let package_views = if key.partial {
+            None
+        } else {
+            self.state
+                .shared_disk
+                .package_view_epoch()
+                .map(|epoch| CapturedPackageViews {
+                    graph: self.state.completion_graph_generation,
+                    epoch,
+                    graph_changes: self.state.graph_changes.clone(),
+                    overlay_selections: self
+                        .state
+                        .documents
+                        .keys()
+                        .filter_map(|path| {
+                            self.state
+                                .disk_package_selections
+                                .get(path)
+                                .map(|selection| (path.clone(), selection.clone()))
+                        })
+                        .collect(),
+                    blocked_paths: self
+                        .state
+                        .pending_package_watches
+                        .iter()
+                        .chain(self.state.pending_documents.keys())
+                        .cloned()
+                        .collect(),
+                })
+        };
         DiagnosticInput {
             workspace: if key.partial {
                 None
@@ -115,6 +199,7 @@ impl Engine {
             overlays,
             new_documents,
             file_changes: self.state.diagnostic_file_changes.clone(),
+            package_views,
             delivered,
         }
     }
@@ -161,7 +246,7 @@ impl DiagnosticInput {
         stage: DiagnosticStage,
         cancelled: &AtomicBool,
     ) -> Result<Option<DiagnosticReport>> {
-        self.analyze_with_stages(stage, cancelled, &mut None)
+        self.analyze_with_stages(stage, cancelled, &mut None, &mut None)
     }
 
     pub(crate) fn analyze_with_stages(
@@ -169,12 +254,20 @@ impl DiagnosticInput {
         stage: DiagnosticStage,
         cancelled: &AtomicBool,
         stages: &mut Option<Stages>,
+        preview_reason: &mut Option<PreviewUnavailable>,
     ) -> Result<Option<DiagnosticReport>> {
         let result = self.compute(stage, cancelled, stages);
         if check_cancelled(cancelled).is_err() {
+            *preview_reason = Some(PreviewUnavailable::Cancelled);
             return Ok(None);
         }
-        result
+        match result? {
+            DiagnosticAnalysis::Report(report) => Ok(Some(report)),
+            DiagnosticAnalysis::Unavailable(reason) => {
+                *preview_reason = Some(reason);
+                Ok(None)
+            }
+        }
     }
 
     fn compute(
@@ -182,12 +275,19 @@ impl DiagnosticInput {
         stage: DiagnosticStage,
         cancelled: &AtomicBool,
         stages: &mut Option<Stages>,
-    ) -> Result<Option<DiagnosticReport>> {
+    ) -> Result<DiagnosticAnalysis> {
         check_cancelled(cancelled)?;
         let mut engine = Engine::with_shared_disk(self.roots, self.environment, self.shared_disk);
         engine.state.workspace = self.workspace;
         engine.state.new_documents = self.new_documents;
         engine.state.diagnostic_file_changes = self.file_changes;
+        let package_view_epoch = self.package_views.map(|views| {
+            engine.state.completion_graph_generation = views.graph;
+            engine.state.graph_changes = views.graph_changes;
+            engine.state.disk_package_selections = views.overlay_selections;
+            engine.state.pending_package_watches = views.blocked_paths;
+            views.epoch
+        });
         engine.state.documents = self
             .overlays
             .into_iter()
@@ -200,15 +300,25 @@ impl DiagnosticInput {
                 Some(cancelled),
                 None,
             )?;
+            if let DiagnosticDocumentRevision::Disk { stamp, .. } = self.key.revision
+                && source.text.stamp != Some(stamp)
+            {
+                return Ok(DiagnosticAnalysis::Unavailable(
+                    PreviewUnavailable::DiskRevisionChanged,
+                ));
+            }
             engine
                 .state
                 .documents
                 .insert(self.key.path_key.clone(), source.into_indexed());
         }
-        let mut snapshot = engine.snapshot();
+        let mut snapshot = engine
+            .snapshot()
+            .with_package_view_epoch(package_view_epoch);
         let document = DocumentSnapshot::borrowed(&self.path, &snapshot.docs()[&self.key.path_key]);
         if stage == DiagnosticStage::Stage2 {
-            return analyze(&mut snapshot, &document, self.key, Some(cancelled), stages).map(Some);
+            return analyze(&mut snapshot, &document, self.key, Some(cancelled), stages)
+                .map(DiagnosticAnalysis::Report);
         }
 
         let delivered = self.delivered.filter(|_| !self.key.partial);
@@ -216,7 +326,9 @@ impl DiagnosticInput {
             .as_ref()
             .and_then(|previous| previous.retention(&self.key, document.indexed()));
         if delivered.is_some() && retention.is_none() {
-            return Ok(None);
+            return Ok(DiagnosticAnalysis::Unavailable(
+                PreviewUnavailable::LargeFileRetentionBudget,
+            ));
         }
         let dirty = retention
             .as_ref()
@@ -237,7 +349,7 @@ impl DiagnosticInput {
         )?;
         match retention {
             Some(previous) => previous.merge(report, verify, cancelled),
-            None => Ok(Some(report)),
+            None => Ok(DiagnosticAnalysis::Report(report)),
         }
     }
 }
@@ -248,12 +360,18 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use lsp_types::{CodeActionKind, Position, TextDocumentContentChangeEvent};
+    use lsp_types::{
+        CodeActionContext, CodeActionKind, CompletionResponse, Documentation, FileChangeType,
+        Position, Range, TextDocumentContentChangeEvent,
+    };
+    use serde_json::json;
 
     use super::*;
     use crate::protocol::path_uri;
+    use crate::semantic::completion::CompletionClientCapabilities;
     use crate::semantic::diagnostics::{ContextCompleteness, DiagnosticCode, DiagnosticFixData};
     use crate::semantic::shared_disk::CacheEvent;
+    use crate::semantic::{DefinitionKind, QueryProgress, SemanticTask};
     use crate::test_support::TestProject;
 
     fn run(engine: &mut Engine, path: &Path, stage: DiagnosticStage) -> Option<DiagnosticReport> {
@@ -262,6 +380,22 @@ mod tests {
             .capture_diagnostics(path, key)
             .analyze_at_stage(stage, &AtomicBool::new(false))
             .unwrap()
+    }
+
+    fn unavailable_preview(engine: &mut Engine, path: &Path) -> PreviewUnavailable {
+        let key = engine.diagnostic_key(path).unwrap();
+        let mut reason = None;
+        let report = engine
+            .capture_diagnostics(path, key)
+            .analyze_with_stages(
+                DiagnosticStage::Stage1,
+                &AtomicBool::new(false),
+                &mut None,
+                &mut reason,
+            )
+            .unwrap();
+        assert!(report.is_none());
+        reason.unwrap()
     }
 
     fn edit(engine: &mut Engine, path: &Path, version: i32, text: &str) {
@@ -287,6 +421,269 @@ mod tests {
         engine.install_diagnostic_report(report.clone());
         engine.mark_diagnostic_report_delivered(&report.snapshot);
         report
+    }
+
+    #[test]
+    fn diagnostics_definition_and_completion_share_a_tree_free_disk_revision() {
+        let project = TestProject::new();
+        let text = "package sample\nfunc use(){ Shared() }\n";
+        let sibling_text = "package sample\r\n// Disk documentation.\r\nfunc Shared() { var n int = \"🙂\"; _ = n }\r\n";
+        let path = project.write("main.go", text);
+        let sibling = project.write("sibling.go", sibling_text);
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["main.go", "sibling.go"], false)
+        ));
+        file(&mut engine, &path, text);
+        let position = Position::new(1, 14);
+        let definition = |engine: &mut Engine| {
+            let QueryProgress::Ready(target) = engine
+                .definition(&path, position, DefinitionKind::Declaration)
+                .unwrap()
+            else {
+                panic!("workspace should be ready for definition");
+            };
+            target
+        };
+        let completion = |engine: &mut Engine| {
+            let response = match engine
+                .complete(
+                    &path,
+                    position,
+                    None,
+                    &CompletionClientCapabilities::default(),
+                )
+                .unwrap()
+            {
+                QueryProgress::Ready(response) => response,
+                QueryProgress::Searching(mut task) => {
+                    while !task.advance(engine).unwrap() {}
+                    task.finish()
+                }
+                QueryProgress::Pending(_) => panic!("workspace should be ready for completion"),
+            };
+            let CompletionResponse::Array(items) = response else {
+                panic!("expected complete candidates");
+            };
+            items.into_iter().find(|item| item.label == "Shared")
+        };
+        let disk_target = (
+            sibling.clone(),
+            Range::new(Position::new(2, 5), Position::new(2, 11)),
+        );
+
+        engine.state.shared_disk.clear_full_cache();
+        let report = run(&mut engine, &path, DiagnosticStage::Stage2).unwrap();
+        assert!(report.items.is_empty(), "{:?}", report.items);
+        assert_eq!(definition(&mut engine), Some(disk_target.clone()));
+        let item = completion(&mut engine).unwrap();
+        assert_eq!(item.detail.as_deref(), Some("func Shared()"));
+        assert!(
+            matches!(item.documentation, Some(Documentation::MarkupContent(doc)) if doc.value == "Disk documentation.")
+        );
+        assert_eq!(engine.state.shared_disk.projection_counts(&sibling), (0, 1));
+
+        engine.state.shared_disk.clear_full_cache();
+        let warm = run(&mut engine, &path, DiagnosticStage::Stage1).unwrap();
+        assert_eq!(warm.context_completeness, ContextCompleteness::Complete);
+        assert!(warm.items.is_empty(), "{:?}", warm.items);
+
+        file(
+            &mut engine,
+            &sibling,
+            "package sample\nfunc OverlayOnly() {}\n",
+        );
+        assert!(definition(&mut engine).is_none());
+        assert!(completion(&mut engine).is_none());
+        assert!(
+            run(&mut engine, &path, DiagnosticStage::Stage2)
+                .unwrap()
+                .items
+                .iter()
+                .any(|item| item.code == DiagnosticCode::NameUnresolved)
+        );
+        engine.close(&sibling);
+        assert_eq!(definition(&mut engine), Some(disk_target.clone()));
+        assert_eq!(engine.state.shared_disk.projection_counts(&sibling), (0, 1));
+
+        project.write(
+            "sibling.go",
+            &sibling_text.replace("Disk documentation.", "Revised disk documentation."),
+        );
+        engine.file_changed(&sibling, FileChangeType::CHANGED);
+        let item = completion(&mut engine).unwrap();
+        assert!(
+            matches!(item.documentation, Some(Documentation::MarkupContent(doc)) if doc.value == "Revised disk documentation.")
+        );
+        assert_eq!(engine.state.shared_disk.projection_counts(&sibling), (0, 2));
+
+        // Selecting the sibling as the diagnostic target requires its function body.
+        let sibling_report = run(&mut engine, &sibling, DiagnosticStage::Stage2).unwrap();
+        assert!(
+            sibling_report
+                .items
+                .iter()
+                .any(|item| item.code == DiagnosticCode::TypeMismatch)
+        );
+        assert_eq!(engine.state.shared_disk.projection_counts(&sibling), (1, 2));
+
+        engine.state.shared_disk.clear_full_cache();
+        assert_eq!(definition(&mut engine), Some(disk_target));
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["main.go"], false)
+        ));
+        assert!(definition(&mut engine).is_none());
+        assert!(completion(&mut engine).is_none());
+        assert!(
+            run(&mut engine, &path, DiagnosticStage::Stage2)
+                .unwrap()
+                .items
+                .iter()
+                .any(|item| item.code == DiagnosticCode::NameUnresolved)
+        );
+        assert_eq!(engine.state.shared_disk.projection_counts(&sibling), (1, 2));
+    }
+
+    #[test]
+    fn diagnostic_worker_reads_an_imported_package_without_its_function_bodies() {
+        let project = TestProject::new();
+        let text = "package sample\nimport \"dep\"\nvar _ int = dep.Shared()\n";
+        let path = project.write("main.go", text);
+        let dependency = project.write(
+            "dep/source.go",
+            "package dep\nfunc Shared() int { value := 7; return value }\n",
+        );
+        let listing = format!(
+            "{}{}",
+            json!({"Dir":project.root,"ImportPath":"sample","Name":"sample","GoFiles":["main.go"],"Imports":["dep"]}),
+            json!({"Dir":dependency.parent().unwrap(),"ImportPath":"dep","Name":"dep","GoFiles":["source.go"]}),
+        );
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, false),
+        ));
+        file(&mut engine, &path, text);
+        let report = run(&mut engine, &path, DiagnosticStage::Stage2).unwrap();
+        assert!(report.items.is_empty(), "{:?}", report.items);
+        assert_eq!(
+            engine.state.shared_disk.projection_counts(&dependency),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn stage2_reuses_overlay_outlines_and_reports_current_utf16_ranges() {
+        let project = TestProject::new();
+        let first_text = "package sample\r\nvar Duplicate int\r\ntype Owner struct { Move int }\r\nfunc use() { Moved() }\r\n";
+        let before = "package sample\r\nfunc body() {}\r\n/*🙂*/ var Duplicate int\r\nfunc (Owner) Move() {}\r\n/*🙂*/ func Moved() {}\r\n";
+        let after = before
+            .replace("func body() {}", "func body() {\r\n    _ = \"🙂\"\r\n}")
+            .replace("/*🙂*/", "/*🙂🙂*/");
+        let first = project.write("a.go", first_text);
+        let path = project.write("b.go", before);
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["a.go", "b.go"], false),
+        ));
+        file(&mut engine, &first, first_text);
+        file(&mut engine, &path, before);
+
+        let cached = |engine: &Engine, file: &Path| {
+            engine.state.documents[&path_key(file)]
+                .cached_overlay_declarations()
+                .cloned()
+        };
+        let redeclarations = |engine: &mut Engine| {
+            let report = run(engine, &path, DiagnosticStage::Stage2).unwrap();
+            assert_eq!(report.items.len(), 2, "{:?}", report.items);
+            report
+                .items
+                .into_iter()
+                .map(|item| {
+                    assert_eq!(item.code, DiagnosticCode::NameRedeclared);
+                    (item.message, item.range)
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let definition = |engine: &mut Engine| {
+            let QueryProgress::Ready(Some((target, range))) = engine
+                .definition(&first, Position::new(3, 14), DefinitionKind::Declaration)
+                .unwrap()
+            else {
+                panic!("expected the definition of Moved");
+            };
+            assert_eq!(target, path);
+            range
+        };
+        assert!(cached(&engine, &first).is_none());
+        assert!(cached(&engine, &path).is_none());
+        let declaration_revision = engine.state.documents[&path_key(&path)].declaration_revision;
+        let original = redeclarations(&mut engine);
+        let sibling = cached(&engine, &first).unwrap();
+        let target = cached(&engine, &path).unwrap();
+        assert_eq!(original, redeclarations(&mut engine));
+        assert!(Arc::ptr_eq(&sibling, &cached(&engine, &first).unwrap()));
+        assert!(Arc::ptr_eq(&target, &cached(&engine, &path).unwrap()));
+        assert_eq!(
+            original["Duplicate redeclared in this package"],
+            Range::new(Position::new(2, 11), Position::new(2, 20)),
+        );
+        assert_eq!(
+            definition(&mut engine),
+            Range::new(Position::new(4, 12), Position::new(4, 17)),
+        );
+
+        edit(&mut engine, &path, 2, &after);
+        assert!(cached(&engine, &path).is_none());
+        assert_eq!(
+            engine.state.documents[&path_key(&path)].declaration_revision,
+            declaration_revision,
+        );
+        let moved = redeclarations(&mut engine);
+        assert!(Arc::ptr_eq(&sibling, &cached(&engine, &first).unwrap()));
+        assert!(!Arc::ptr_eq(&target, &cached(&engine, &path).unwrap()));
+        assert_eq!(
+            moved["Duplicate redeclared in this package"],
+            Range::new(Position::new(4, 13), Position::new(4, 22)),
+        );
+        assert_eq!(
+            moved["Move redeclared in this package"],
+            Range::new(Position::new(5, 13), Position::new(5, 17)),
+        );
+        assert_eq!(
+            definition(&mut engine),
+            Range::new(Position::new(6, 14), Position::new(6, 19)),
+        );
+    }
+
+    #[test]
+    fn diagnostic_worker_discards_a_changed_disk_target_revision() {
+        let project = TestProject::new();
+        let path = project.write("main.go", "package sample\nvar old int\n");
+        let mut engine = Engine::new(project.root.clone());
+        let key = engine.diagnostic_key(&path).unwrap();
+        let preview = engine.capture_diagnostics(&path, key.clone());
+        let input = engine.capture_diagnostics(&path, key);
+
+        project.write("main.go", "package sample\nvar successor string\n");
+        assert!(input.analyze(&AtomicBool::new(false)).unwrap().is_none());
+        let mut reason = None;
+        assert!(
+            preview
+                .analyze_with_stages(
+                    DiagnosticStage::Stage1,
+                    &AtomicBool::new(false),
+                    &mut None,
+                    &mut reason,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reason, Some(PreviewUnavailable::DiskRevisionChanged));
     }
 
     #[test]
@@ -419,7 +816,10 @@ mod tests {
         );
         edit(&mut engine, &path, 2, &after);
 
-        assert!(run(&mut engine, &path, DiagnosticStage::Stage1).is_none());
+        assert_eq!(
+            unavailable_preview(&mut engine, &path),
+            PreviewUnavailable::RetentionMergeFailed
+        );
         let second = run(&mut engine, &path, DiagnosticStage::Stage2).unwrap();
         assert!(
             second
@@ -466,7 +866,46 @@ mod tests {
         let current = engine.diagnostic_key(&path).unwrap();
         assert!(previous.snapshot.same_document(&current));
         assert_ne!(previous.snapshot, current);
-        assert!(run(&mut engine, &path, DiagnosticStage::Stage1).is_none());
+        assert_eq!(
+            unavailable_preview(&mut engine, &path),
+            PreviewUnavailable::RetainedDependenciesChanged
+        );
+        assert!(
+            run(&mut engine, &path, DiagnosticStage::Stage2)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn large_visible_report_exceeds_the_preview_source_budget() {
+        let project = TestProject::new();
+        let text = format!(
+            "package sample\nvar n int = \"bad\"\n// {}\n",
+            "x".repeat(1024 * 1024),
+        );
+        let path = project.write("sample.go", &text);
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["sample.go"], false)
+        ));
+        file(&mut engine, &path, &text);
+        let parsed = engine
+            .open_parse_wake()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            engine.complete_open_parse(parsed).unwrap(),
+            Some(path.clone())
+        );
+        assert!(!deliver(&mut engine, &path).items.is_empty());
+        edit(&mut engine, &path, 2, &text.replace("\"bad\"", "1"));
+        assert_eq!(
+            unavailable_preview(&mut engine, &path),
+            PreviewUnavailable::LargeFileRetentionBudget
+        );
         assert!(
             run(&mut engine, &path, DiagnosticStage::Stage2)
                 .unwrap()
@@ -528,6 +967,57 @@ mod tests {
     }
 
     #[test]
+    fn delivered_code_action_data_survives_report_eviction_only_for_its_snapshot() {
+        let project = TestProject::new();
+        let before = "package sample\nfunc f(){ unused := 1 }\n";
+        let path = project.write("sample.go", before);
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["sample.go"], false)
+        ));
+        file(&mut engine, &path, before);
+        let report = deliver(&mut engine, &path);
+        let unused = report
+            .items
+            .iter()
+            .find(|item| item.code == DiagnosticCode::VarUnused)
+            .unwrap();
+        let uri = path_uri(&path).unwrap();
+        let context = CodeActionContext {
+            diagnostics: Vec::new(),
+            only: Some(vec![CodeActionKind::QUICKFIX]),
+            trigger_kind: None,
+        };
+        engine
+            .diagnostics_cache
+            .invalidate_reports(&report.snapshot.path_key);
+        assert!(engine.diagnostic_report_for_key(&report.snapshot).is_none());
+        let actions = engine
+            .local_code_actions(&path, &uri, unused.range, &context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(actions.len(), 1);
+
+        let after = "package sample\nfunc f(){ unused := 1; _ = unused }\n";
+        edit(&mut engine, &path, 2, after);
+        assert!(
+            engine
+                .local_code_actions(&path, &uri, unused.range, &context)
+                .unwrap()
+                .is_none()
+        );
+        engine.close(&path);
+        file(&mut engine, &path, before);
+        assert!(
+            engine
+                .local_code_actions(&path, &uri, unused.range, &context)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn workspace_fallback_is_a_partial_stage_one_report_and_reopen_changes_the_key() {
         let project = TestProject::new();
         let text = "package sample\nfunc f(){ _ = ) }\n";
@@ -566,10 +1056,23 @@ mod tests {
         for (flight, waiting) in [
             (CacheEvent::Read, CacheEvent::WaitRead),
             (CacheEvent::Parse, CacheEvent::WaitParse),
+            (CacheEvent::Declarations, CacheEvent::WaitDeclarations),
         ] {
             let project = TestProject::new();
-            let path = project.write("sample.go", "package sample\nvar v int\n");
+            let text = "package sample\nvar v int\n";
+            let path = project.write("sample.go", text);
             let mut engine = Engine::new(project.root.clone());
+            let observed = if flight == CacheEvent::Declarations {
+                let sibling = project.write("sibling.go", "package sample\nfunc F() {}\n");
+                assert!(engine.install_workspace(
+                    engine.workspace_load(),
+                    project.workspace(&["sample.go", "sibling.go"], false),
+                ));
+                file(&mut engine, &path, text);
+                sibling
+            } else {
+                path.clone()
+            };
             let key = engine.diagnostic_key(&path).unwrap();
             let producer = engine.capture_diagnostics(&path, key.clone());
             let waiter = engine.capture_diagnostics(&path, key);
@@ -633,7 +1136,7 @@ mod tests {
             } else {
                 (1, 1)
             };
-            assert_eq!(engine.state.shared_disk.counts(&path), expected);
+            assert_eq!(engine.state.shared_disk.counts(&observed), expected);
         }
     }
 }

@@ -8,6 +8,7 @@ use super::cache::SemanticInputs;
 use super::imports::import_error_evidence;
 use super::model::{DiagnosticDocumentRevision, DiagnosticSnapshotKey};
 use super::package_errors::PackageErrorContext;
+use crate::semantic::Engine;
 use crate::semantic::completion::render::package_name;
 use crate::semantic::index::{IndexedSource, draft_files};
 use crate::semantic::snapshot::{DocumentSnapshot, EngineSnapshot};
@@ -38,7 +39,7 @@ impl<'w> DiagnosticView<'w> {
         })
     }
 
-    fn package_group(&self, package: &Package) -> usize {
+    pub(super) fn package_group(&self, package: &Package) -> usize {
         self.group_id
             .filter(|group| self.graph.package_in_group(package, *group))
             .unwrap_or_else(|| package.group_id())
@@ -53,6 +54,48 @@ pub(super) fn diagnostics_view<'w>(
     DiagnosticView::for_path(snapshot, document.path(), source)
 }
 
+pub(crate) enum DiagnosticKeyStatus {
+    Current,
+    DependencyPending,
+    DependencyChanged(DiagnosticSnapshotKey),
+    DocumentChanged,
+}
+
+impl Engine {
+    pub(crate) fn diagnostic_key_status(
+        &mut self,
+        path: &Path,
+        key: &DiagnosticSnapshotKey,
+    ) -> DiagnosticKeyStatus {
+        if self.pending_document_affects(path) {
+            return if self.diagnostic_document_is_current(path, key) {
+                DiagnosticKeyStatus::DependencyPending
+            } else {
+                DiagnosticKeyStatus::DocumentChanged
+            };
+        }
+        match self.diagnostic_key(path) {
+            Ok(current) if current == *key => DiagnosticKeyStatus::Current,
+            Ok(current) if current.same_document(key) => {
+                DiagnosticKeyStatus::DependencyChanged(current)
+            }
+            _ => DiagnosticKeyStatus::DocumentChanged,
+        }
+    }
+
+    pub(crate) fn diagnostic_document_is_current(
+        &mut self,
+        path: &Path,
+        key: &DiagnosticSnapshotKey,
+    ) -> bool {
+        // A pending parse of the target belongs to a newer synchronized
+        // revision. The existing key describes the previous parsed revision.
+        !self.document_parse_pending(path)
+            && document_revision(&self.snapshot(), path, &key.path_key)
+                .is_ok_and(|revision| revision == key.revision)
+    }
+}
+
 pub(crate) fn snapshot_key_for_path(
     snapshot: &EngineSnapshot<'_>,
     path: &Path,
@@ -62,23 +105,7 @@ pub(crate) fn snapshot_key_for_path(
         .docs()
         .get(&path_key)
         .filter(|source| source.document_version.is_some());
-    let revision = if let Some(source) = source {
-        DiagnosticDocumentRevision::Open {
-            version: source
-                .document_version
-                .expect("an open document has a version"),
-            open_generation: source.open_generation,
-            fingerprint: source.fingerprint(),
-            content_revision: source.content_revision,
-        }
-    } else {
-        DiagnosticDocumentRevision::Disk {
-            stamp: fs::metadata(path)?.into(),
-            epoch: snapshot
-                .diagnostic_file_change(&path_key)
-                .map_or(0, |change| change.epoch),
-        }
-    };
+    let revision = document_revision(snapshot, path, &path_key)?;
     let inputs = DiagnosticView::for_path(snapshot, path, source).map(|view| {
         if let Some(fingerprint) = snapshot.diagnostic_keys().borrow().get(&path_key) {
             return fingerprint;
@@ -92,6 +119,29 @@ pub(crate) fn snapshot_key_for_path(
         fingerprint
     });
     Ok(DiagnosticSnapshotKey::new(path_key, revision, inputs))
+}
+
+fn document_revision(
+    snapshot: &EngineSnapshot<'_>,
+    path: &Path,
+    path_key: &Path,
+) -> io::Result<DiagnosticDocumentRevision> {
+    if let Some(source) = snapshot.docs().get(path_key)
+        && let Some(version) = source.document_version
+    {
+        return Ok(DiagnosticDocumentRevision::Open {
+            version,
+            open_generation: source.open_generation,
+            fingerprint: source.fingerprint(),
+            content_revision: source.content_revision,
+        });
+    }
+    Ok(DiagnosticDocumentRevision::Disk {
+        stamp: fs::metadata(path)?.into(),
+        epoch: snapshot
+            .diagnostic_file_change(path_key)
+            .map_or(0, |change| change.epoch),
+    })
 }
 
 fn semantic_inputs(

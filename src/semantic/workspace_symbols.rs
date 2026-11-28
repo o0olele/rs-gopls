@@ -1,25 +1,27 @@
-use std::collections::{BTreeSet, HashMap, hash_map::Entry};
-use std::fs;
+use std::collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry};
+use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
-use lsp_types::{Range, SymbolInformation, Uri};
-use tree_sitter::Parser;
+use anyhow::{Result, ensure};
+use lsp_types::{SymbolInformation, Uri};
 
-use super::Engine;
 use super::document_symbols::symbol_information;
-use super::index::{IndexedSource, text_fingerprint};
+use super::index::IndexedSource;
+use super::open_overlay::PendingOpen;
 use super::query::{QueryProgress, SemanticTask};
-use super::snapshot::DocumentSnapshot;
-use super::source::Source;
+use super::shared_disk::{QueryReadMemo, SharedLoadPending};
+use super::snapshot::EngineSnapshot;
+use super::{Engine, EngineState};
 use crate::protocol::path_uri;
-use crate::symbols::{OutlineKind, OutlineSymbol};
+use crate::symbols::{WorkspaceSymbolDeclaration, WorkspaceSymbolName, WorkspaceSymbolProjection};
 use crate::workspace::{Workspace, is_symbol_source, path_key};
 
-const INDEX_FILE_BATCH: usize = 8;
+const INDEX_FILE_BATCH: usize = 16;
+const PACKAGE_BUILD_BATCH: usize = 8;
 const SEARCH_FILE_BATCH: usize = 128;
 const SEARCH_BUDGET: Duration = Duration::from_millis(2);
 
@@ -30,45 +32,54 @@ pub(super) struct WorkspaceSymbolIndex {
     pending: BTreeSet<PathBuf>,
     project_current: bool,
     revision: u64,
+    refresh: Option<SymbolRefresh>,
+    package_builds: Option<PackageBuilds>,
 }
 
 struct CachedFile {
     path: PathBuf,
     project_file: bool,
-    disk: Option<DiskSymbols>,
+    disk: Option<Rc<WorkspaceFileSymbols>>,
     overlay: Option<(i32, Rc<WorkspaceFileSymbols>)>,
+    verify_disk: bool,
 }
 
-struct DiskSymbols {
-    stamp: Option<FileStamp>,
-    fingerprint: u64,
-    symbols: Rc<WorkspaceFileSymbols>,
+struct SymbolRefresh {
+    memo: QueryReadMemo,
+    generation: u64,
+    files: Vec<SymbolFileLoad>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    modified: SystemTime,
-    len: u64,
+struct SymbolFileLoad {
+    key: PathBuf,
+    pending: Option<SharedLoadPending>,
+    result: Option<Result<LoadedProjection>>,
+}
+
+enum LoadedProjection {
+    Disk(Option<Arc<WorkspaceSymbolProjection>>),
+    Overlay(i32, Arc<WorkspaceSymbolProjection>),
+}
+
+struct PackageBuild {
+    id: String,
+    pending: Option<SharedLoadPending>,
+}
+
+#[derive(Default)]
+struct PackageBuilds {
+    by_file: HashMap<PathBuf, Vec<String>>,
+    waiting: HashMap<String, usize>,
+    ready: VecDeque<PackageBuild>,
 }
 
 struct WorkspaceFileSymbols {
     key: PathBuf,
     uri: Uri,
-    package: Option<ContainerName>,
-    entries: Vec<WorkspaceSymbolEntry>,
-}
-
-struct WorkspaceSymbolEntry {
-    name: SearchName,
-    kind: OutlineKind,
-    owner: Option<Rc<ContainerName>>,
-    range: Range,
-}
-
-struct ContainerName {
-    display: String,
-    package: Option<String>,
-    owner: Option<SearchName>,
+    projection: Arc<WorkspaceSymbolProjection>,
+    search_names: Box<[SearchName]>,
+    package_folded: Option<String>,
+    containers: HashMap<WorkspaceSymbolName, String>,
 }
 
 pub(crate) struct WorkspaceSymbolSearch {
@@ -104,7 +115,12 @@ impl Engine {
         };
         let index = &mut self.workspace_symbol_index;
         if !index.project_current {
-            index.synchronize(workspace, snapshot.roots(), snapshot.docs());
+            index.synchronize(
+                workspace,
+                snapshot.roots(),
+                snapshot.docs(),
+                snapshot.pending_documents(),
+            );
         }
         index
             .paths
@@ -119,37 +135,49 @@ impl Engine {
 }
 
 impl SemanticTask<Vec<SymbolInformation>> for WorkspaceSymbolSearch {
+    fn ready(&self, engine: &Engine) -> bool {
+        let index = &engine.workspace_symbol_index;
+        if self.revision != index.revision {
+            return true;
+        }
+        if !index.pending.is_empty() {
+            return index.refresh.as_ref().is_none_or(|refresh| {
+                refresh.generation != engine.state.shared_disk.generation()
+                    || refresh.files.iter().any(SymbolFileLoad::ready)
+            }) || index
+                .package_builds
+                .as_ref()
+                .is_some_and(|builds| builds.ready.iter().any(PackageBuild::ready));
+        }
+        index
+            .paths
+            .as_ref()
+            .is_some_and(|paths| self.next_file < paths.len())
+            || index.package_builds.as_ref().is_none_or(|builds| {
+                builds.ready.is_empty() || builds.ready.iter().any(PackageBuild::ready)
+            })
+    }
+
     fn advance(&mut self, engine: &mut Engine) -> Result<bool> {
-        let mut snapshot = engine.state.snapshot(engine.include_tests);
         let index = &mut engine.workspace_symbol_index;
+        let mut snapshot = engine.state.snapshot(engine.include_tests);
+        let QueryProgress::Ready(workspace) = snapshot.active_graph(true) else {
+            anyhow::bail!("workspace changed during symbol search");
+        };
         ensure!(
-            index.project_current
-                && index.revision == self.revision
-                && matches!(snapshot.active_graph(false), QueryProgress::Ready(_)),
+            index.project_current && index.revision == self.revision,
             "workspace changed during symbol search"
         );
         let started = Instant::now();
-        // All concurrent queries share indexing work. A file only becomes
-        // searchable after its entire current projection has been installed.
-        for _ in 0..INDEX_FILE_BATCH {
-            let Some(key) = index.pending.first() else {
-                break;
-            };
-            let file = index
-                .files
-                .get_mut(key)
-                .expect("pending symbol index file exists");
-            let document = snapshot
-                .docs()
-                .get(key)
-                .map(|source| DocumentSnapshot::borrowed(&source.path, source));
-            file.refresh(key, document.as_ref(), snapshot.parser())?;
-            index.pending.pop_first();
-            if started.elapsed() >= SEARCH_BUDGET {
-                return Ok(false);
-            }
+        if index.package_builds.is_none() {
+            index.package_builds =
+                Some(PackageBuilds::new(workspace, &mut snapshot, &index.pending));
         }
-        if !index.pending.is_empty() {
+        let files_ready = index.advance_refresh(&engine.state)?;
+        let mut snapshot = engine.state.snapshot(engine.include_tests);
+        let workspace = snapshot.workspace().expect("current symbol package graph");
+        let packages_ready = index.advance_package_builds(workspace, &mut snapshot, started)?;
+        if !files_ready {
             return Ok(false);
         }
 
@@ -167,12 +195,10 @@ impl SemanticTask<Vec<SymbolInformation>> for WorkspaceSymbolSearch {
             };
             self.next_file += 1;
             if let Some(file) = index.files[key].symbols() {
-                for (entry, symbol) in file.entries.iter().enumerate() {
-                    if let Some(rank) = symbol.name.rank(name) {
+                for (entry, symbol) in file.projection.entries.iter().enumerate() {
+                    if let Some(rank) = file.rank_name(symbol.name, name) {
                         let qualifier_rank = if let Some(qualifier) = qualifier {
-                            let Some(qualifier_rank) = file
-                                .container(symbol)
-                                .and_then(|container| container.rank(qualifier))
+                            let Some(qualifier_rank) = file.rank_qualifier(symbol, qualifier)
                             else {
                                 continue;
                             };
@@ -193,7 +219,7 @@ impl SemanticTask<Vec<SymbolInformation>> for WorkspaceSymbolSearch {
                 break;
             }
         }
-        Ok(self.next_file == paths.len())
+        Ok(packages_ready && self.next_file == paths.len())
     }
 
     fn finish(mut self) -> Vec<SymbolInformation> {
@@ -203,12 +229,11 @@ impl SemanticTask<Vec<SymbolInformation>> for WorkspaceSymbolSearch {
             .into_iter()
             .map(|matched| {
                 let file = matched.file;
-                let entry = &file.entries[matched.entry];
+                let entry = &file.projection.entries[matched.entry];
                 symbol_information(
-                    entry.name.display.to_string(),
+                    file.projection.name(entry.name).to_owned(),
                     entry.kind,
-                    file.container(entry)
-                        .map(|container| container.display.clone()),
+                    file.container(entry).map(str::to_owned),
                     file.uri.clone(),
                     entry.range,
                 )
@@ -220,7 +245,13 @@ impl SemanticTask<Vec<SymbolInformation>> for WorkspaceSymbolSearch {
 impl WorkspaceSymbolIndex {
     pub(super) fn graph_changed(&mut self) {
         self.project_current = false;
+        self.revise();
+    }
+
+    fn revise(&mut self) {
         self.revision += 1;
+        self.refresh = None;
+        self.package_builds = None;
     }
 
     fn synchronize(
@@ -228,30 +259,130 @@ impl WorkspaceSymbolIndex {
         workspace: &Workspace,
         roots: &[PathBuf],
         documents: &HashMap<PathBuf, IndexedSource>,
+        pending_documents: &HashMap<PathBuf, PendingOpen>,
     ) {
         let mut previous = std::mem::take(&mut self.files);
         for (key, path) in workspace.project_symbol_files() {
-            let file = previous
+            let mut file = previous
                 .remove(&key)
                 .filter(|file| file.project_file && file.path == path)
                 .unwrap_or_else(|| CachedFile::new(path, true));
+            file.verify_disk = file.disk.is_some();
             self.files.insert(key, file);
         }
-        for (key, source) in documents {
+        let documents = documents
+            .iter()
+            .map(|(key, source)| (key, &source.path))
+            .chain(
+                pending_documents
+                    .iter()
+                    .map(|(key, open)| (key, &open.path)),
+            );
+        for (key, path) in documents {
             if !self.files.contains_key(key)
                 && in_draft_scope(workspace, roots, key)
-                && !source.path.is_file()
+                && !path.is_file()
             {
                 let file = previous
                     .remove(key)
                     .filter(|file| !file.project_file)
-                    .unwrap_or_else(|| CachedFile::new(source.path.clone(), false));
+                    .unwrap_or_else(|| CachedFile::new(path.clone(), false));
                 self.files.insert(key.clone(), file);
             }
         }
         self.pending = self.files.keys().cloned().collect();
         self.paths = None;
         self.project_current = true;
+    }
+
+    fn advance_refresh(&mut self, state: &EngineState) -> Result<bool> {
+        if self.pending.is_empty() {
+            return Ok(true);
+        }
+        let generation = state.shared_disk.generation();
+        if self
+            .refresh
+            .as_ref()
+            .is_none_or(|refresh| refresh.generation != generation)
+        {
+            self.refresh = Some(SymbolRefresh {
+                memo: QueryReadMemo::default(),
+                generation,
+                files: self
+                    .pending
+                    .iter()
+                    .take(INDEX_FILE_BATCH)
+                    .cloned()
+                    .map(SymbolFileLoad::new)
+                    .collect(),
+            });
+        }
+        let refresh = self.refresh.as_mut().unwrap();
+        for file in &mut refresh.files {
+            if file.ready() {
+                let result = self.files[&file.key].load(&file.key, state, &refresh.memo);
+                match result {
+                    Ok(projection) => file.result = Some(Ok(projection)),
+                    Err(error) => match error.downcast::<SharedLoadPending>() {
+                        Ok(pending) => file.pending = Some(pending),
+                        Err(error) => file.result = Some(Err(error)),
+                    },
+                }
+            }
+        }
+        if refresh.files.iter().any(|file| file.result.is_none()) {
+            return Ok(false);
+        }
+        let refresh = self.refresh.take().unwrap();
+        for file in refresh.files {
+            let projection = file.result.expect("symbol projection completed")?;
+            self.files
+                .get_mut(&file.key)
+                .expect("pending symbol index file exists")
+                .install(&file.key, projection)?;
+            self.pending.remove(&file.key);
+            self.package_builds.as_mut().unwrap().file_ready(&file.key);
+        }
+        Ok(self.pending.is_empty())
+    }
+
+    fn advance_package_builds<'a>(
+        &mut self,
+        workspace: &'a Workspace,
+        snapshot: &mut EngineSnapshot<'a>,
+        started: Instant,
+    ) -> Result<bool> {
+        let builds = &mut self.package_builds.as_mut().unwrap().ready;
+        if builds.is_empty() {
+            return Ok(true);
+        }
+        let mut resolver = snapshot.resolver(workspace);
+        let mut attempted = 0;
+        for _ in 0..builds.len() {
+            let mut build = builds.pop_front().unwrap();
+            if build.ready() {
+                let package = workspace
+                    .package(&build.id)
+                    .expect("current project package");
+                match resolver.indexes.publish_ready_package_index(package) {
+                    Ok(_) => {}
+                    Err(error) => match error.downcast::<SharedLoadPending>() {
+                        Ok(pending) => {
+                            build.pending = Some(pending);
+                            builds.push_back(build);
+                        }
+                        Err(error) => return Err(error),
+                    },
+                }
+                attempted += 1;
+                if attempted == PACKAGE_BUILD_BATCH || started.elapsed() >= SEARCH_BUDGET {
+                    break;
+                }
+            } else {
+                builds.push_back(build);
+            }
+        }
+        Ok(builds.is_empty())
     }
 
     pub(super) fn document_opened(
@@ -278,7 +409,7 @@ impl WorkspaceSymbolIndex {
         if let Some(file) = self.files.get_mut(key) {
             file.overlay = None;
             self.pending.insert(key.to_owned());
-            self.revision += 1;
+            self.revise();
         }
     }
 
@@ -293,20 +424,100 @@ impl WorkspaceSymbolIndex {
             self.files.remove(key);
             self.pending.remove(key);
             self.paths = None;
-            self.revision += 1;
+            self.revise();
         }
     }
 
     pub(super) fn disk_changed(&mut self, key: &Path, open: bool) {
-        if let Some(file) = self.files.get_mut(key) {
-            if let Some(disk) = &mut file.disk {
-                disk.stamp = None;
+        if !open && self.files.contains_key(key) {
+            self.pending.insert(key.to_owned());
+            self.revise();
+        }
+    }
+}
+
+impl PackageBuilds {
+    fn new<'a>(
+        workspace: &'a Workspace,
+        snapshot: &mut EngineSnapshot<'a>,
+        pending: &BTreeSet<PathBuf>,
+    ) -> Self {
+        let unresolved_drafts = snapshot
+            .pending_documents()
+            .keys()
+            .filter(|path| pending.contains(*path) && workspace.package_of_file(path).is_none())
+            .fold(HashMap::<_, Vec<_>>::new(), |mut by_dir, path| {
+                if let Some(dir) = path.parent() {
+                    by_dir.entry(dir).or_default().push(path);
+                }
+                by_dir
+            });
+        let resolver = snapshot.resolver(workspace);
+        let mut packages = workspace.project_symbol_packages().collect::<Vec<_>>();
+        packages.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        let mut builds = Self::default();
+        for package in packages {
+            let paths = resolver.indexes.files(package);
+            let keys = paths
+                .iter()
+                .map(|path| path_key(path))
+                .filter(|key| pending.contains(key));
+            let drafts = unresolved_drafts
+                .get(package.directory_and_name().0)
+                .into_iter()
+                .flatten()
+                .map(|path| (*path).clone());
+            let mut count = 0;
+            for key in keys.chain(drafts) {
+                builds
+                    .by_file
+                    .entry(key)
+                    .or_default()
+                    .push(package.id.clone());
+                count += 1;
             }
-            if !open {
-                self.pending.insert(key.to_owned());
-                self.revision += 1;
+            if count == 0 {
+                builds.enqueue(package.id.clone());
+            } else {
+                builds.waiting.insert(package.id.clone(), count);
             }
         }
+        builds
+    }
+
+    fn file_ready(&mut self, key: &Path) {
+        for id in self.by_file.remove(key).into_iter().flatten() {
+            let count = self.waiting.get_mut(&id).expect("waiting project package");
+            *count -= 1;
+            if *count == 0 {
+                self.waiting.remove(&id);
+                self.enqueue(id);
+            }
+        }
+    }
+
+    fn enqueue(&mut self, id: String) {
+        self.ready.push_back(PackageBuild { id, pending: None });
+    }
+}
+
+impl SymbolFileLoad {
+    fn new(key: PathBuf) -> Self {
+        Self {
+            key,
+            pending: None,
+            result: None,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.result.is_none() && self.pending.as_ref().is_none_or(SharedLoadPending::ready)
+    }
+}
+
+impl PackageBuild {
+    fn ready(&self) -> bool {
+        self.pending.as_ref().is_none_or(SharedLoadPending::ready)
     }
 }
 
@@ -324,6 +535,7 @@ impl CachedFile {
             project_file,
             disk: None,
             overlay: None,
+            verify_disk: false,
         }
     }
 
@@ -331,183 +543,183 @@ impl CachedFile {
         self.overlay
             .as_ref()
             .map(|(_, symbols)| symbols)
-            .or_else(|| self.disk.as_ref().map(|disk| &disk.symbols))
+            .or(self.disk.as_ref())
     }
 
-    fn refresh(
-        &mut self,
+    fn load(
+        &self,
         key: &Path,
-        document: Option<&DocumentSnapshot<'_>>,
-        parser: &mut Parser,
-    ) -> Result<()> {
-        if let Some(document) = document {
-            let version = document
-                .version()
+        state: &EngineState,
+        memo: &QueryReadMemo,
+    ) -> Result<LoadedProjection> {
+        if let Some(pending) = state.pending_documents.get(key) {
+            return Err(pending.ready.pending().into());
+        }
+        let cache = &state.shared_disk;
+        if let Some(source) = state.documents.get(key) {
+            let version = source
+                .document_version
                 .expect("open document has a client version");
-            if self
-                .overlay
-                .as_ref()
-                .is_none_or(|(previous, _)| *previous != version)
+            if let Some((previous, symbols)) = &self.overlay
+                && *previous == version
             {
-                self.overlay = Some((
+                return Ok(LoadedProjection::Overlay(
                     version,
-                    Rc::new(WorkspaceFileSymbols::new(
-                        key,
-                        document.indexed(),
-                        self.project_file,
-                    )?),
+                    symbols.projection.clone(),
                 ));
             }
-            return Ok(());
+            cache.source_declarations_foreground(source, memo)?;
+            let display = cache.source_presentation_foreground(source, memo)?;
+            return Ok(LoadedProjection::Overlay(
+                version,
+                display.workspace_symbols.clone(),
+            ));
         }
 
-        self.overlay = None;
-        let stamp = fs::metadata(&self.path).ok().and_then(|metadata| {
-            Some(FileStamp {
-                modified: metadata.modified().ok()?,
-                len: metadata.len(),
-            })
-        });
-        if stamp.is_some() && self.disk.as_ref().is_some_and(|disk| disk.stamp == stamp) {
-            return Ok(());
-        }
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
-                self.disk = None;
-                return Ok(());
+        let load = || {
+            if !self.verify_disk {
+                let prepared = cache.load_declarations_batch_item(&self.path, memo, None)?;
+                let expected = state.workspace.as_ref().and_then(|workspace| {
+                    workspace.diagnostic_disk_stamp(key, state.diagnostic_file_changes.get(key))
+                });
+                // A graph rebuild may see a new disk revision before the
+                // watcher has invalidated an existing shared-cache entry.
+                if let Some(ticket) = prepared.ticket.as_ref()
+                    && Some(ticket.observation().stamp) == expected
+                {
+                    let text = prepared
+                        .text
+                        .map_or_else(|| cache.read_foreground(&self.path, memo, None), Ok)?;
+                    if text
+                        .read_ticket
+                        .as_ref()
+                        .is_some_and(|read| read.source_revision() == ticket.source_revision())
+                    {
+                        return cache.presentation_foreground(&self.path, &text, memo);
+                    }
+                }
             }
-            Err(error) => {
-                return Err(error).with_context(|| format!("reading {}", self.path.display()));
-            }
+            let text = cache.read_foreground_verified(&self.path, memo, None)?;
+            cache.load_declarations_batch_item(&self.path, memo, None)?;
+            cache.presentation_foreground(&self.path, &text, memo)
         };
-        let fingerprint = text_fingerprint(&text);
-        if let Some(disk) = &mut self.disk
-            && disk.fingerprint == fingerprint
-        {
-            disk.stamp = stamp;
-        } else {
-            let source = Source::parse(parser, self.path.clone(), text, None)?;
-            self.disk = Some(DiskSymbols {
-                stamp,
-                fingerprint,
-                symbols: Rc::new(WorkspaceFileSymbols::new(key, &source, true)?),
-            });
+        match load() {
+            Ok(display) => Ok(LoadedProjection::Disk(Some(
+                display.workspace_symbols.clone(),
+            ))),
+            Err(error)
+                if error.downcast_ref::<io::Error>().is_some_and(|error| {
+                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData)
+                }) =>
+            {
+                Ok(LoadedProjection::Disk(None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn install(&mut self, key: &Path, projection: LoadedProjection) -> Result<()> {
+        match projection {
+            LoadedProjection::Overlay(version, projection) => {
+                if let Some((previous, _)) = &self.overlay
+                    && *previous == version
+                {
+                    return Ok(());
+                }
+                self.overlay = if !self.project_file && projection.package.is_none() {
+                    None
+                } else {
+                    Some((
+                        version,
+                        Rc::new(WorkspaceFileSymbols::new(key, &self.path, projection)?),
+                    ))
+                };
+            }
+            LoadedProjection::Disk(projection) => {
+                self.overlay = None;
+                self.verify_disk = false;
+                if let Some(projection) = projection {
+                    if self.disk.as_ref().is_none_or(|disk| {
+                        !Arc::ptr_eq(&disk.projection, &projection) && disk.projection != projection
+                    }) {
+                        self.disk = Some(Rc::new(WorkspaceFileSymbols::new(
+                            key, &self.path, projection,
+                        )?));
+                    }
+                } else {
+                    self.disk = None;
+                }
+            }
         }
         Ok(())
     }
 }
 
 impl WorkspaceFileSymbols {
-    fn new(key: &Path, source: &Source, project_file: bool) -> Result<Self> {
-        let outline = source.outline();
-        let package = outline.package.as_deref();
-        let mut file = Self {
+    fn new(key: &Path, path: &Path, projection: Arc<WorkspaceSymbolProjection>) -> Result<Self> {
+        let search_names = projection.names().map(SearchName::new).collect();
+        let package = projection.package.map(|id| projection.name(id));
+        let mut containers = HashMap::new();
+        for owner in projection.entries.iter().filter_map(|entry| entry.owner) {
+            if let Some(package) = package {
+                containers
+                    .entry(owner)
+                    .or_insert_with(|| format!("{package}.{}", projection.name(owner)));
+            }
+        }
+        Ok(Self {
             key: key.to_owned(),
-            uri: path_uri(&source.path)?,
-            package: package.map(|package| ContainerName::new(Some(package), None)),
-            entries: Vec::new(),
-        };
-        if !project_file && package.is_none() {
-            return Ok(file);
-        }
-        let mut owners = HashMap::new();
-        for symbol in &outline.symbols {
-            let receiver = symbol
-                .receiver
-                .as_ref()
-                .map(|receiver| type_container(&mut owners, package, &receiver.base));
-            file.push(source, symbol, receiver);
-            if !symbol.children().is_empty() {
-                let owner = type_container(&mut owners, package, &symbol.name);
-                file.push_members(source, symbol.children(), &owner);
-            }
-        }
-        Ok(file)
+            uri: path_uri(path)?,
+            package_folded: package.map(fold),
+            projection,
+            search_names,
+            containers,
+        })
     }
 
-    fn push_members(
-        &mut self,
-        source: &Source,
-        children: &[OutlineSymbol],
-        owner: &Rc<ContainerName>,
-    ) {
-        let mut previous_children = &[][..];
-        for symbol in children {
-            self.push(source, symbol, Some(Rc::clone(owner)));
-            let children = symbol.children();
-            // A multi-name field shares one AST for its inline type.
-            if !children.is_empty() && !std::ptr::eq(children, previous_children) {
-                self.push_members(source, children, owner);
-            }
-            previous_children = children;
-        }
+    fn rank_name(&self, id: WorkspaceSymbolName, query: &str) -> Option<MatchRank> {
+        self.search_names[id.index()].rank(self.projection.name(id), query)
     }
 
-    fn push(&mut self, source: &Source, symbol: &OutlineSymbol, owner: Option<Rc<ContainerName>>) {
-        self.entries.push(WorkspaceSymbolEntry {
-            name: SearchName::new(&symbol.name),
-            kind: symbol.kind,
-            owner,
-            range: source.byte_range(symbol.selection_range.clone()),
-        });
-    }
-
-    fn container<'a>(&'a self, entry: &'a WorkspaceSymbolEntry) -> Option<&'a ContainerName> {
-        entry.owner.as_deref().or(self.package.as_ref())
-    }
-}
-
-fn type_container<'a>(
-    owners: &mut HashMap<&'a str, Rc<ContainerName>>,
-    package: Option<&str>,
-    name: &'a str,
-) -> Rc<ContainerName> {
-    Rc::clone(
-        owners
-            .entry(name)
-            .or_insert_with(|| Rc::new(ContainerName::new(package, Some(name)))),
-    )
-}
-
-impl ContainerName {
-    fn new(package: Option<&str>, owner: Option<&str>) -> Self {
-        let display = match (package, owner) {
-            (Some(package), Some(owner)) => format!("{package}.{owner}"),
-            (Some(name), None) | (None, Some(name)) => name.to_owned(),
-            (None, None) => unreachable!("container requires a package or type name"),
-        };
-        Self {
-            display,
-            package: package.map(fold),
-            owner: owner.map(SearchName::new),
-        }
-    }
-
-    fn rank(&self, qualifier: &str) -> Option<MatchRank> {
-        match (&self.owner, qualifier.rsplit_once('.')) {
-            (Some(owner), None) if !qualifier.is_empty() => owner.rank(qualifier),
+    fn rank_qualifier(
+        &self,
+        entry: &WorkspaceSymbolDeclaration,
+        qualifier: &str,
+    ) -> Option<MatchRank> {
+        match (entry.owner, qualifier.rsplit_once('.')) {
+            (Some(owner), None) if !qualifier.is_empty() => self.rank_name(owner, qualifier),
             (Some(owner), Some((package, name)))
-                if !name.is_empty() && self.package.as_deref() == Some(package) =>
+                if !name.is_empty() && self.package_folded.as_deref() == Some(package) =>
             {
-                owner.rank(name)
+                self.rank_name(owner, name)
             }
-            (None, None) if self.package.as_deref() == Some(qualifier) => Some(MatchRank::Exact),
+            (None, None) if self.package_folded.as_deref() == Some(qualifier) => {
+                Some(MatchRank::Exact)
+            }
             _ => None,
         }
+    }
+
+    fn container(&self, entry: &WorkspaceSymbolDeclaration) -> Option<&str> {
+        if let Some(owner) = entry.owner {
+            return Some(
+                self.containers
+                    .get(&owner)
+                    .map_or_else(|| self.projection.name(owner), String::as_str),
+            );
+        }
+        self.projection.package.map(|id| self.projection.name(id))
     }
 }
 
 impl RankedMatch {
     fn sort_key(&self) -> impl Ord + '_ {
-        let entry = &self.file.entries[self.entry];
+        let entry = &self.file.projection.entries[self.entry];
         (
             self.rank,
             self.qualifier_rank,
-            entry.name.display.as_ref(),
-            self.file
-                .container(entry)
-                .map(|container| container.display.as_str()),
+            self.file.projection.name(entry.name),
+            self.file.container(entry),
             &self.file.key,
             entry.range.start,
             entry.range.end,
@@ -525,7 +737,6 @@ enum MatchRank {
 }
 
 struct SearchName {
-    display: Box<str>,
     folded: Option<Box<str>>,
     initials: Box<str>,
 }
@@ -553,14 +764,13 @@ impl SearchName {
             previous = Some(ch);
         }
         Self {
-            display: name.into(),
             folded: (folded != name).then(|| folded.into_boxed_str()),
             initials: initials.into_boxed_str(),
         }
     }
 
-    fn rank(&self, query: &str) -> Option<MatchRank> {
-        let name = self.folded.as_deref().unwrap_or(&self.display);
+    fn rank(&self, name: &str, query: &str) -> Option<MatchRank> {
+        let name = self.folded.as_deref().unwrap_or(name);
         if name == query {
             Some(MatchRank::Exact)
         } else if name.starts_with(query) {
@@ -591,10 +801,14 @@ fn is_subsequence(query: &str, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use lsp_types::{FileChangeType, Position, SymbolKind, TextDocumentContentChangeEvent};
+    use std::fs;
+
+    use lsp_types::{FileChangeType, Position, Range, SymbolKind, TextDocumentContentChangeEvent};
     use serde_json::json;
 
     use super::*;
+    use crate::semantic::definition::DefinitionKind;
+    use crate::semantic::package_index::{PackageLookup, PackageLookupFiles};
     use crate::test_support::TestProject;
 
     fn query(engine: &mut Engine, name: &str) -> Vec<SymbolInformation> {
@@ -603,7 +817,17 @@ mod tests {
             QueryProgress::Searching(search) => search,
             QueryProgress::Pending(load) => panic!("missing workspace for query {name}: {load:?}"),
         };
-        while !search.advance(engine).unwrap() {}
+        while !search.advance(engine).unwrap() {
+            while !search.ready(engine) {
+                crossbeam_channel::select! {
+                    recv(engine.shared_disk_wake()) -> wake => wake.unwrap(),
+                    recv(engine.open_parse_wake()) -> parsed => {
+                        engine.complete_open_parse(parsed.unwrap()).unwrap();
+                    }
+                    default(Duration::from_secs(10)) => panic!("workspace symbol search did not wake"),
+                }
+            }
+        }
         search.finish()
     }
 
@@ -641,7 +865,7 @@ mod tests {
             ("Else", "hs", None),
         ] {
             assert_eq!(
-                SearchName::new(name).rank(&fold(query)),
+                SearchName::new(name).rank(name, &fold(query)),
                 expected,
                 "{name} {query}"
             );
@@ -888,6 +1112,139 @@ mod tests {
         assert_eq!(names(query(&mut engine, "sample.init")), ["init", "init"]);
         assert!(query(&mut engine, "Excluded").is_empty());
         assert!(query(&mut engine, "_").is_empty());
+    }
+
+    #[test]
+    fn cold_search_warms_shared_declarations_and_package_candidates() {
+        let project = TestProject::new();
+        let use_text = "package sample\nvar Result = Sanitize(\"x\")\n";
+        let reference = project.write("reference.go", use_text);
+        let target = project.write(
+            "target.go",
+            "package sample\nconst Emoji = \"😀\"\nfunc Sanitize(s string) string { return s }\n",
+        );
+        let mut names = vec!["reference.go".to_owned(), "target.go".to_owned()];
+        let mut cold = vec![target.clone()];
+        for ordinal in 0..INDEX_FILE_BATCH {
+            let name = format!("sibling{ordinal:02}.go");
+            cold.push(project.write(&name, &format!("package sample\nvar Name{ordinal} int\n")));
+            names.push(name);
+        }
+        let files: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut engine = Engine::new(project.root.clone());
+        install(&mut engine, project.workspace(&files, true));
+        engine.open(reference.clone(), use_text.into(), 1).unwrap();
+        let cache = engine.state.shared_disk.clone();
+        assert!(cold.iter().all(|path| cache.counts(path) == (0, 0)));
+
+        let results = query(&mut engine, "Sanitize");
+        let expected_range = Range::new(Position::new(2, 5), Position::new(2, 13));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].kind, SymbolKind::FUNCTION);
+        assert_eq!(results[0].location.uri, path_uri(&target).unwrap());
+        assert_eq!(results[0].location.range, expected_range);
+        for path in &cold {
+            assert_eq!(cache.counts(path), (1, 1), "{}", path.display());
+            assert_eq!(cache.projection_counts(path), (0, 1), "{}", path.display());
+        }
+
+        let memo = QueryReadMemo::default();
+        {
+            let mut snapshot = engine.snapshot().with_foreground(&memo);
+            let workspace = snapshot.workspace().unwrap();
+            let package = workspace.package_of_file(&reference).unwrap();
+            let files = snapshot
+                .resolver(workspace)
+                .indexes
+                .lookup_files(package, None)
+                .unwrap();
+            assert!(matches!(files, PackageLookupFiles::Indexed(_)));
+            assert_eq!(
+                files
+                    .iter(PackageLookup::Symbol("Sanitize", None))
+                    .collect::<Vec<_>>(),
+                [target.as_path()],
+            );
+        }
+        assert!(matches!(
+            engine.definition_foreground(&reference, Position::new(1, 15), DefinitionKind::Declaration, &memo).unwrap(),
+            QueryProgress::Ready(Some((path, range))) if path == target && range == expected_range
+        ));
+        for path in &cold {
+            assert_eq!(cache.counts(path), (1, 1), "{}", path.display());
+            assert_eq!(cache.projection_counts(path), (0, 1), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn shared_projection_preserves_multiline_and_astral_member_positions() {
+        let project = TestProject::new();
+        project.write(
+            "positions.go",
+            concat!(
+                "package sample\n",
+                "var Prefix = `😀\n",
+                "tail`; var Multiline int\n",
+                "type Envelope struct {\n",
+                "    Left, Right struct {\n",
+                "        Normalize, 𐐀rea string\n",
+                "    }\n",
+                "}\n",
+            ),
+        );
+        let mut engine = Engine::new(project.root.clone());
+        install(&mut engine, project.workspace(&["positions.go"], true));
+        let multiline = query(&mut engine, "Multiline");
+        assert_eq!(
+            multiline[0].location.range,
+            Range::new(Position::new(2, 11), Position::new(2, 20))
+        );
+        let astral = query(&mut engine, "sample.Envelope.𐐀rea");
+        assert_eq!(astral.len(), 1);
+        assert_eq!(astral[0].kind, SymbolKind::FIELD);
+        assert_eq!(astral[0].container_name.as_deref(), Some("sample.Envelope"));
+        assert_eq!(
+            astral[0].location.range,
+            Range::new(Position::new(5, 19), Position::new(5, 24))
+        );
+    }
+
+    #[test]
+    fn pending_overlay_takes_priority_over_disk_symbols() {
+        let project = TestProject::new();
+        let path = project.write("overlay.go", "package sample\nvar NeedleDisk int\n");
+        let mut engine = Engine::new(project.root.clone());
+        install(&mut engine, project.workspace(&["overlay.go"], true));
+        let mut overlay = "package sample\nvar NeedleOverlay int\n".to_owned();
+        overlay.push_str(&format!(
+            "/* {} */",
+            " ".repeat(super::super::source::LARGE_OPEN_BYTES)
+        ));
+        engine.open(path.clone(), overlay, 1).unwrap();
+        assert!(engine.document_parse_pending(&path));
+        let symbols = query(&mut engine, "Needle");
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "NeedleOverlay");
+        assert_eq!(engine.state.shared_disk.counts(&path), (0, 0));
+    }
+
+    #[test]
+    fn graph_rebuild_revalidates_shared_disk_symbols_before_the_first_search() {
+        let project = TestProject::new();
+        let path = project.write("disk.go", "package sample\nvar NeedleOld int\n");
+        let mut engine = Engine::new(project.root.clone());
+        install(&mut engine, project.workspace(&["disk.go"], true));
+        engine
+            .state
+            .shared_disk
+            .load_declarations(&mut engine.state.parser, &path, None, None, None)
+            .unwrap();
+
+        project.write("disk.go", "package sample\nvar NeedleReplacement int\n");
+        install(&mut engine, project.workspace(&["disk.go"], true));
+        let symbols = query(&mut engine, "Needle");
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "NeedleReplacement");
     }
 
     #[test]
