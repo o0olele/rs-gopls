@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | 受阻 |
+| 状态 | 已完成 |
 | 创建日期 | 2026-11-28 |
 | 用户确认 | 2026-11-28 已确认原设计及方案一，采用 Windows 批量目录元数据与卷 USN 区间的包验收边界，并继续修复混合负载回归 |
-| 更新日期 | 2026-11-28 |
-| 完成日期 | 待填写 |
+| 更新日期 | 2026-11-29 |
+| 完成日期 | 2026-11-29 |
 
 ## 目标与范围
 
@@ -587,6 +587,8 @@ GoLand `GO-263.7307.354` PID 13148 在 LocalChat 原项目处于 Smart Mode，SD
 - 两盘 `definition` 首查 Max、`typeDefinition` 首查 P95 和 Max 均优于同轮空缓存及 `4c85e3f`。`definition` 命中档 P95 在 E: / C: 比同轮空缓存多 0.077/0.342 ms。`typeDefinition` 命中档 P95 比 GoLand 同进程复查多 0.688/0.672 ms，Max 多 1.116/1.113 ms，超过 1 ms 余量 0.116/0.113 ms。重复及撤回的少数 Max 高于历史。
 - 17,787 节点 Stage 2 慢组已大幅缩小。默认缓存仍有个别慢样本，`unresolved_ms` 和 `types_ms` P95 为 9.961/8.433 ms，禁用缓存为 7.969/7.311 ms。最终首次 Pull 默认关/开遥测为 238.949/239.216 ms，均恢复到各自 `4c85e3f` 对应值以内，开遥测比单一 239 ms 目标多 0.216 ms。Stage 2 可运行排队及冷补全 P95 达标。开遥测热补全 P95 达标，关遥测的 6.490 ms 比历史多 0.023 ms。退出至完整写出 P95 0.376 ms 仍高于 0.252 ms。其余尾值和复验样本保留在表中。
 - Phase 3.4 保持未勾选，完成日期待填写。恢复条件为上述尾指标在同口径多进程复验稳定达到目标。本次本地提交保留通过的正确性及性能改动和实测结果。
+
+2026-11-29 用户编辑器实测确认无问题，接受已记录的微幅/非阻塞尾差并结项
 
 [rootcause]: /C:/Users/rick/.gemini/antigravity-cli/brain/6241ac94-44b9-4565-8ea2-45fe75a34c2e/.system_generated/steps/137/output.txt
 [rea]: /C:/Users/rick/.gemini/antigravity-cli/brain/6241ac94-44b9-4565-8ea2-45fe75a34c2e/.system_generated/steps/154/output.txt
