@@ -12,7 +12,7 @@ use super::completion::{InferredMemo, prefilter::FileNames};
 use super::diagnostics::DiagnosticKeys;
 use super::index::{
     CachedNavigationText, CompletionRead, DiskIndex, FileIndex, IndexReader, IndexedSource,
-    active_package, draft_files,
+    PackageViewInputs, active_package, draft_files,
 };
 use super::navigation_trace::{NavigationProbe, record};
 use super::open_overlay::PendingOpen;
@@ -37,6 +37,7 @@ pub(crate) struct EngineSnapshot<'a> {
     graph_changes: &'a GraphChanges,
     documents: &'a HashMap<PathBuf, IndexedSource>,
     pending_documents: &'a HashMap<PathBuf, PendingOpen>,
+    disk_package_selections: &'a HashMap<PathBuf, super::disk_selection::DiskPackageSelection>,
     new_documents: &'a HashSet<PathBuf>,
     disk_index: &'a mut HashMap<PathBuf, DiskIndex>,
     shared_disk: &'a Arc<SharedDiskCache>,
@@ -52,6 +53,7 @@ pub(crate) struct EngineSnapshot<'a> {
     completion_source_generation: u64,
     installed_graph_generation: u64,
     diagnostic_file_changes: &'a HashMap<PathBuf, DiagnosticFileObservation>,
+    pending_package_watches: &'a HashSet<PathBuf>,
     diagnostic_keys: &'a RefCell<DiagnosticKeys>,
 }
 
@@ -83,6 +85,7 @@ impl EngineState {
             graph_changes: &self.graph_changes,
             documents: &self.documents,
             pending_documents: &self.pending_documents,
+            disk_package_selections: &self.disk_package_selections,
             new_documents: &self.new_documents,
             disk_index: &mut self.disk_index,
             shared_disk: &self.shared_disk,
@@ -101,6 +104,7 @@ impl EngineState {
             completion_source_generation: self.completion_source_generation,
             installed_graph_generation: self.completion_graph_generation,
             diagnostic_file_changes: &self.diagnostic_file_changes,
+            pending_package_watches: &self.pending_package_watches,
             diagnostic_keys: &self.diagnostic_keys,
         }
     }
@@ -351,6 +355,10 @@ impl<'a> EngineSnapshot<'a> {
         self.documents
     }
 
+    pub(super) fn pending_documents(&self) -> &'a HashMap<PathBuf, PendingOpen> {
+        self.pending_documents
+    }
+
     pub(super) fn new_documents(&self) -> &'a HashSet<PathBuf> {
         self.new_documents
     }
@@ -388,9 +396,22 @@ impl<'a> EngineSnapshot<'a> {
     ) -> Resolver<'a, 's> {
         let indexes = IndexReader {
             workspace,
+            package_view: self
+                .workspace
+                .filter(|installed| {
+                    self.installed_graph_generation > 0 && std::ptr::eq(*installed, workspace)
+                })
+                .map(|_| PackageViewInputs {
+                    graph: self.installed_graph_generation,
+                    changes: self.graph_changes,
+                    selections: self.disk_package_selections,
+                    disk_changes: self.diagnostic_file_changes,
+                    pending_watches: self.pending_package_watches,
+                }),
             parser: self.parser,
             shared_disk: self.shared_disk,
             foreground: self.foreground,
+            prefetch_builtin_type: false,
             documents: self.documents,
             pending_documents: Some(self.pending_documents),
             disk_index: self.disk_index,

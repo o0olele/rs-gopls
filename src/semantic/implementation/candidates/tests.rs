@@ -1,5 +1,5 @@
-use lsp_types::{Position, Range, TextDocumentContentChangeEvent};
-use serde_json::json;
+use lsp_types::{FileChangeType, Position, Range, TextDocumentContentChangeEvent};
+use serde_json::{Value, json};
 
 use super::*;
 use crate::test_support::TestProject;
@@ -7,7 +7,23 @@ use crate::test_support::TestProject;
 fn start_build(engine: &mut Engine) {
     assert!(engine.implementation_sources.pending());
     while engine.implementation_sources.build.is_none() {
-        assert!(engine.implementation_index_ready());
+        wait_for_idle_step(engine);
+        engine.advance_implementation_index().unwrap();
+    }
+}
+
+fn wait_for_idle_step(engine: &Engine) {
+    while !engine.implementation_index_ready() {
+        engine
+            .implementation_wake()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("idle postings work should become ready");
+    }
+}
+
+fn finish_idle(engine: &mut Engine) {
+    while engine.implementation_sources.pending() {
+        wait_for_idle_step(engine);
         engine.advance_implementation_index().unwrap();
     }
 }
@@ -38,6 +54,312 @@ fn replace_source(engine: &mut Engine, path: &Path, text: &str, version: i32) {
             version,
         )
         .unwrap();
+}
+
+fn install_view(engine: &mut Engine, project: &TestProject, packages: &[Value], tests: bool) {
+    let listing = packages
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    engine.include_tests = tests;
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, tests),
+    ));
+}
+
+fn location(path: &Path, name: &str, start: u32) -> (PathBuf, Range) {
+    (
+        path_key(path),
+        Range::new(
+            Position::new(1, start),
+            Position::new(1, start + name.encode_utf16().count() as u32),
+        ),
+    )
+}
+
+fn implementation_locations(engine: &mut Engine, contract: &Path) -> HashSet<(PathBuf, Range)> {
+    let results = implementations(engine, contract, 1);
+    let count = results.len();
+    let unique: HashSet<_> = results
+        .into_iter()
+        .map(|(path, range)| (path_key(&path), range))
+        .collect();
+    assert_eq!(
+        unique.len(),
+        count,
+        "test variants must deduplicate locations"
+    );
+    unique
+}
+
+fn queue_idle_probes(engine: &mut Engine) -> Receiver<ProbeJob> {
+    let (queue, jobs) = bounded(1);
+    engine.implementation_sources.worker.probe_queue = Some(queue);
+    jobs
+}
+
+fn next_idle_probe(engine: &mut Engine, jobs: &Receiver<ProbeJob>) -> ProbeJob {
+    while jobs.is_empty() {
+        wait_for_idle_step(engine);
+        engine.advance_implementation_index().unwrap();
+    }
+    jobs.try_recv().unwrap()
+}
+
+fn run_idle_probe(job: ProbeJob) {
+    assert!((1..=PROBE_BATCH_FILES).contains(&job.len()));
+    thread::spawn(move || job.run()).join().unwrap();
+}
+
+fn finish_controlled_probes(engine: &mut Engine, jobs: &Receiver<ProbeJob>) -> usize {
+    let mut batches = 0;
+    while engine.implementation_sources.pending() {
+        if let Ok(job) = jobs.try_recv() {
+            assert!(!engine.implementation_index_ready());
+            run_idle_probe(job);
+            batches += 1;
+        }
+        wait_for_idle_step(engine);
+        engine.advance_implementation_index().unwrap();
+    }
+    batches
+}
+
+#[test]
+fn idle_extraction_covers_cold_files_overlays_drafts_and_test_views_in_bounded_batches() {
+    let project = TestProject::new();
+    let contract = project.write(
+        "api/api.go",
+        "package api\ntype Reader interface { Read() }\n",
+    );
+    let cold = project.write(
+        "sample/cold.go",
+        "package sample\ntype /*😀*/ Cold struct{}\nfunc (Cold) Read() {}\n",
+    );
+    let overlay = project.write(
+        "sample/overlay.go",
+        "package sample\ntype DiskOnly struct{}\n",
+    );
+    let draft = cold.with_file_name("draft.go");
+    let internal = project.write(
+        "sample/cold_test.go",
+        "package sample\ntype Internal struct{}\nfunc (Internal) Read() {}\n",
+    );
+    let external = project.write(
+        "sample/external_test.go",
+        "package sample_test\ntype External struct{}\nfunc (External) Read() {}\n",
+    );
+    let mut production = vec!["cold.go".to_owned(), "overlay.go".to_owned()];
+    for index in 0..40 {
+        let name = format!("filler{index}.go");
+        project.write(&format!("sample/{name}"), "package sample\n");
+        production.push(name);
+    }
+    let mut internal_files = production.clone();
+    internal_files.push("cold_test.go".to_owned());
+    let directory = cold.parent().unwrap();
+    let packages = [
+        json!({"Dir": contract.parent().unwrap(), "ImportPath": "api", "Name": "api", "GoFiles": ["api.go"]}),
+        json!({"Dir": directory, "ImportPath": "sample", "Name": "sample", "GoFiles": production}),
+        json!({"Dir": directory, "ImportPath": "sample [sample.test]", "ForTest": "sample", "Name": "sample", "GoFiles": internal_files}),
+        json!({"Dir": directory, "ImportPath": "sample_test [sample.test]", "ForTest": "sample", "Name": "sample_test", "GoFiles": ["external_test.go"]}),
+    ];
+    let open = || {
+        let mut engine = Engine::new(project.root.clone());
+        install_view(&mut engine, &project, &packages, true);
+        engine
+            .open(
+                overlay.clone(),
+                "package sample\ntype Overlay struct{}\nfunc (Overlay) Read() {}\n".into(),
+                1,
+            )
+            .unwrap();
+        engine
+            .open(
+                draft.clone(),
+                "package sample\ntype Draft struct{}\nfunc (Draft) Read() {}\n".into(),
+                1,
+            )
+            .unwrap();
+        engine
+    };
+
+    let mut engine = open();
+    let jobs = queue_idle_probes(&mut engine);
+    let first = next_idle_probe(&mut engine, &jobs);
+    assert_eq!(jobs.capacity(), Some(1));
+    assert!(engine.implementation_sources.files.is_empty());
+    assert_eq!(engine.implementation_sources.sync_file_probes, 0);
+    assert!(
+        !engine.implementation_index_ready(),
+        "extraction is still held"
+    );
+    engine.advance_implementation_index().unwrap();
+    assert!(
+        jobs.is_empty(),
+        "only one extraction batch can be in flight"
+    );
+
+    run_idle_probe(first);
+    assert!(engine.implementation_sources.files.is_empty());
+    assert!(
+        finish_controlled_probes(&mut engine, &jobs) > 0,
+        "the worker must split the selected files into batches",
+    );
+    assert_eq!(engine.implementation_sources.sync_file_probes, 0);
+    assert!(engine.implementation_sources.background_file_probes >= 46);
+    assert!(!engine.state.navigation_texts.contains_key(&path_key(&cold)));
+    assert!(!engine.state.disk_index.contains_key(&path_key(&cold)));
+    let sources = &engine.implementation_sources;
+    for (id, file) in [
+        ("sample", &draft),
+        ("sample [sample.test]", &internal),
+        ("sample_test [sample.test]", &external),
+    ] {
+        assert!(
+            sources.packages[id]
+                .files
+                .iter()
+                .any(|path| path_key(path) == path_key(file))
+        );
+    }
+    let actual = implementation_locations(&mut engine, &contract);
+    assert_eq!(
+        actual,
+        HashSet::from([
+            location(&cold, "Cold", 12),
+            location(&overlay, "Overlay", 5),
+            location(&draft, "Draft", 5),
+            location(&internal, "Internal", 5),
+            location(&external, "External", 5),
+        ])
+    );
+    assert_eq!(actual, implementation_locations(&mut open(), &contract));
+}
+
+#[test]
+fn idle_batches_ready_before_edits_view_upgrades_and_disk_events_publish_nothing() {
+    let project = TestProject::new();
+    let contract = project.write(
+        "api/api.go",
+        "package api\ntype Reader interface { Read() }\n",
+    );
+    let cold = project.write(
+        "sample/cold.go",
+        "package sample\ntype BeforeDisk struct{}\nfunc (BeforeDisk) Read() {}\n",
+    );
+    let overlay = project.write("sample/overlay.go", "package sample\n");
+    let internal = project.write(
+        "sample/sample_test.go",
+        "package sample\ntype Internal struct{}\nfunc (Internal) Read() {}\n",
+    );
+    let directory = cold.parent().unwrap();
+    let packages = [
+        json!({"Dir": contract.parent().unwrap(), "ImportPath": "api", "Name": "api", "GoFiles": ["api.go"]}),
+        json!({"Dir": directory, "ImportPath": "sample", "Name": "sample", "GoFiles": ["cold.go", "overlay.go"]}),
+        json!({"Dir": directory, "ImportPath": "sample [sample.test]", "ForTest": "sample", "Name": "sample", "GoFiles": ["cold.go", "overlay.go", "sample_test.go"]}),
+    ];
+    let before = "package sample\ntype BeforeOverlay struct{}\nfunc (BeforeOverlay) Read() {}\n";
+    let after = "package sample\ntype AfterOverlay struct{}\nfunc (AfterOverlay) Read() {}\n";
+    let mut engine = Engine::new(project.root.clone());
+    install_view(&mut engine, &project, &packages[..2], false);
+    engine.open(overlay.clone(), before.into(), 1).unwrap();
+    let jobs = queue_idle_probes(&mut engine);
+    let ready_batch = |engine: &mut Engine| {
+        let job = next_idle_probe(engine, &jobs);
+        let cancelled = job.cancelled.clone();
+        run_idle_probe(job);
+        assert!(engine.implementation_index_ready());
+        assert!(engine.implementation_sources.files.is_empty());
+        assert_eq!(engine.implementation_sources.background_file_probes, 0);
+        cancelled
+    };
+
+    let old_edit = ready_batch(&mut engine);
+    replace_source(&mut engine, &overlay, after, 2);
+    assert!(old_edit.load(Relaxed));
+
+    let old_view = ready_batch(&mut engine);
+    install_view(&mut engine, &project, &packages, true);
+    assert!(old_view.load(Relaxed));
+
+    let old_disk = ready_batch(&mut engine);
+    project.write(
+        "sample/cold.go",
+        "package sample\ntype UpdatedDisk struct{}\nfunc (UpdatedDisk) Read() {}\n",
+    );
+    engine.file_changed(&cold, FileChangeType::CHANGED);
+    assert!(old_disk.load(Relaxed));
+    assert!(engine.implementation_sources.files.is_empty());
+    assert_eq!(engine.implementation_sources.background_file_probes, 0);
+    assert!(engine.implementation_sources.postings.is_none());
+
+    install_view(&mut engine, &project, &packages, true);
+    engine.implementation_sources.worker.probe_queue = None;
+    finish_idle(&mut engine);
+    assert_eq!(engine.implementation_sources.sync_file_probes, 0);
+    assert_eq!(
+        engine
+            .implementation_sources
+            .worker
+            .probe_queue
+            .as_ref()
+            .unwrap()
+            .capacity(),
+        Some(1),
+    );
+    let actual = implementation_locations(&mut engine, &contract);
+    assert_eq!(
+        actual,
+        HashSet::from([
+            location(&cold, "UpdatedDisk", 5),
+            location(&overlay, "AfterOverlay", 5),
+            location(&internal, "Internal", 5),
+        ])
+    );
+
+    let mut rebuilt = Engine::new(project.root.clone());
+    install_view(&mut rebuilt, &project, &packages, true);
+    rebuilt.open(overlay, after.into(), 2).unwrap();
+    assert_eq!(actual, implementation_locations(&mut rebuilt, &contract));
+}
+
+#[test]
+fn idle_publication_rejects_a_disk_revision_changed_after_extraction() {
+    let project = TestProject::new();
+    let path = project.write(
+        "sample.go",
+        "package sample\ntype T struct{}\nfunc (T) Before() {}\n",
+    );
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["sample.go"], false),
+    ));
+    let jobs = queue_idle_probes(&mut engine);
+    run_idle_probe(next_idle_probe(&mut engine, &jobs));
+    assert!(engine.implementation_index_ready());
+
+    project.write(
+        "sample.go",
+        "package sample\ntype T struct{}\nfunc (T) AfterReplacement() {}\n",
+    );
+    engine.advance_implementation_index().unwrap();
+    assert!(
+        !engine
+            .implementation_sources
+            .files
+            .contains_key(&path_key(&path))
+    );
+    assert_eq!(engine.implementation_sources.background_file_probes, 0);
+    assert_eq!(engine.implementation_sources.sync_file_probes, 0);
+
+    assert_eq!(finish_controlled_probes(&mut engine, &jobs), 1);
+    let postings = engine.implementation_sources.postings.as_ref().unwrap();
+    assert!(!postings.receivers.contains_key("Before"));
+    assert!(postings.receivers.contains_key("AfterReplacement"));
 }
 
 #[test]

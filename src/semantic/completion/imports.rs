@@ -1102,10 +1102,16 @@ impl Search {
                     && !cache.sdk_exports.contains_key(key)
                     && scanning.insert(key.clone())
                 {
+                    let observation = if matcher.is_some() && job.files.len() >= BATCH_SIZE {
+                        resolver.indexes.listed_completion_observation(path)
+                    } else {
+                        None
+                    };
                     self.scans.push(Input {
                         key: key.clone(),
                         path: path.clone(),
                         project: job.entry.project,
+                        observation,
                         matcher: matcher.map(|matcher| matcher.owned()),
                     });
                 }

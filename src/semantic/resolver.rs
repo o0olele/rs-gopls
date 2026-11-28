@@ -12,7 +12,7 @@ use tree_sitter::Node;
 use super::index::{IndexReader, SourceRev};
 use super::inference_memo::{InferenceKey, InferenceMemo, InferenceMode, Lookup};
 use super::navigation_trace::record;
-use super::package_index::PackageLookup;
+use super::package_index::{PackageLookup, PackageLookupFiles};
 use super::source::{
     Import, ReferenceQuery, Source, check_optional_cancelled, is_declaration_name,
     is_type_declaration, node_text,
@@ -201,7 +201,14 @@ pub(super) struct Resolver<'w, 'idx> {
     symbol_memo_hits: usize,
 }
 
-type SymbolMemo<'w> = HashMap<(&'w str, String, Option<String>), Option<ResolvedSymbol<'w>>>;
+type SymbolMemo<'w> = HashMap<&'w str, PackageSymbols<'w>>;
+type SymbolNames<'w> = HashMap<String, Option<ResolvedSymbol<'w>>>;
+
+#[derive(Default)]
+struct PackageSymbols<'w> {
+    declarations: SymbolNames<'w>,
+    members: HashMap<String, SymbolNames<'w>>,
+}
 
 impl<'w, 'idx> Resolver<'w, 'idx> {
     pub(super) fn new(
@@ -293,6 +300,7 @@ impl<'w> Resolver<'w, '_> {
         reference: ReferenceQuery<'_>,
         root: &Path,
     ) -> Result<Option<(PathBuf, Range)>> {
+        self.indexes.prefetch_builtin_type = true;
         let ty = match reference {
             ReferenceQuery::Name(name) => return self.name_type_location(from, source, name, root),
             ReferenceQuery::Member { receiver, name } => {
@@ -464,6 +472,9 @@ impl<'w> Resolver<'w, '_> {
         for _ in 0..MAX_TYPE_DEPTH {
             match ty.kind {
                 TypeKind::Named { name, .. } => {
+                    if let Some(location) = self.indexes.indexed_type_location(ty.package, &name)? {
+                        return Ok(Some(location));
+                    }
                     if let Some(symbol) = self.find_symbol(ty.package, &name, None)? {
                         return Ok(matches!(symbol.symbol.kind, SymbolKind::Type)
                             .then(|| symbol.location()));
@@ -1157,12 +1168,18 @@ impl<'w> Resolver<'w, '_> {
         };
         match &owner.kind {
             TypeKind::Named { name, .. } => {
-                let files = self.indexes.lookup_files(owner.package)?;
-                for file in files.iter(PackageLookup::Receiver(name)) {
+                let lookup = PackageLookup::Receiver(name.as_str());
+                let files = self.indexes.lookup_files(owner.package, Some(lookup))?;
+                for (ordinal, file) in files.iter(lookup).enumerate() {
                     self.check_cancelled()?;
                     let cancelled = self.indexes.cancelled;
                     let mut symbols = Vec::new();
-                    for (name, symbol) in self.indexes.file_index(file)?.symbols.members_of(name) {
+                    for (name, symbol) in self
+                        .indexes
+                        .lookup_file_index(&files, ordinal, file)?
+                        .symbols
+                        .members_of(name)
+                    {
                         check_optional_cancelled(cancelled)?;
                         symbols.push((name.to_owned(), symbol.clone()));
                     }
@@ -1323,24 +1340,50 @@ impl<'w> Resolver<'w, '_> {
         name: &str,
         receiver: Option<&str>,
     ) -> Result<Option<ResolvedSymbol<'w>>> {
-        let Some(symbols) = &self.symbols else {
+        if self.symbols.is_none() {
             return self.find_symbol_in_files(package, name, receiver);
-        };
-        let key = (
-            package.id.as_str(),
-            name.to_owned(),
-            receiver.map(str::to_owned),
-        );
-        if let Some(cached) = symbols.get(&key) {
+        }
+        self.project_symbol(package, name, receiver, |symbol| symbol.cloned())
+    }
+
+    pub(super) fn has_symbol(&mut self, package: &'w Package, name: &str) -> Result<bool> {
+        self.project_symbol(package, name, None, |symbol| symbol.is_some())
+    }
+
+    fn project_symbol<T>(
+        &mut self,
+        package: &'w Package,
+        name: &str,
+        receiver: Option<&str>,
+        project: impl FnOnce(Option<&ResolvedSymbol<'w>>) -> T,
+    ) -> Result<T> {
+        let id = package.id.as_str();
+        let cached = self.symbols.as_ref().and_then(|symbols| {
+            let package = symbols.get(id)?;
+            let names = match receiver {
+                Some(owner) => package.members.get(owner)?,
+                None => &package.declarations,
+            };
+            names.get(name)
+        });
+        if let Some(cached) = cached {
             #[cfg(test)]
             {
                 self.symbol_memo_hits += 1;
             }
-            return Ok(cached.clone());
+            return Ok(project(cached.as_ref()));
         }
         let result = self.find_symbol_in_files(package, name, receiver)?;
-        self.symbols.as_mut().unwrap().insert(key, result.clone());
-        Ok(result)
+        let projected = project(result.as_ref());
+        if let Some(symbols) = &mut self.symbols {
+            let package = symbols.entry(id).or_default();
+            let names = match receiver {
+                Some(owner) => package.members.entry(owner.to_owned()).or_default(),
+                None => &mut package.declarations,
+            };
+            names.insert(name.to_owned(), result);
+        }
+        Ok(projected)
     }
 
     fn find_symbol_in_files(
@@ -1366,8 +1409,19 @@ impl<'w> Resolver<'w, '_> {
                 completion_revision: None,
             }));
         }
-        let files = self.indexes.lookup_files(package)?;
-        for file in files.iter(PackageLookup::Symbol(name, receiver)) {
+        let lookup = PackageLookup::Symbol(name, receiver);
+        let files = self.indexes.lookup_files(package, Some(lookup))?;
+        let candidates = files.iter(lookup);
+        if self.indexes.navigation.is_some()
+            && receiver.is_none()
+            && matches!(&files, PackageLookupFiles::Indexed(_))
+            && candidates.size_hint().1 == Some(0)
+        {
+            record(self.indexes.navigation, |counts| {
+                counts.package_index_negative_names += 1
+            });
+        }
+        for (ordinal, file) in candidates.enumerate() {
             self.check_cancelled()?;
             let index =
                 if receiver.is_none() && self.indexes.completion.is_some() && !package.load_error {
@@ -1377,7 +1431,7 @@ impl<'w> Resolver<'w, '_> {
                         |names| names.may_declare(name),
                     )?
                 } else {
-                    Some(self.indexes.file_index(file)?)
+                    Some(self.indexes.lookup_file_index(&files, ordinal, file)?)
                 };
             let Some(index) = index.map(|index| &index.symbols) else {
                 continue;

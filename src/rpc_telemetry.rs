@@ -47,6 +47,9 @@ struct RequestTrace {
     workspace_wait: Duration,
     shared_source_wait: Duration,
     shared_source_replays: u32,
+    shared_batches: u32,
+    shared_batch_advances: u32,
+    shared_load_queue_full: u32,
     shared_disk: telemetry::SharedDiskStats,
     phases: Phases,
     navigation: Option<NavigationTrace>,
@@ -105,6 +108,9 @@ pub(super) fn begin(request: &Request, method: &'static str) -> Step {
                 workspace_wait: Duration::ZERO,
                 shared_source_wait: Duration::ZERO,
                 shared_source_replays: 0,
+                shared_batches: 0,
+                shared_batch_advances: 0,
+                shared_load_queue_full: 0,
                 shared_disk: telemetry::SharedDiskStats::default(),
                 phases: Phases::default(),
                 navigation: NavigationTrace::new(request, received, document),
@@ -136,7 +142,7 @@ impl Step {
                 requests.account_step(previous, start);
             }
             let context = requests.entries.get_mut(id).map(|trace| {
-                trace.finish_wait(start, true);
+                trace.finish_wait(start);
                 trace.context
             });
             (previous, context)
@@ -176,7 +182,7 @@ impl Requests {
 
     fn take_trace(&mut self, id: &RequestId, end: Instant) -> Option<RequestTrace> {
         let mut trace = self.entries.remove(id)?;
-        trace.finish_wait(end, false);
+        trace.finish_wait(end);
         if let Some(active) = &self.active
             && &active.id == id
         {
@@ -188,15 +194,12 @@ impl Requests {
 }
 
 impl RequestTrace {
-    fn finish_wait(&mut self, end: Instant, resumed: bool) {
+    fn finish_wait(&mut self, end: Instant) {
         if let Some((kind, start)) = self.waiting.take() {
             let elapsed = end.saturating_duration_since(start);
             match kind {
                 Wait::Workspace => self.workspace_wait += elapsed,
-                Wait::SharedSource => {
-                    self.shared_source_wait += elapsed;
-                    self.shared_source_replays += u32::from(resumed);
-                }
+                Wait::SharedSource => self.shared_source_wait += elapsed,
             }
         }
     }
@@ -288,6 +291,34 @@ pub(super) fn wait_shared_source() {
     note_wait(None::<fn() -> &'static str>, Some(Wait::SharedSource));
 }
 
+pub(super) fn record_shared_source_replay() {
+    record_shared_progress(|trace| trace.shared_source_replays += 1);
+}
+
+pub(super) fn note_shared_batch() {
+    record_shared_progress(|trace| trace.shared_batches += 1);
+}
+
+pub(super) fn note_shared_batch_progress() {
+    record_shared_progress(|trace| trace.shared_batch_advances += 1);
+}
+
+pub(crate) fn note_shared_load_queue_full() {
+    record_shared_progress(|trace| trace.shared_load_queue_full += 1);
+}
+
+fn record_shared_progress(record: impl FnOnce(&mut RequestTrace)) {
+    if telemetry::enabled() {
+        REQUESTS.with_borrow_mut(|requests| {
+            if let Some(active) = &requests.active
+                && let Some(trace) = requests.entries.get_mut(&active.id)
+            {
+                record(trace);
+            }
+        });
+    }
+}
+
 fn note_wait(reason: Option<impl FnOnce() -> &'static str>, kind: Option<Wait>) -> &'static str {
     if !telemetry::enabled() {
         return "request";
@@ -301,7 +332,7 @@ fn note_wait(reason: Option<impl FnOnce() -> &'static str>, kind: Option<Wait>) 
             }
             if let Some(kind) = kind {
                 let now = Instant::now();
-                trace.finish_wait(now, false);
+                trace.finish_wait(now);
                 trace.waiting = Some((kind, now));
             }
             return trace.method;
@@ -463,6 +494,9 @@ pub(super) fn responding(response: &Response) {
     trace.fields["workspace_wait_ms"] = json!(telemetry::millis(trace.workspace_wait));
     trace.fields["shared_source_wait_ms"] = json!(telemetry::millis(trace.shared_source_wait));
     trace.fields["shared_source_replay_count"] = json!(trace.shared_source_replays);
+    trace.fields["shared_batch_count"] = json!(trace.shared_batches);
+    trace.fields["shared_batch_advance_count"] = json!(trace.shared_batch_advances);
+    trace.fields["shared_load_queue_full_count"] = json!(trace.shared_load_queue_full);
     trace.shared_disk.add_fields(&mut trace.fields);
     if !trace.phases.elapsed.is_empty() {
         trace.fields["phases_ms"] = json!(trace.phases.elapsed);
@@ -524,6 +558,9 @@ mod tests {
                     workspace_wait: Duration::ZERO,
                     shared_source_wait: Duration::ZERO,
                     shared_source_replays: 0,
+                    shared_batches: 0,
+                    shared_batch_advances: 0,
+                    shared_load_queue_full: 0,
                     shared_disk: telemetry::SharedDiskStats::default(),
                     phases: Phases::default(),
                     navigation: None,

@@ -189,9 +189,11 @@ impl ReferenceWorkerSnapshot {
         };
         let indexes = IndexReader {
             workspace: &self.workspace,
+            package_view: None,
             parser,
             shared_disk: &self.shared_disk,
             foreground: None,
+            prefetch_builtin_type: false,
             drafts: draft_files(&self.workspace, &documents, &self.new_documents),
             documents: &documents,
             pending_documents: None,

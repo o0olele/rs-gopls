@@ -684,12 +684,12 @@ fn member_declarations<'s>(
 }
 
 pub(in crate::semantic) struct DiagnosticPackageNames {
-    globals: Arc<HashMap<String, OutlineKind>>,
-    first_globals: HashMap<String, usize>,
-    first_methods: HashMap<String, HashMap<String, usize>>,
-    direct_fields: HashMap<String, HashSet<String>>,
-    paths: Vec<PathBuf>,
-    incomplete: bool,
+    pub(in crate::semantic) globals: Arc<HashMap<String, OutlineKind>>,
+    pub(in crate::semantic) first_globals: HashMap<String, usize>,
+    pub(in crate::semantic) first_methods: HashMap<String, HashMap<String, usize>>,
+    pub(in crate::semantic) direct_fields: HashMap<String, HashSet<String>>,
+    pub(in crate::semantic) paths: Vec<PathBuf>,
+    pub(in crate::semantic) incomplete: bool,
 }
 
 impl DiagnosticPackageNames {

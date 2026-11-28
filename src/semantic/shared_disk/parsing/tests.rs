@@ -33,7 +33,9 @@ fn full_first_supplies_concurrent_declarations() {
         let declarations = declarations.join().unwrap().unwrap();
         assert!(Arc::ptr_eq(
             &declarations.declarations,
-            &cache.cached_declarations(&declarations.text).unwrap()
+            &cache
+                .cached_declarations(declarations.text.as_ref().unwrap())
+                .unwrap()
         ));
     });
     assert_eq!(cache.projection_counts(&path), (1, 1));
@@ -88,16 +90,11 @@ fn malformed_stub_hands_off_to_running_full_parse() {
         let full = full.join().unwrap().unwrap().into_indexed();
         assert!(full.tree.root_node().has_error());
         assert!(!stub.declarations.reliable_declarations);
+        let key = ContentKey::new(stub.text.as_ref().unwrap());
         assert!(matches!(
-            cache
-                .parsed
-                .lock()
-                .unwrap()
-                .declarations
-                .peek(&ContentKey::new(&stub.text)),
+            cache.parsed.lock().unwrap().declarations.peek(&key),
             Some(DeclarationProjection::FullRecovery(_))
         ));
-        let key = ContentKey::new(&stub.text);
         cache.parsed.lock().unwrap().declarations.remove(&key);
         let refilled = cache.source_declarations(&full, None).unwrap();
         assert!(!refilled.reliable_declarations);
@@ -128,7 +125,7 @@ fn projection_eviction_and_oversized_delivery_release_unpinned_entries() {
         .load_declarations(&mut parser, &first, None, None, None)
         .unwrap();
     let first_weak = Arc::downgrade(&first_result.declarations);
-    let first_text = first_result.text.clone();
+    let first_text = first_result.text.clone().unwrap();
     drop(first_result);
     let second_result = cache
         .load_declarations(&mut parser, &second, None, None, None)
@@ -139,8 +136,16 @@ fn projection_eviction_and_oversized_delivery_release_unpinned_entries() {
         .load_declarations(&mut parser, &large, None, None, None)
         .unwrap();
     assert!(large.declarations.index.symbols.declaration("F").is_some());
-    assert!(cache.cached_declarations(&large.text).is_none());
-    assert!(cache.cached_declarations(&second_result.text).is_some());
+    assert!(
+        cache
+            .cached_declarations(large.text.as_ref().unwrap())
+            .is_none()
+    );
+    assert!(
+        cache
+            .cached_declarations(second_result.text.as_ref().unwrap())
+            .is_some()
+    );
     assert!(cache.parsed.lock().unwrap().loading.is_empty());
 }
 
@@ -224,7 +229,7 @@ fn watched_change_during_stub_build_cannot_bind_old_declarations() {
                 .declaration("Old")
                 .is_none()
         );
-        assert!(cache.validates_read(&path, &actual.text));
+        assert!(cache.validates_read(&path, actual.text.as_ref().unwrap()));
     });
     assert_eq!(cache.projection_counts(&path), (0, 2));
 }
@@ -264,7 +269,9 @@ fn cancelled_declaration_producer_and_subscriber_leave_other_waiter_intact() {
         let survivor = survivor.join().unwrap().unwrap();
         assert!(Arc::ptr_eq(
             &survivor.declarations,
-            &cache.cached_declarations(&survivor.text).unwrap()
+            &cache
+                .cached_declarations(survivor.text.as_ref().unwrap())
+                .unwrap()
         ));
     });
     assert_eq!(cache.projection_counts(&path), (0, 1));

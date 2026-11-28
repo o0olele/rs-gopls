@@ -449,12 +449,14 @@ fn eager_target_markup(
     };
     let disk = Arc::clone(snapshot.shared_disk());
     if let Some(source) = request.declarations(&key)
-        && source
-            .text
-            .read_ticket
-            .as_ref()
-            .is_some_and(|ticket| ticket.source_revision() == *expected)
-        && disk.validates_read(&target.file, &source.text)
+        && source.ticket.as_ref().is_some_and(|ticket| {
+            ticket.source_revision() == *expected
+                && disk.validates_ticket(
+                    &target.file,
+                    ticket,
+                    source.text.as_ref().map(|text| &text.text),
+                )
+        })
     {
         return declaration_markup(&source.declarations, target.range, caps);
     }
@@ -462,7 +464,7 @@ fn eager_target_markup(
     let source = disk
         .load_documentation(snapshot.parser(), &target.file, None, cancelled, None)
         .ok()?;
-    let actual = source.text.read_ticket.as_ref()?.source_revision();
+    let actual = source.ticket.as_ref()?.source_revision();
     if actual != *expected {
         return None;
     }

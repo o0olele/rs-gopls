@@ -15,7 +15,8 @@ use crate::semantic::index::{DeclarationSummary, FileIndex, IndexedSource};
 use crate::semantic::resolver::untyped_default;
 use crate::semantic::source::{DiagnosticImport, EditorNames, Import, check_cancelled, node_text};
 use crate::symbols::{
-    DiagnosticOutline, FunctionSignature, SymbolKind, collect_diagnostic_outline, named_type_name,
+    DiagnosticOutline, FunctionSignature, SymbolKind, WorkspaceSymbolProjection,
+    collect_declaration_outlines, named_type_name,
 };
 
 /// File declarations derived from the exact bytes in the content key. All
@@ -28,26 +29,27 @@ pub(in crate::semantic) struct SharedDeclarations {
     pub(in crate::semantic) editor_names: Arc<EditorNames>,
     pub(in crate::semantic) diagnostic_imports: Arc<[DiagnosticImport]>,
     pub(in crate::semantic) outline: DiagnosticOutline,
+    pub(in crate::semantic) workspace_symbols: Arc<WorkspaceSymbolProjection>,
     pub(in crate::semantic) presentation: HashMap<Range, DeclPresentation>,
     pub(in crate::semantic) package_doc: Option<(Arc<str>, Arc<str>)>,
-    initializers: Vec<InitStub>,
-    cache_weight: usize,
+    pub(super) initializers: Vec<InitStub>,
+    pub(super) cache_weight: usize,
 }
 
 pub(in crate::semantic) struct DeclPresentation {
     pub(in crate::semantic) documentation: Option<Arc<str>>,
-    hover: Option<HoverSignature>,
+    pub(super) hover: Option<HoverSignature>,
     // The indexed callable retains the receiver and parameter types.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::semantic) callable: Option<Arc<FunctionSignature>>,
-    kind_override: Option<CompletionItemKind>,
-    detail: Option<Box<str>>,
-    label_suffix: Option<Box<str>>,
-    deprecated: bool,
-    has_parameters: bool,
+    pub(super) kind_override: Option<CompletionItemKind>,
+    pub(super) detail: Option<Box<str>>,
+    pub(super) label_suffix: Option<Box<str>>,
+    pub(super) deprecated: bool,
+    pub(super) has_parameters: bool,
 }
 
-enum HoverSignature {
+pub(super) enum HoverSignature {
     CompletionDetail,
     Separate(Box<str>),
 }
@@ -81,7 +83,7 @@ pub(in crate::semantic) struct InitStub {
     pub(in crate::semantic) untyped_default: Option<&'static str>,
 }
 
-const ARC_HEADER: usize = 2 * size_of::<usize>();
+pub(super) const ARC_HEADER: usize = 2 * size_of::<usize>();
 
 impl SharedDeclarations {
     pub(in crate::semantic) fn collect(
@@ -93,7 +95,10 @@ impl SharedDeclarations {
         let reliable_declarations = has_reliable_declarations(root, Some(cancelled))?;
         let reliable_package_scope =
             reliable_declarations && has_reliable_package_scope(root, Some(cancelled))?;
-        let outline = collect_diagnostic_outline(&source.tree, &source.text, Some(cancelled))?;
+        let (outline, workspace_symbols) =
+            collect_declaration_outlines(&source.tree, &source.text, cancelled, |offset| {
+                source.lines.position(&source.text, offset)
+            })?;
         let mut presentation = HashMap::new();
         let mut docs = HashSet::<Arc<str>>::new();
         let mut intern_doc = |documentation: String| {
@@ -161,6 +166,7 @@ impl SharedDeclarations {
             editor_names: source.editor_names.clone(),
             diagnostic_imports: source.diagnostic_imports.clone(),
             outline,
+            workspace_symbols: Arc::new(workspace_symbols),
             presentation,
             package_doc,
             initializers,
@@ -186,7 +192,7 @@ impl SharedDeclarations {
         self.cache_weight
     }
 
-    fn measure(&self, documentation_weight: usize) -> usize {
+    pub(super) fn measure(&self, documentation_weight: usize) -> usize {
         size_of::<Self>()
             + ARC_HEADER
             + size_of::<FileIndex>()
@@ -206,6 +212,9 @@ impl SharedDeclarations {
             + ARC_HEADER
             + diagnostic_import_weight(&self.diagnostic_imports)
             + self.outline.heap_weight()
+            + ARC_HEADER
+            + size_of::<WorkspaceSymbolProjection>()
+            + self.workspace_symbols.heap_weight()
             + (self.presentation.capacity() * 8).div_ceil(7)
                 * (size_of::<(Range, DeclPresentation)>() + 1)
             + self
@@ -355,6 +364,8 @@ mod tests {
             "    // Count is a documented constant.\n",
             "    Count = 5 // inline documentation\n",
             ")\n",
+            "type Envelope struct { Left, Right struct { Nested string } }\n",
+            "type Filter interface { io.Reader; Keep() bool }\n",
             "var First, Second = (\"🙂\"), -2; var Tail int\n",
         );
         let path = Path::new("sample.go");
@@ -381,6 +392,7 @@ mod tests {
             SharedDeclarations::collect(&IndexedSource::new(elided, None), &cancelled).unwrap();
         assert!(elided.reliable_declarations && elided.reliable_package_scope);
         assert_eq!(elided.summary, full.summary);
+        assert_eq!(elided.workspace_symbols, full.workspace_symbols);
 
         let projected = |name, default_kind| {
             let (elided_symbol, full_symbol) = (

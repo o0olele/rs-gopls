@@ -15,6 +15,7 @@ use crate::workspace_roots::{folder_groups, use_module_auto};
 mod inputs;
 mod load_trace;
 mod process;
+mod stub_context;
 use inputs::PackageInputs;
 pub(crate) use load_trace::{CommandTrace, LoadTrace};
 pub(crate) use process::{CancelToken, check_load_cancelled, command_output};
@@ -57,6 +58,8 @@ pub(crate) struct PackageLoadError {
 
 pub struct Package {
     pub id: String,
+    raw_import_path: String,
+    raw_for_test: String,
     pub name: String,
     pub files: Vec<PathBuf>,
     pub(crate) load_error: bool,
@@ -78,6 +81,7 @@ pub struct Workspace {
     package_errors: Vec<PackageLoadError>,
     group_scopes: Vec<GroupScope>,
     group_imports: Vec<HashMap<String, String>>,
+    stub_contexts: Vec<Option<stub_context::Context>>,
     packages: BTreeMap<String, Package>,
     file_packages: HashMap<PathBuf, String>,
     importers: HashMap<String, Vec<String>>,
@@ -96,6 +100,10 @@ pub(crate) struct DiagnosticFileStamp {
 }
 
 impl DiagnosticFileStamp {
+    pub(crate) fn new(modified: Option<SystemTime>, len: u64) -> Self {
+        Self { modified, len }
+    }
+
     pub(crate) fn revision_parts(&self) -> (Option<SystemTime>, u64) {
         (self.modified, self.len)
     }
@@ -126,10 +134,7 @@ impl DiagnosticFileObservation {
 
 impl From<Metadata> for DiagnosticFileStamp {
     fn from(metadata: Metadata) -> Self {
-        Self {
-            modified: metadata.modified().ok(),
-            len: metadata.len(),
-        }
+        Self::new(metadata.modified().ok(), metadata.len())
     }
 }
 
@@ -210,6 +215,7 @@ impl Workspace {
         let mut roots = BTreeSet::new();
         let mut scopes = Vec::with_capacity(groups.len());
         let mut listing = PackageListing::default();
+        let mut stub_contexts = Vec::with_capacity(groups.len());
         for group in groups {
             check_load_cancelled(cancelled)?;
             let _trace = LoadTrace::group(scopes.len());
@@ -223,14 +229,32 @@ impl Workspace {
                     .collect(),
             };
             scope.folders.sort_unstable();
+            let mut stub_context = None;
             let packages = group.roots.and_then(|directories| {
                 let keys: Vec<_> = directories
                     .iter()
                     .map(|dir| path_key(&dir.canonicalize().unwrap_or_else(|_| dir.clone())))
                     .collect();
                 scope.roots.extend(keys.iter().cloned());
-                let packages =
-                    list_packages(folder, &directories, include_tests, environment, cancelled)?;
+                let module_auto = use_module_auto(folder, environment, cancelled)?;
+                if crate::semantic::stub_cache_enabled() {
+                    stub_context = stub_context::capture(
+                        folder,
+                        &directories,
+                        include_tests,
+                        environment,
+                        module_auto,
+                        cancelled,
+                    );
+                }
+                let packages = list_packages(
+                    folder,
+                    &directories,
+                    include_tests,
+                    environment,
+                    module_auto,
+                    cancelled,
+                )?;
                 roots.extend(keys);
                 Ok(packages)
             });
@@ -241,6 +265,7 @@ impl Workspace {
             scope.roots.sort_unstable();
             scope.roots.dedup();
             scopes.push(scope);
+            stub_contexts.push(stub_context);
         }
         check_load_cancelled(cancelled)?;
         let mut workspace = Self::from_listing(
@@ -253,6 +278,7 @@ impl Workspace {
             cancelled,
         )?;
         workspace.rename_inputs = inputs;
+        workspace.stub_contexts = stub_contexts;
         check_load_cancelled(cancelled)?;
         load_trace::graph_built(&workspace);
         Ok(workspace)
@@ -329,6 +355,7 @@ impl Workspace {
             package_errors: errors,
             group_scopes,
             group_imports,
+            stub_contexts: Vec::new(),
             packages,
             file_packages,
             importers,
@@ -443,6 +470,17 @@ impl Workspace {
         // Package discovery may have read a previous revision before the
         // post-listing metadata scan sampled this file.
         (stamp.modified? <= self.load_started_at).then_some(stamp)
+    }
+
+    pub(crate) fn verified_selection_stamp(
+        &self,
+        key: &Path,
+        change: Option<&DiagnosticFileObservation>,
+    ) -> Option<DiagnosticFileStamp> {
+        match change {
+            Some(change) if change.observed_at >= self.diagnostic_observed_at => change.stamp,
+            _ => self.selection_baseline_stamp(key),
+        }
     }
 
     pub(crate) fn total_load_failure(&self) -> Option<&str> {
@@ -566,6 +604,23 @@ impl Workspace {
         self.includes_tests
     }
 
+    pub(crate) fn stub_toolchain(&self) -> Option<[u8; 32]> {
+        let mut toolchains = self
+            .stub_contexts
+            .iter()
+            .map(|context| context.as_ref().map(|context| context.toolchain));
+        let toolchain = toolchains.next()??;
+        toolchains
+            .all(|other| other == Some(toolchain))
+            .then_some(toolchain)
+    }
+
+    pub(crate) fn stub_package_key(&self, package: &Package) -> Option<[u8; 32]> {
+        self.stub_toolchain()?;
+        let context = self.stub_contexts.get(*package.groups.first()?)?.as_ref()?;
+        Some(context.package_key(self, package))
+    }
+
     pub(crate) fn build_environment(&self) -> &GoEnvironment {
         &self.environment
     }
@@ -671,12 +726,14 @@ impl Workspace {
             .any(|package| package.external && key.starts_with(&package.directory))
     }
 
+    pub(crate) fn project_symbol_packages(&self) -> impl Iterator<Item = &Package> {
+        self.navigation_packages()
+            .filter(|package| !package.external && self.is_project_package(package))
+    }
+
     pub(crate) fn project_symbol_files(&self) -> HashMap<PathBuf, PathBuf> {
         let mut files = HashMap::new();
-        for package in self
-            .navigation_packages()
-            .filter(|package| !package.external && self.is_project_package(package))
-        {
+        for package in self.project_symbol_packages() {
             for path in &package.files {
                 let key = path_key(path);
                 // The synthetic test main may have an absolute Go build-cache
@@ -870,6 +927,7 @@ fn list_packages(
     directories: &[PathBuf],
     include_tests: bool,
     environment: &GoEnvironment,
+    module_auto: bool,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Vec<ListedPackage>> {
     check_load_cancelled(cancelled)?;
@@ -882,7 +940,7 @@ fn list_packages(
     });
     let starting_go = || format!("starting go list in {}", root.display());
     let mut command = environment.command("go").with_context(starting_go)?;
-    if use_module_auto(root, environment, cancelled)? {
+    if module_auto {
         command.env("GO111MODULE", "auto");
     }
     let mut trace = CommandTrace::new("go list", root);
@@ -1195,6 +1253,7 @@ impl PackageListing {
                     .entry(import.clone())
                     .or_insert_with(|| aliases.get(import).cloned());
             }
+            let raw_for_test = package.for_test.clone();
             let for_test = if package.for_test.is_empty() {
                 package.for_test
             } else {
@@ -1207,6 +1266,8 @@ impl PackageListing {
             };
             let owner = Package {
                 id: aliases[&raw].clone(),
+                raw_import_path: raw.clone(),
+                raw_for_test,
                 name: package.name,
                 files,
                 load_error,

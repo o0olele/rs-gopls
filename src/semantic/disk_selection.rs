@@ -50,14 +50,27 @@ impl DiskPackageSelection {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PackageSelection {
-    package: Box<str>,
-    imports: Vec<Box<str>>,
-    build: BuildConstraints,
-    cgo_preamble: Option<Box<str>>,
-    embed_directives: Vec<Box<str>>,
+    pub(super) package: Box<str>,
+    pub(super) imports: Vec<Box<str>>,
+    pub(super) build: BuildConstraints,
+    pub(super) cgo_preamble: Option<Box<str>>,
+    pub(super) embed_directives: Vec<Box<str>>,
 }
 
 impl PackageSelection {
+    pub(super) fn same_file_selection(&self, other: &Self) -> bool {
+        self.package == other.package
+            && self.build == other.build
+            && self.cgo_preamble.is_some() == other.cgo_preamble.is_some()
+    }
+
+    pub(super) fn has_build_constraints(&self) -> bool {
+        !self.build.modern.is_empty()
+            || !self.build.legacy.is_empty()
+            || self.build.binary_only
+            || self.cgo_preamble.is_some()
+    }
+
     pub(super) fn heap_weight(&self) -> usize {
         fn directives_weight(directives: &Vec<Box<str>>) -> usize {
             directives.capacity() * size_of::<Box<str>>()
@@ -143,10 +156,10 @@ impl PackageSelection {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct BuildConstraints {
-    modern: Vec<Box<str>>,
-    legacy: Vec<Box<str>>,
-    binary_only: bool,
+pub(super) struct BuildConstraints {
+    pub(super) modern: Vec<Box<str>>,
+    pub(super) legacy: Vec<Box<str>>,
+    pub(super) binary_only: bool,
 }
 
 impl BuildConstraints {

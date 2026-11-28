@@ -21,6 +21,7 @@ lsp-types = "0.97"
 regex = { version = "1", default-features = false, features = ["unicode-gencat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tree-sitter = "0.25"
 tree-sitter-go = "0.25"
 url = "2"

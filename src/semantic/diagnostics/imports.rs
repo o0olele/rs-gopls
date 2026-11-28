@@ -86,7 +86,7 @@ impl<'w> Bindings<'w> {
                 return Ok(true);
             }
             for package in &self.dots {
-                if resolver.find_symbol(package, name, None)?.is_some() {
+                if resolver.has_symbol(package, name)? {
                     return Ok(true);
                 }
             }

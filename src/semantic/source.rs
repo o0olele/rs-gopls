@@ -145,11 +145,11 @@ pub(super) struct Import {
 pub(super) struct EditorNames {
     pub(super) raw_imports: Vec<Import>,
     pub(super) imports: HashMap<String, Option<std::ops::Range<usize>>>,
-    files: HashMap<String, FileName>,
+    pub(super) files: HashMap<String, FileName>,
     pub(super) methods: HashSet<String>,
 }
 
-enum FileName {
+pub(super) enum FileName {
     Declaration(std::ops::Range<usize>),
     Incomplete,
     Ambiguous,

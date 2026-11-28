@@ -4,12 +4,18 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 
+use super::super::completion::prefilter::Stamp;
 use super::super::*;
 use super::{
     interface_probe::{Arity, InterfaceSpellings, interface_spellings},
     method_sets::MethodShape,
     stats::IndexStats,
 };
+
+mod probe;
+#[cfg(test)]
+use probe::PROBE_BATCH_FILES;
+use probe::{PendingProbe, ProbeBatch, ProbeJob};
 
 #[cfg(test)]
 mod tests;
@@ -57,6 +63,7 @@ struct TypePostings {
 #[derive(Default)]
 pub(in crate::semantic) struct InterfaceSources {
     files: Arc<FileSpellings>,
+    disk_stamps: HashMap<PathBuf, Option<Stamp>>,
     packages: Arc<PackageSummaries>,
     owners: HashMap<PathBuf, Vec<String>>,
     directories: HashMap<PathBuf, Vec<String>>,
@@ -64,14 +71,20 @@ pub(in crate::semantic) struct InterfaceSources {
     partial: Option<PackageSpellings>,
     postings: Option<TypePostings>,
     build: Option<PendingPostings>,
+    probe: Option<PendingProbe>,
     worker: PostingsWorker,
     stats: IndexStats,
     #[cfg(test)]
     pub(super) file_probes: usize,
+    #[cfg(test)]
+    sync_file_probes: usize,
+    #[cfg(test)]
+    background_file_probes: usize,
 }
 
+#[derive(Clone)]
 struct PackageSpellings {
-    files: Vec<PathBuf>,
+    files: Arc<[PathBuf]>,
     next: usize,
     load_error: bool,
 }
@@ -91,11 +104,13 @@ impl InterfaceSources {
             .or_else(|| key.parent().and_then(|dir| self.directories.get(dir)));
         if owners.is_some() {
             self.build = None;
+            self.probe = None;
             self.postings = None;
         }
         if self.files.contains_key(key) {
             Arc::make_mut(&mut self.files).remove(key);
         }
+        self.disk_stamps.remove(key);
         for id in owners.into_iter().flatten() {
             if self.pending.front() == Some(id) {
                 self.partial = None;
@@ -107,7 +122,15 @@ impl InterfaceSources {
     }
 
     pub(in crate::semantic) fn retain_workspace(&mut self, workspace: &Workspace) {
-        self.cancel_build();
+        let stale: Vec<_> = self
+            .disk_stamps
+            .iter()
+            .filter(|(path, stamp)| workspace.selected_file_stamp(path) != Some(**stamp))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in stale {
+            self.invalidate(&path);
+        }
         self.owners.clear();
         self.directories.clear();
         self.pending.clear();
@@ -116,7 +139,8 @@ impl InterfaceSources {
         self.stats = IndexStats::new();
         Arc::make_mut(&mut self.packages).retain(|id, summary| {
             workspace.package(id).is_some_and(|package| {
-                package.files == summary.files && package.load_error == summary.load_error
+                package.files.as_slice() == summary.files.as_ref()
+                    && package.load_error == summary.load_error
             })
         });
         for package in workspace.navigation_packages() {
@@ -130,11 +154,13 @@ impl InterfaceSources {
                     .push(package.id.clone());
             }
             self.directories
-                .entry(package.directory_and_name().0.to_owned())
+                .entry(path_key(package.directory_and_name().0))
                 .or_default()
                 .push(package.id.clone());
         }
         Arc::make_mut(&mut self.files).retain(|key, _| self.owners.contains_key(key));
+        self.disk_stamps
+            .retain(|key, _| self.owners.contains_key(key));
     }
 
     pub(in crate::semantic) fn pending(&self) -> bool {
@@ -147,6 +173,19 @@ impl InterfaceSources {
             .is_none_or(|build| build.ready(&self.worker))
     }
 
+    pub(in crate::semantic) fn idle_ready(&self) -> bool {
+        self.ready()
+            && self.probe.as_ref().map_or_else(
+                || {
+                    self.worker
+                        .probe_queue
+                        .as_ref()
+                        .is_none_or(|queue| !queue.is_full())
+                },
+                PendingProbe::ready,
+            )
+    }
+
     pub(in crate::semantic) fn wake(&self) -> &Receiver<()> {
         &self.worker.wake
     }
@@ -155,6 +194,11 @@ impl InterfaceSources {
         // Each job has its own result channel. Dropping it prevents a previous
         // source revision or package view from publishing, even if it finished.
         self.build = None;
+        self.cancel_probe();
+    }
+
+    pub(in crate::semantic) fn cancel_probe(&mut self) {
+        self.probe = None;
     }
 
     pub(in crate::semantic) fn advance(
@@ -162,6 +206,7 @@ impl InterfaceSources {
         workspace: &Arc<Workspace>,
         resolver: &mut Resolver<'_, '_>,
     ) -> Result<bool> {
+        self.cancel_probe();
         if !self.pending() {
             return Ok(true);
         }
@@ -176,7 +221,7 @@ impl InterfaceSources {
             };
             let package = resolver.workspace.package(id).expect("active package");
             let summary = self.partial.get_or_insert_with(|| PackageSpellings {
-                files: resolver.indexes.files(package).into_owned(),
+                files: Arc::from(resolver.indexes.files(package).as_ref()),
                 next: 0,
                 load_error: package.load_error,
             });
@@ -188,17 +233,20 @@ impl InterfaceSources {
                 if overlay.is_none() {
                     self.file_probes += 1;
                 }
-                Arc::make_mut(&mut self.files)
-                    .entry(key.clone())
-                    .or_insert_with(|| {
-                        let spellings = match overlay {
-                            Some(document) => InterfaceSpellings::for_overlay(document),
-                            None => {
-                                let disk = resolver
-                                    .indexes
-                                    .disk_index
-                                    .get(&key)
-                                    .map(|index| index.fingerprint);
+                if !self.files.contains_key(&key) {
+                    #[cfg(test)]
+                    {
+                        self.sync_file_probes += 1;
+                    }
+                    let spellings = match overlay {
+                        Some(document) => InterfaceSpellings::for_overlay(document),
+                        None => {
+                            let disk = resolver
+                                .indexes
+                                .disk_index
+                                .get(&key)
+                                .map(|index| index.fingerprint);
+                            let spellings =
                                 resolver.indexes.navigation_text(file, &key).ok().and_then(
                                     |(text, read)| {
                                         if read {
@@ -211,11 +259,20 @@ impl InterfaceSources {
                                         }
                                         interface_spellings(&text)
                                     },
-                                )
+                                );
+                            if !resolver.indexes.has_overlay(&key) {
+                                let stamp = resolver
+                                    .indexes
+                                    .navigation_texts
+                                    .get(&key)
+                                    .and_then(|text| text.stamp);
+                                self.disk_stamps.insert(key.clone(), stamp);
                             }
-                        };
-                        spellings.map(Arc::new)
-                    });
+                            spellings
+                        }
+                    };
+                    Arc::make_mut(&mut self.files).insert(key, spellings.map(Arc::new));
+                }
             } else {
                 let id = self.pending.pop_front().expect("completed package probe");
                 Arc::make_mut(&mut self.packages)
@@ -226,6 +283,27 @@ impl InterfaceSources {
             }
         }
         self.stats.add_build(started);
+        Ok(false)
+    }
+
+    pub(in crate::semantic) fn advance_idle(
+        &mut self,
+        workspace: &Arc<Workspace>,
+        graph_generation: u64,
+        resolver: &Resolver<'_, '_>,
+    ) -> Result<bool> {
+        if !self.pending() || !self.idle_ready() {
+            return Ok(!self.pending());
+        }
+        if self.pending.is_empty() {
+            return self.advance_build(workspace);
+        }
+        self.stats.begin();
+        if let Some(probe) = self.probe.take() {
+            probe.consume(self, workspace, graph_generation, resolver)?;
+        } else {
+            ProbeBatch::capture(self, workspace, graph_generation, resolver).submit(self)?;
+        }
         Ok(false)
     }
 
@@ -324,6 +402,7 @@ impl InterfaceSources {
 
 struct PostingsWorker {
     queue: Option<Sender<PostingsJob>>,
+    probe_queue: Option<Sender<ProbeJob>>,
     signal: Sender<()>,
     wake: Receiver<()>,
 }
@@ -333,6 +412,7 @@ impl Default for PostingsWorker {
         let (signal, wake) = bounded(1);
         Self {
             queue: None,
+            probe_queue: None,
             signal,
             wake,
         }
@@ -357,6 +437,25 @@ impl PostingsWorker {
             self.queue = Some(queue);
         }
         Ok(self.queue.as_ref().unwrap())
+    }
+
+    fn probe_queue(&mut self) -> Result<&Sender<ProbeJob>> {
+        if self.probe_queue.is_none() {
+            let (queue, jobs) = bounded::<ProbeJob>(1);
+            let signal = self.signal.clone();
+            thread::Builder::new()
+                .name("go-type-spellings".into())
+                .spawn(move || {
+                    while let Ok(job) = jobs.recv() {
+                        let _ = signal.try_send(());
+                        job.run();
+                        let _ = signal.try_send(());
+                    }
+                })
+                .context("starting Go type spellings worker")?;
+            self.probe_queue = Some(queue);
+        }
+        Ok(self.probe_queue.as_ref().unwrap())
     }
 }
 
@@ -493,7 +592,7 @@ impl TypePostings {
             if summary.load_error {
                 index.uncertain.insert(number);
             }
-            for file in &summary.files {
+            for file in summary.files.iter() {
                 if cancelled.load(Relaxed) {
                     return None;
                 }

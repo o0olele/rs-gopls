@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
+use lsp_types::Range;
 
 use super::diagnostics::DiagnosticPackageNames;
 use super::index::DeclarationSummary;
 use super::shared_disk::SharedDeclarations;
 use super::source::check_cancelled;
+use crate::symbols::SymbolKind;
 use crate::workspace::{Package, Workspace};
 
 pub(super) struct PackageDeclFile {
@@ -48,6 +50,7 @@ pub(super) struct PackageFileRevision {
 pub(super) enum DeclarationIdentity {
     Summary(Arc<DeclarationSummary>),
     Exact(u64, Arc<String>),
+    Persistent([u8; 32]),
 }
 
 impl Hash for DeclarationIdentity {
@@ -56,6 +59,7 @@ impl Hash for DeclarationIdentity {
         match self {
             Self::Summary(summary) => summary.hash(state),
             Self::Exact(fingerprint, _) => fingerprint.hash(state),
+            Self::Persistent(sha256) => sha256.hash(state),
         }
     }
 }
@@ -124,6 +128,7 @@ impl PackageDeclKey {
                 .map(|(path, revision)| {
                     path.capacity()
                         + match &revision.content {
+                            DeclarationIdentity::Persistent(_) => 0,
                             DeclarationIdentity::Summary(summary) => {
                                 size_of::<DeclarationSummary>() + summary.heap_weight()
                             }
@@ -139,19 +144,35 @@ impl PackageDeclKey {
 /// Candidate ordinals preserve package file order, including draft files.
 /// Locations and semantic payloads come from the chosen file's current revision.
 pub(super) struct PackageDeclIndex {
-    files: Vec<PathBuf>,
-    declarations: FileCandidates,
-    types: FileCandidates,
-    members: HashMap<String, ReceiverCandidates>,
+    pub(super) files: Vec<PathBuf>,
+    pub(super) declarations: FileCandidates,
+    pub(super) types: FileCandidates,
+    pub(super) type_sites: Option<HashMap<String, Range>>,
+    pub(super) members: HashMap<String, ReceiverCandidates>,
     pub(super) diagnostics: DiagnosticPackageNames,
 }
 
-type FileCandidates = HashMap<String, Vec<usize>>;
+pub(super) type FileCandidates = HashMap<String, Vec<usize>>;
 
-pub(super) enum PackageLookup<'a> {
-    Symbol(&'a str, Option<&'a str>),
-    Type(&'a str),
-    Receiver(&'a str),
+#[derive(Clone, Copy)]
+pub(super) enum PackageLookup<Name> {
+    Symbol(Name, Option<Name>),
+    Type(Name),
+    TypeLocation(Name),
+    Receiver(Name),
+}
+
+impl PackageLookup<&str> {
+    pub(super) fn into_owned(self) -> PackageLookup<String> {
+        match self {
+            Self::Symbol(name, receiver) => {
+                PackageLookup::Symbol(name.to_owned(), receiver.map(str::to_owned))
+            }
+            Self::Type(name) => PackageLookup::Type(name.to_owned()),
+            Self::TypeLocation(name) => PackageLookup::TypeLocation(name.to_owned()),
+            Self::Receiver(name) => PackageLookup::Receiver(name.to_owned()),
+        }
+    }
 }
 
 pub(super) enum PackageLookupFiles<'a> {
@@ -160,7 +181,7 @@ pub(super) enum PackageLookupFiles<'a> {
 }
 
 impl PackageLookupFiles<'_> {
-    pub(super) fn iter(&self, lookup: PackageLookup<'_>) -> impl Iterator<Item = &Path> {
+    pub(super) fn iter(&self, lookup: PackageLookup<&str>) -> impl Iterator<Item = &Path> {
         let (candidates, paths, fallback) = match self {
             Self::Indexed(index) => (index.candidates(lookup), index.files.as_slice(), &[][..]),
             Self::All(files) => (&[][..], &[][..], files.as_ref()),
@@ -173,9 +194,9 @@ impl PackageLookupFiles<'_> {
 }
 
 #[derive(Default)]
-struct ReceiverCandidates {
-    files: Vec<usize>,
-    names: FileCandidates,
+pub(super) struct ReceiverCandidates {
+    pub(super) files: Vec<usize>,
+    pub(super) names: FileCandidates,
 }
 
 impl PackageDeclIndex {
@@ -186,18 +207,23 @@ impl PackageDeclIndex {
     ) -> Result<Self> {
         let mut declarations = HashMap::<String, Vec<usize>>::new();
         let mut types = HashMap::<String, Vec<usize>>::new();
+        let mut type_sites = HashMap::new();
         let mut members = HashMap::<String, ReceiverCandidates>::new();
         let mut paths = Vec::with_capacity(files.len());
         for (ordinal, file) in files.iter().enumerate() {
             check_cancelled(cancelled)?;
             paths.push(file.path.clone());
             let symbols = &file.declarations.index.symbols;
-            for (name, _) in symbols.declarations() {
+            for (name, symbol) in symbols.declarations() {
                 check_cancelled(cancelled)?;
-                declarations
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(ordinal);
+                let candidates = declarations.entry(name.to_owned()).or_default();
+                if candidates.is_empty()
+                    && matches!(symbol.kind, SymbolKind::Type)
+                    && symbols.type_details(name).is_some()
+                {
+                    type_sites.insert(name.to_owned(), symbol.range);
+                }
+                candidates.push(ordinal);
             }
             for (name, _) in symbols.type_declarations() {
                 check_cancelled(cancelled)?;
@@ -221,22 +247,33 @@ impl PackageDeclIndex {
             files: paths,
             declarations,
             types,
+            type_sites: Some(type_sites),
             members,
             diagnostics: DiagnosticPackageNames::collect(files, package_name, cancelled)?,
         })
     }
 
-    fn candidates(&self, lookup: PackageLookup<'_>) -> &[usize] {
+    pub(super) fn candidates(&self, lookup: PackageLookup<impl AsRef<str>>) -> &[usize] {
         match lookup {
-            PackageLookup::Symbol(name, None) => self.declarations.get(name),
+            PackageLookup::Symbol(name, None) | PackageLookup::TypeLocation(name) => {
+                self.declarations.get(name.as_ref())
+            }
             PackageLookup::Symbol(name, Some(owner)) => self
                 .members
-                .get(owner)
-                .and_then(|group| group.names.get(name)),
-            PackageLookup::Type(name) => self.types.get(name),
-            PackageLookup::Receiver(owner) => self.members.get(owner).map(|group| &group.files),
+                .get(owner.as_ref())
+                .and_then(|group| group.names.get(name.as_ref())),
+            PackageLookup::Type(name) => self.types.get(name.as_ref()),
+            PackageLookup::Receiver(owner) => {
+                self.members.get(owner.as_ref()).map(|group| &group.files)
+            }
         }
         .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn type_location(&self, name: &str) -> Option<(&Path, Range)> {
+        let range = *self.type_sites.as_ref()?.get(name)?;
+        let &ordinal = self.candidates(PackageLookup::TypeLocation(name)).first()?;
+        Some((&self.files[ordinal], range))
     }
 
     pub(super) fn cache_weight(&self) -> usize {
@@ -253,6 +290,9 @@ impl PackageDeclIndex {
             + self.files.iter().map(PathBuf::capacity).sum::<usize>()
             + candidates_weight(&self.declarations)
             + candidates_weight(&self.types)
+            + self.type_sites.as_ref().map_or(0, |sites| {
+                map_weight(sites) + sites.keys().map(String::capacity).sum::<usize>()
+            })
             + map_weight(&self.members)
             + self
                 .members
@@ -299,10 +339,11 @@ pub(super) fn without_index<T>(run: impl FnOnce() -> T) -> T {
 
 #[cfg(test)]
 mod tests {
-    use lsp_types::{Position, TextDocumentContentChangeEvent};
+    use lsp_types::{Position, Range, TextDocumentContentChangeEvent};
+    use serde_json::json;
 
     use super::*;
-    use crate::semantic::Engine;
+    use crate::semantic::{DefinitionKind, Engine, QueryProgress, QueryReadMemo};
     use crate::test_support::TestProject;
 
     fn index(engine: &mut Engine, path: &Path) -> Arc<PackageDeclIndex> {
@@ -315,6 +356,282 @@ mod tests {
             .prepare_package_index(package)
             .unwrap()
             .unwrap()
+    }
+
+    fn lookup(
+        engine: &mut Engine,
+        id: &str,
+        memo: &QueryReadMemo,
+    ) -> Option<Arc<PackageDeclIndex>> {
+        let mut snapshot = engine.snapshot().with_foreground(memo);
+        let workspace = snapshot.workspace().unwrap();
+        let package = workspace.package(id).unwrap();
+        match snapshot
+            .resolver(workspace)
+            .indexes
+            .lookup_files(package, None)
+            .unwrap()
+        {
+            PackageLookupFiles::Indexed(index) => Some(index),
+            PackageLookupFiles::All(_) => None,
+        }
+    }
+
+    #[test]
+    fn complete_negative_lookup_and_builtin_shadowing_use_all_declaration_names() {
+        let project = TestProject::new();
+        let source = "package sample\nvar Value string\n";
+        let origin = project.write("origin.go", source);
+        let sibling = project.write("sibling.go", "package sample\nvar Other int\n");
+        let builtin = project.write("sdk/builtin.go", "package builtin\ntype string string\n");
+        let workspace = project.workspace(&["origin.go", "sibling.go"], false);
+        workspace.remember_builtin_source(builtin.clone());
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(engine.workspace_load(), workspace));
+        engine.open(origin.clone(), source.into(), 1).unwrap();
+        let state = &mut engine.state;
+        state
+            .shared_disk
+            .load_declarations(&mut state.parser, &builtin, None, None, None)
+            .unwrap();
+
+        let id = "example.test/sample";
+        let query_type = |engine: &mut Engine, memo: &QueryReadMemo| {
+            let QueryProgress::Ready(found) = engine
+                .definition_foreground(&origin, Position::new(1, 5), DefinitionKind::Type, memo)
+                .unwrap()
+            else {
+                panic!("complete package and builtin declarations are ready");
+            };
+            found
+        };
+        let seed = index(&mut engine, &origin);
+        let memo = QueryReadMemo::default();
+        let live = lookup(&mut engine, id, &memo).expect("complete package");
+        assert!(Arc::ptr_eq(&live, &seed));
+        assert!(
+            live.candidates(PackageLookup::Symbol("string", None))
+                .is_empty()
+        );
+        assert_eq!(
+            query_type(&mut engine, &memo),
+            Some((
+                builtin.clone(),
+                Range::new(Position::new(1, 5), Position::new(1, 11))
+            )),
+        );
+
+        for (declaration, kind) in [
+            ("var string int", PackageLookup::Symbol("string", None)),
+            ("func string() {}", PackageLookup::Symbol("string", None)),
+            ("type string int", PackageLookup::Type("string")),
+        ] {
+            engine
+                .open(
+                    sibling.clone(),
+                    format!("package sample\n{declaration}\n"),
+                    1,
+                )
+                .unwrap();
+            assert!(!engine.query_overlays_current(&memo));
+            assert!(lookup(&mut engine, id, &QueryReadMemo::default()).is_none());
+            let index = index(&mut engine, &origin);
+            assert_eq!(index.candidates(kind), [1]);
+            let target = query_type(&mut engine, &QueryReadMemo::default());
+            if declaration.starts_with("type ") {
+                assert_eq!(
+                    target,
+                    Some((
+                        sibling.clone(),
+                        Range::new(Position::new(1, 5), Position::new(1, 11))
+                    ))
+                );
+            } else {
+                assert!(target.is_none(), "{declaration}");
+            }
+        }
+        engine.close(&sibling);
+        index(&mut engine, &origin);
+        assert_eq!(
+            query_type(&mut engine, &QueryReadMemo::default())
+                .unwrap()
+                .0,
+            builtin
+        );
+    }
+
+    #[test]
+    fn complete_views_require_selected_reliable_files_and_current_overlays() {
+        let project = TestProject::new();
+        let origin = project.write("origin.go", "package sample\nvar Value string\n");
+        let sibling = project.write("sibling.go", "package sample\nvar Other int\n");
+        let missing = project.root.join("missing.go");
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["origin.go", "sibling.go", "missing.go"], false),
+        ));
+        let id = "example.test/sample";
+        {
+            let mut snapshot = engine.snapshot();
+            let workspace = snapshot.workspace().unwrap();
+            let package = workspace.package(id).unwrap();
+            assert!(package.files.contains(&missing));
+            assert!(
+                snapshot
+                    .diagnostic_resolver(workspace, None)
+                    .indexes
+                    .prepare_package_index(package)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(lookup(&mut engine, id, &QueryReadMemo::default()).is_none());
+
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["origin.go", "sibling.go"], false),
+        ));
+        index(&mut engine, &origin);
+        let memo = QueryReadMemo::default();
+        assert!(lookup(&mut engine, id, &memo).is_some());
+        for overlay in [
+            "package sample\nvar Broken = (\n",
+            "package other\nvar Other int\n",
+            "//go:build never\n\npackage sample\nvar Other int\n",
+        ] {
+            engine.open(sibling.clone(), overlay.to_owned(), 1).unwrap();
+            index(&mut engine, &origin);
+            assert!(
+                lookup(&mut engine, id, &QueryReadMemo::default()).is_none(),
+                "{overlay}"
+            );
+            assert!(!engine.query_overlays_current(&memo));
+        }
+        engine.close(&sibling);
+        index(&mut engine, &origin);
+        assert!(lookup(&mut engine, id, &QueryReadMemo::default()).is_some());
+        engine
+            .open(
+                project.root.join("draft.go"),
+                format!(
+                    "package sample\n/*{}*/",
+                    " ".repeat(super::super::source::LARGE_OPEN_BYTES)
+                ),
+                1,
+            )
+            .unwrap();
+        index(&mut engine, &origin);
+        assert!(lookup(&mut engine, id, &QueryReadMemo::default()).is_none());
+    }
+
+    #[test]
+    fn test_variants_and_new_draft_paths_have_distinct_complete_candidates() {
+        let project = TestProject::new();
+        let source = project.write("a.go", "package sample\nvar A int\n");
+        let internal = project.write("a_test.go", "package sample\ntype string int\n");
+        let external = project.write("e_test.go", "package sample_test\nvar string int\n");
+        let production = "example.test/sample";
+        let tests = "example.test/sample [example.test/sample.test]";
+        let external_tests = "example.test/sample_test [example.test/sample.test]";
+        let listing = [
+            json!({"Dir": project.root, "ImportPath": production, "Name": "sample", "GoFiles": ["a.go"]}),
+            json!({"Dir": project.root, "ImportPath": tests, "Name": "sample", "ForTest": production, "GoFiles": ["a.go", "a_test.go"]}),
+            json!({"Dir": project.root, "ImportPath": external_tests, "Name": "sample_test", "ForTest": production, "GoFiles": ["e_test.go"]}),
+        ].map(|package| package.to_string()).join("\n");
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, true)
+        ));
+        let warm = |engine: &mut Engine| {
+            let mut snapshot = engine.snapshot();
+            let workspace = snapshot.workspace().unwrap();
+            let mut resolver = snapshot.diagnostic_resolver(workspace, None);
+            for id in [production, tests, external_tests] {
+                let package = workspace.package(id).unwrap();
+                resolver
+                    .indexes
+                    .prepare_package_index(package)
+                    .unwrap()
+                    .unwrap();
+            }
+        };
+        warm(&mut engine);
+        let memo = QueryReadMemo::default();
+        let candidates = |engine: &mut Engine, id: &str, memo: &QueryReadMemo| {
+            PackageLookupFiles::Indexed(lookup(engine, id, memo).unwrap())
+                .iter(PackageLookup::Symbol("string", None))
+                .map(Path::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert!(candidates(&mut engine, production, &memo).is_empty());
+        assert_eq!(candidates(&mut engine, tests, &memo), [internal]);
+        assert_eq!(
+            candidates(&mut engine, external_tests, &memo),
+            [external.clone()]
+        );
+        let draft = source.with_file_name("new.go");
+        engine
+            .open(draft.clone(), "package sample\nvar string int\n".into(), 1)
+            .unwrap();
+        assert!(!engine.query_overlays_current(&memo));
+        warm(&mut engine);
+        assert_eq!(
+            candidates(&mut engine, production, &QueryReadMemo::default()),
+            [draft.clone()]
+        );
+        assert_eq!(
+            candidates(&mut engine, external_tests, &QueryReadMemo::default()),
+            [external]
+        );
+        engine.close(&draft);
+        warm(&mut engine);
+        assert!(candidates(&mut engine, production, &QueryReadMemo::default()).is_empty());
+    }
+
+    #[test]
+    fn diagnostic_snapshot_reuses_exact_indexes_without_a_live_view() {
+        let project = TestProject::new();
+        let origin = project.write("a.go", "package sample\ntype Shape struct {}\n");
+        let sibling = project.write("b.go", "package sample\nvar Value Shape\n");
+        let mut engine = Engine::new(project.root.clone());
+        // A diagnostic worker installs the captured graph directly.
+        engine.state.workspace = Some(Arc::new(project.workspace(&["a.go", "b.go"], false)));
+
+        let mut snapshot = engine.snapshot();
+        let workspace = snapshot.workspace().unwrap();
+        let package = workspace.package_of_file(&origin).unwrap();
+        let prepared = {
+            let mut resolver = snapshot.diagnostic_resolver(workspace, None);
+            assert!(resolver.indexes.package_view.is_none());
+            let prepared = resolver
+                .indexes
+                .prepare_package_index(package)
+                .unwrap()
+                .unwrap();
+            let PackageLookupFiles::Indexed(index) =
+                resolver.indexes.lookup_files(package, None).unwrap()
+            else {
+                panic!("diagnostics should reuse the index prepared from this snapshot");
+            };
+            assert!(Arc::ptr_eq(&prepared, &index));
+            prepared
+        };
+
+        let mut resolver = snapshot.diagnostic_resolver(workspace, None);
+        let lookups = resolver.indexes.lookup_files(package, None).unwrap();
+        let PackageLookupFiles::Indexed(index) = &lookups else {
+            panic!("a later snapshot should verify and reuse the cached exact index");
+        };
+        assert!(Arc::ptr_eq(&prepared, index));
+        assert_eq!(
+            lookups
+                .iter(PackageLookup::Symbol("Value", None))
+                .collect::<Vec<_>>(),
+            [sibling.as_path()],
+        );
+        assert_eq!(lookups.iter(PackageLookup::Type("Missing")).count(), 0);
     }
 
     #[test]
@@ -374,7 +691,8 @@ mod tests {
             let workspace = snapshot.workspace().unwrap();
             let package = workspace.package_of_file(&path).unwrap();
             let mut resolver = snapshot.resolver(workspace);
-            let PackageLookupFiles::Indexed(warm) = resolver.indexes.lookup_files(package).unwrap()
+            let PackageLookupFiles::Indexed(warm) =
+                resolver.indexes.lookup_files(package, None).unwrap()
             else {
                 panic!("warm navigation should reuse the verified package index");
             };
@@ -426,7 +744,7 @@ mod tests {
             let package = workspace.package_of_file(&path).unwrap();
             let mut resolver = snapshot.resolver(workspace);
             assert!(matches!(
-                resolver.indexes.lookup_files(package).unwrap(),
+                resolver.indexes.lookup_files(package, None).unwrap(),
                 PackageLookupFiles::All(_),
             ));
             assert!(

@@ -27,12 +27,33 @@ impl QueueWake {
         if LOAD_POOL.slots.try_recv().is_ok() {
             return Ok(LoadSlot(true));
         }
+        crate::rpc_telemetry::note_shared_load_queue_full();
         self.waiting.store(true, Ordering::SeqCst);
         let pending = SharedLoadPending::epoch(QUEUE_EPOCH.clone(), observed);
         if pending.ready() {
             let _ = self.sender.try_send(());
         }
         Err(pending)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_test_slots(
+        &self,
+        wake: &Receiver<()>,
+    ) -> (Vec<LoadSlot>, SharedLoadPending) {
+        let mut slots = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.try_reserve() {
+                Ok(slot) => slots.push(slot),
+                Err(pending) if slots.is_empty() => {
+                    while !pending.ready() {
+                        wake.recv_deadline(deadline).expect("queue capacity");
+                    }
+                }
+                Err(pending) => return (slots, pending),
+            }
+        }
     }
 }
 
@@ -135,13 +156,7 @@ impl Drop for LoadSlot {
 fn full_queue_waits_for_a_capacity_generation() {
     let (notify, wake) = bounded(1);
     let subscriber = QueueWake::register(&notify);
-    let mut slots = Vec::new();
-    let pending = loop {
-        match subscriber.try_reserve() {
-            Ok(slot) => slots.push(slot),
-            Err(pending) => break pending,
-        }
-    };
+    let (slots, pending) = subscriber.hold_test_slots(&wake);
     // A live worker may also return capacity while the suite is running.
     drop(slots);
     assert!(pending.ready());

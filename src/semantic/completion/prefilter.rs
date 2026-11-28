@@ -163,6 +163,7 @@ pub(super) struct Input {
     pub(super) key: PathBuf,
     pub(super) path: PathBuf,
     pub(super) project: bool,
+    pub(super) observation: Option<FileObservation>,
     // With a cached name match, warm the declaration artifact without rescanning.
     pub(super) matcher: Option<SymbolMatcher<'static>>,
 }
@@ -296,7 +297,7 @@ fn start_workers() -> Option<Sender<Work>> {
     let (sender, receiver) = bounded::<Work>(SOURCE_LIMIT);
     let workers = thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(4);
+        .min(SOURCE_LIMIT);
     thread::Builder::new()
         .name("go-completion-prefilter".into())
         .spawn(move || {
@@ -342,11 +343,15 @@ fn scan(input: Input, state: &BatchState, parser: &mut Parser) -> Output {
         names: None,
         decision: Decision::Skip,
     };
-    let metadata_start = telemetry::now();
-    let Ok(observation) = FileObservation::read(&input.path) else {
-        return output;
+    let (observation, metadata_ms) = if let Some(observation) = input.observation {
+        (observation, None)
+    } else {
+        let started = telemetry::now();
+        let Ok(observation) = FileObservation::read(&input.path) else {
+            return output;
+        };
+        (observation, started.map(telemetry::elapsed))
     };
-    let metadata_ms = metadata_start.map(telemetry::elapsed);
     let Ok(size) = usize::try_from(observation.stamp.revision_parts().1) else {
         output.decision = Decision::Deferred;
         return output;
@@ -424,6 +429,7 @@ mod tests {
             key: path_key(&path),
             path,
             project: true,
+            observation: None,
             matcher: Some(SymbolMatcher::for_test("Exported")),
         }
     }
@@ -529,5 +535,25 @@ mod tests {
         );
         assert_eq!(batch.state.bytes.load(Ordering::Relaxed), text.len());
         assert_eq!(disk.counts(&first).0 + disk.counts(&second).0, 1);
+    }
+
+    #[test]
+    fn prefilter_defers_stale_directory_observations() {
+        let project = TestProject::new();
+        let path = project.write("package.go", "package p\nvar Old int\n");
+        let disk = Arc::new(SharedDiskCache::default());
+        let text = disk.read(&path, None, None).unwrap();
+        let mut input = input(path.clone());
+        input.observation = Some(text.read_ticket.unwrap().observation());
+        std::fs::write(&path, "package p\nvar Exported int\n").unwrap();
+
+        let (wake, ready) = bounded(1);
+        let mut scanner = Scanner::new(wake);
+        let batch = scanner.submit(vec![input], disk).unwrap();
+
+        assert!(wait_until(&ready, || batch.is_ready()));
+        let [result] = batch.results().try_into().ok().unwrap();
+        assert!(matches!(result.decision, Decision::Deferred));
+        assert!(result.names.is_none());
     }
 }

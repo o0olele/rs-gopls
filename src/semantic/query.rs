@@ -16,6 +16,10 @@ pub(crate) trait SemanticTask<T> {
         true
     }
 
+    fn requires_current_graph(&self) -> bool {
+        false
+    }
+
     fn discard(&mut self, _code: lsp_server::ErrorCode) {}
 
     fn advance(&mut self, engine: &mut Engine) -> Result<bool>;

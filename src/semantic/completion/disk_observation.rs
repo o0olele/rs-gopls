@@ -15,24 +15,33 @@ type DirectoryEntries = std::collections::HashMap<std::ffi::OsString, FileObserv
 
 impl DirectoryObservations {
     pub(in crate::semantic) fn observe(&mut self, path: &Path) -> Option<FileObservation> {
-        #[cfg(windows)]
-        if let Some((parent, name)) = path.parent().zip(path.file_name()) {
-            if !self.directories.contains_key(parent) {
-                // Large or unusual directories fall back to observing the file.
-                if self.directories.len() == 8 {
-                    self.directories.clear();
-                }
-                self.directories
-                    .insert(parent.to_owned(), directory_entries(parent));
-            }
-            if let Some(observation) = self.directories[parent]
-                .as_ref()
-                .and_then(|entries| entries.get(name))
-            {
-                return Some(*observation);
-            }
+        self.listed(path)
+            .or_else(|| FileObservation::read(path).ok())
+    }
+
+    #[cfg(windows)]
+    pub(in crate::semantic) fn listed(&mut self, path: &Path) -> Option<FileObservation> {
+        let (parent, name) = path.parent().zip(path.file_name())?;
+        if let Some(entries) = self.directories.get(parent) {
+            return entries.as_ref()?.get(name).copied();
         }
-        FileObservation::read(path).ok()
+
+        // Large or unusual directories fall back to observing the file.
+        if self.directories.len() == 8 {
+            self.directories.clear();
+        }
+        let entries = directory_entries(parent);
+        let observation = entries
+            .as_ref()
+            .and_then(|entries| entries.get(name))
+            .copied();
+        self.directories.insert(parent.to_owned(), entries);
+        observation
+    }
+
+    #[cfg(not(windows))]
+    pub(in crate::semantic) fn listed(&mut self, _: &Path) -> Option<FileObservation> {
+        None
     }
 }
 

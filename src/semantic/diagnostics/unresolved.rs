@@ -175,9 +175,9 @@ fn selector(analysis: &mut Analysis<'_, '_, '_>, node: Node<'_>) -> Result<()> {
         if package.load_error {
             return Ok(());
         }
-        let symbol = analysis.resolver.find_symbol(package, name, None)?;
-        if !is_exported(name)
-            && symbol.is_some()
+        let declared = analysis.resolver.has_symbol(package, name)?;
+        if declared
+            && !is_exported(name)
             && package.directory_and_name() != analysis.package.directory_and_name()
         {
             analysis.error(
@@ -185,7 +185,7 @@ fn selector(analysis: &mut Analysis<'_, '_, '_>, node: Node<'_>) -> Result<()> {
                 field,
                 format!("{name} is not exported by {}", package.name),
             );
-        } else if symbol.is_none() {
+        } else if !declared {
             analysis.error(
                 if qualified {
                     DiagnosticCode::TypeUnresolved

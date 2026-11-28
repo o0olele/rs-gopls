@@ -546,6 +546,10 @@ impl SemanticTask<Option<Vec<TypeHierarchyItem>>> for TypeHierarchyTask {
             .is_none_or(|search| search.ready(engine))
     }
 
+    fn requires_current_graph(&self) -> bool {
+        true
+    }
+
     fn advance(&mut self, engine: &mut Engine) -> Result<bool> {
         ensure!(
             engine.workspace_load().generation == self.generation,

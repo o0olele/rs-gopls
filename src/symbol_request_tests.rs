@@ -63,11 +63,22 @@ fn change(session: &TestSession, state: &mut State, uri: &Uri, text: &str) {
 
 fn finish_searches(session: &TestSession, state: &mut State) {
     let running = running(state);
+    let deadline = crossbeam_channel::after(std::time::Duration::from_secs(10));
     for _ in 0..1024 {
         if running.searches.is_empty() {
             return;
         }
-        running.advance_search(session.server()).unwrap();
+        if running.scheduler.ready_search(&running.engine).is_some() {
+            running.advance_search(session.server()).unwrap();
+            continue;
+        }
+        crossbeam_channel::select! {
+            recv(running.engine.shared_disk_wake()) -> wake => wake.unwrap(),
+            recv(running.engine.open_parse_wake()) -> parsed => {
+                running.large_document_parsed(session.server(), parsed.unwrap()).unwrap();
+            }
+            recv(deadline) -> _ => panic!("workspace symbol search did not wake"),
+        }
     }
     panic!("workspace symbol searches did not complete");
 }

@@ -27,6 +27,9 @@ use crate::semantic::{DiagnosticIo, Engine};
 use crate::workspace::{WorkspaceLoad, path_key};
 use crate::{rpc_telemetry, telemetry};
 
+#[cfg(windows)]
+mod windows;
+
 const EDIT_DELAY: Duration = Duration::from_millis(25);
 const MAX_EDIT_WAIT: Duration = Duration::from_millis(100);
 const STAGE2_EDIT_DELAY: Duration = Duration::from_millis(200);
@@ -500,6 +503,12 @@ impl Pool {
             thread::Builder::new()
                 .name(format!("go-diagnostics-{lane:?}"))
                 .spawn(move || {
+                    #[cfg(windows)]
+                    if Lane::STAGE2.contains(&lane) || lane == Lane::Large {
+                        // These workers deliver full diagnostics to the editor.
+                        // A windowless server can run them at low QoS otherwise.
+                        windows::prefer_responsive_execution();
+                    }
                     while let Ok(work) = queue.recv() {
                         let timing = work.trace.as_ref().map(|trace| {
                             let start = Instant::now();

@@ -20,7 +20,7 @@ mod candidates;
 #[cfg(test)]
 mod forward_tests;
 mod interface_index;
-mod interface_probe;
+pub(in crate::semantic) mod interface_probe;
 mod method_sets;
 pub(super) mod stats;
 
@@ -281,21 +281,29 @@ impl Engine {
             .is_some_and(|workspace| workspace.total_load_failure().is_none())
             && matches!(self.state.graph_changes, super::GraphChanges::Clean)
             && self.implementation_sources.pending()
-            && self.implementation_sources.ready()
+            && self.implementation_sources.idle_ready()
     }
 
     pub(crate) fn implementation_wake(&self) -> &crossbeam_channel::Receiver<()> {
         self.implementation_sources.wake()
     }
 
+    pub(crate) fn cancel_implementation_index_work(&mut self) {
+        self.implementation_sources.cancel_build();
+    }
+
     pub(crate) fn advance_implementation_index(&mut self) -> Result<()> {
         let Some(shared_workspace) = self.state.workspace.clone() else {
             return Ok(());
         };
+        let graph_generation = self.state.completion_graph_generation;
         let mut snapshot = self.state.snapshot(self.include_tests);
         if let QueryProgress::Ready(workspace) = snapshot.active_graph(false) {
-            self.implementation_sources
-                .advance(&shared_workspace, &mut snapshot.resolver(workspace))?;
+            self.implementation_sources.advance_idle(
+                &shared_workspace,
+                graph_generation,
+                &snapshot.resolver(workspace),
+            )?;
         }
         Ok(())
     }
@@ -506,6 +514,10 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
         self.package_filter.is_none() || engine.implementation_sources.ready()
     }
 
+    fn requires_current_graph(&self) -> bool {
+        true
+    }
+
     fn advance(&mut self, engine: &mut Engine) -> Result<bool> {
         let shared_workspace = engine
             .state
@@ -534,7 +546,15 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
                 }
             }
             let started = self.stats.as_ref().map(|_| Instant::now());
+            let consumed = crate::telemetry::now();
             filter.collect(workspace, sources, &self.groups);
+            if let Some(consumed) = consumed {
+                crate::telemetry::event!("postings_consumed", {
+                    "include_tests": workspace.includes_tests(),
+                    "eligible_packages": filter.eligible.len(),
+                    "consume_ms": crate::telemetry::elapsed(consumed),
+                });
+            }
             self.packages.extend(filter.eligible.iter().cloned());
             let filter = self.package_filter.take().unwrap();
             if matches!(self.direction, Direction::Implementations { .. }) {

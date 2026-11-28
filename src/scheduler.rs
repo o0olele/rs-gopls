@@ -41,6 +41,10 @@ pub(super) trait SearchTask {
         true
     }
 
+    fn requires_current_graph(&self) -> bool {
+        false
+    }
+
     fn discard(&mut self, _code: ErrorCode) {}
 
     fn advance(&mut self, engine: &mut Engine) -> Result<bool>;
@@ -89,13 +93,33 @@ pub(super) struct Searching {
 enum SearchWork {
     Semantic(Box<dyn SearchTask>),
     SharedSource(SharedLoadPending),
+    SharedBatch(SharedLoadPending),
 }
 
 impl SearchWork {
-    fn ready(&self, engine: &Engine) -> bool {
+    fn from_pending(pending: SharedLoadPending) -> Self {
+        if pending.batch_id().is_some() {
+            rpc_telemetry::note_shared_batch();
+            Self::SharedBatch(pending)
+        } else {
+            Self::SharedSource(pending)
+        }
+    }
+
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::SharedSource(_) | Self::SharedBatch(_))
+    }
+
+    fn ready(&self, engine: &Engine, memo: Option<&QueryReadMemo>) -> bool {
         match self {
             Self::Semantic(task) => task.ready(engine),
             Self::SharedSource(pending) => pending.ready(),
+            Self::SharedBatch(pending) => {
+                pending.ready()
+                    || memo.is_some_and(|memo| {
+                        engine.query_batch_has_stale_waiter(memo, pending.batch_id().unwrap())
+                    })
+            }
         }
     }
 }
@@ -116,7 +140,9 @@ impl Searching {
     fn discard(&mut self, code: ErrorCode) {
         match &mut self.task {
             SearchWork::Semantic(task) => task.discard(code),
-            SearchWork::SharedSource(_) => self.request.query.discard(code),
+            SearchWork::SharedSource(_) | SearchWork::SharedBatch(_) => {
+                self.request.query.discard(code)
+            }
         }
     }
 }
@@ -254,6 +280,8 @@ impl Scheduler {
         path: &Path,
         change: FileChangeType,
     ) {
+        engine.cancel_implementation_index_work();
+        engine.note_package_watch(path, change);
         if self.loading.is_some()
             && !self.workspace_file_event
             && !engine.watched_package_selection_is_unchanged(path, change)
@@ -838,7 +866,9 @@ impl Scheduler {
                 self.searches.push_back(Searching {
                     request: defer(id),
                     generation: engine.workspace_load().generation,
-                    source_generations: None,
+                    source_generations: task
+                        .requires_current_graph()
+                        .then(|| engine.query_generations()),
                     task: SearchWork::Semantic(task),
                 });
                 return Ok(());
@@ -855,7 +885,7 @@ impl Scheduler {
                             .map(|_| engine.query_generations()),
                         request,
                         generation: engine.workspace_load().generation,
-                        task: SearchWork::SharedSource(pending),
+                        task: SearchWork::from_pending(pending),
                     });
                     return Ok(());
                 }
@@ -875,12 +905,29 @@ impl Scheduler {
         };
         let mut search = self.searches.remove(next).unwrap();
         let _trace = rpc_telemetry::step(&search.request.id, false);
-        let result = if !search.current(engine) {
+        let mut current = search.current(engine);
+        if current && let SearchWork::SharedBatch(pending) = &search.task {
+            let _navigation = rpc_telemetry::navigation_step();
+            rpc_telemetry::note_shared_batch_progress();
+            let memo = search
+                .request
+                .query
+                .read_memo()
+                .expect("declaration batch request memo");
+            if let Some(next) = engine.advance_query_batch(memo, pending.batch_id().unwrap()) {
+                rpc_telemetry::wait_shared_source();
+                search.task = SearchWork::SharedBatch(next);
+                self.searches.push_back(search);
+                return Ok(());
+            }
+            current = search.current(engine);
+        }
+        let result = if !current {
             search.discard(ErrorCode::ContentModified);
             Err((ErrorCode::ContentModified, WORKSPACE_CHANGED.to_owned()))
         } else {
             match search.task {
-                SearchWork::SharedSource(_) => {
+                SearchWork::SharedSource(_) | SearchWork::SharedBatch(_) => {
                     let Pending {
                         id,
                         document_key,
@@ -888,6 +935,7 @@ impl Scheduler {
                     } = search.request;
                     let progress = {
                         let _navigation = rpc_telemetry::navigation_step();
+                        rpc_telemetry::record_shared_source_replay();
                         run_query(query.as_ref(), engine)
                     };
                     return self.resolve(engine, connection, id, progress, |id| Pending {
@@ -915,7 +963,7 @@ impl Scheduler {
                             Err(error) => match error.downcast::<SharedLoadPending>() {
                                 Ok(pending) => {
                                     rpc_telemetry::wait_shared_source();
-                                    search.task = SearchWork::SharedSource(pending);
+                                    search.task = SearchWork::from_pending(pending);
                                     self.searches.push_back(search);
                                     return Ok(());
                                 }
@@ -933,9 +981,27 @@ impl Scheduler {
     }
 
     pub(super) fn ready_search(&self, engine: &Engine) -> Option<usize> {
-        self.searches
-            .iter()
-            .position(|search| !search.current(engine) || search.task.ready(engine))
+        let mut ready_semantic = None;
+        for (index, search) in self.searches.iter().enumerate() {
+            let shared = search.task.is_shared();
+            if (shared || ready_semantic.is_none())
+                && (!search.current(engine)
+                    || search.task.ready(engine, search.request.query.read_memo()))
+            {
+                if shared {
+                    return Some(index);
+                }
+                ready_semantic = Some(index);
+            }
+        }
+        ready_semantic
+    }
+
+    pub(super) fn idle_implementation_ready(&self, engine: &Engine) -> bool {
+        !self.watching_files()
+            && engine.implementation_index_ready()
+            && !self.searches.iter().any(|search| search.task.is_shared())
+            && engine.shared_disk_wake().is_empty()
     }
 
     fn cancel_searches(
@@ -1432,6 +1498,7 @@ mod tests {
                 }
                 crossbeam_channel::select! {
                     recv(running.engine.reference_wake()) -> signal => signal.unwrap(),
+                    recv(running.engine.implementation_wake()) -> signal => signal.unwrap(),
                     recv(running.engine.shared_disk_wake()) -> signal => signal.unwrap(),
                     default(Duration::from_secs(10)) => panic!("search worker did not wake"),
                 }

@@ -64,7 +64,9 @@ pub(crate) use query::{QueryProgress, SemanticTask};
 pub(crate) use resolver::TypeIdentity;
 #[cfg(test)]
 pub(crate) use shared_disk::CacheEvent;
-pub(crate) use shared_disk::{DiagnosticIo, QueryReadMemo, SharedLoadPending};
+pub(crate) use shared_disk::{
+    DiagnosticIo, QueryReadMemo, SharedLoadPending, flush_stub_cache, stub_cache_enabled,
+};
 pub(crate) use workspace_install::LoadedWorkspace;
 use workspace_install::WorkspaceCacheChanges;
 // Preserve the shared imports used by the existing presentation and feature submodules.
@@ -159,13 +161,14 @@ struct EngineState {
     completion_names: HashMap<PathBuf, FileNames>,
     completion_weights: HashMap<completion::InferredMemo, i32>,
     diagnostic_file_changes: Arc<HashMap<PathBuf, DiagnosticFileObservation>>,
+    pending_package_watches: HashSet<PathBuf>,
     diagnostic_keys: RefCell<diagnostics::DiagnosticKeys>,
     workspace_cache_changes: Option<WorkspaceCacheChanges>,
 }
 
 impl QueryReadMemo {
     pub(crate) fn touched_overlay(&self, key: &Path) -> bool {
-        self.overlays.borrow().contains_key(key)
+        self.overlays.borrow().contains_key(key) || self.touched_package_view(key)
     }
 }
 
@@ -188,14 +191,16 @@ impl Engine {
     }
 
     pub(crate) fn query_overlays_current(&self, memo: &QueryReadMemo) -> bool {
-        memo.overlays.borrow().iter().all(|(key, revision)| {
-            *revision
-                == index::overlay_revision(
-                    key,
-                    &self.state.documents,
-                    Some(&self.state.pending_documents),
-                )
-        })
+        memo.package_views_current(self.state.completion_graph_generation)
+            && memo.disk_generation_current(&self.state.shared_disk)
+            && memo.overlays.borrow().iter().all(|(key, revision)| {
+                *revision
+                    == index::overlay_revision(
+                        key,
+                        &self.state.documents,
+                        Some(&self.state.pending_documents),
+                    )
+            })
     }
 
     pub(crate) fn shared_disk_wake(&self) -> &crossbeam_channel::Receiver<()> {
@@ -280,8 +285,19 @@ impl Engine {
 
     pub fn open(&mut self, path: PathBuf, text: String, version: i32) -> Result<()> {
         if path.extension().is_some_and(|extension| extension == "go") {
+            self.implementation_sources.cancel_probe();
             let key = path_key(&path);
             let new_file = !path.is_file();
+            let pending_unselected = text.len() >= source::LARGE_OPEN_BYTES
+                && self
+                    .state
+                    .workspace
+                    .as_ref()
+                    .is_none_or(|workspace| workspace.package_of_file(&key).is_none());
+            self.state.shared_disk.invalidate_package_path(
+                &key,
+                new_file || pending_unselected || self.state.new_documents.contains(&key),
+            );
             if !new_file
                 && !self.state.disk_package_selections.contains_key(&key)
                 && let Some(stamp) = self
@@ -397,6 +413,7 @@ impl Engine {
         if let Some(pending) = self.state.pending_documents.get_mut(&key)
             && !edits.is_empty()
         {
+            self.implementation_sources.cancel_probe();
             pending.text.edit(edits)?;
             pending.version = version;
             pending.content_revision = self.state.completion_source_generation + 1;
@@ -412,6 +429,7 @@ impl Engine {
         if let Some(source) = self.state.documents.get_mut(&key)
             && !edits.is_empty()
         {
+            self.implementation_sources.cancel_probe();
             let mut edit = implementation::ObservedEdit::new();
             let mut observe = |delta: source::TextEditDelta<'_>| edit.observe(delta);
             let previous = source.declaration_summary().cloned();
@@ -522,6 +540,7 @@ impl Engine {
         }
         self.state.environment = environment;
         self.state.workspace = None;
+        self.state.shared_disk.set_stub_toolchain(None);
         self.state.completion_names.clear();
         self.diagnostics_cache.clear();
         self.completion_imports = completion::ImportCache::default();
@@ -697,6 +716,7 @@ impl Engine {
         self.implementation_sources.cancel_build();
         self.state.generation += 1;
         self.state.completion_graph_generation += 1;
+        self.state.shared_disk.clear_package_views();
         self.state.completion_sources_changed(None);
         if affected.is_none() {
             self.state.diagnostic_keys.get_mut().clear();
@@ -749,12 +769,19 @@ impl Engine {
         }
     }
 
+    pub(crate) fn persist_saved_declarations(&self, path: &Path) {
+        if let Some(source) = self.state.documents.get(&path_key(path)) {
+            self.state.shared_disk.enqueue_saved_stub(path, source);
+        }
+    }
+
     pub(crate) fn watched_files_changed(&mut self, changes: &[(PathBuf, FileChangeType)]) {
         let mut dirty = GraphChanges::Clean;
         let mut reason = None;
         let mut document = None;
         let mut dirty_count = 0;
         for (path, change) in changes {
+            self.state.pending_package_watches.remove(&path_key(path));
             if let Some((affected, change_reason)) = self.observe_file_change(path, *change, true) {
                 dirty.include(affected);
                 reason = Some(change_reason);
@@ -778,6 +805,18 @@ impl Engine {
             changes.len(),
             document.filter(|_| dirty_count == 1),
         );
+    }
+
+    pub(crate) fn note_package_watch(&mut self, path: &Path, change: FileChangeType) {
+        let key = path_key(path);
+        if is_go_manifest(path) {
+            self.state.shared_disk.clear_package_views();
+        } else {
+            self.state
+                .shared_disk
+                .invalidate_package_path(&key, change != FileChangeType::CHANGED);
+        }
+        self.state.pending_package_watches.insert(key);
     }
 
     pub(crate) fn watched_package_selection_is_unchanged(
@@ -827,6 +866,7 @@ impl Engine {
             return None;
         }
 
+        self.implementation_sources.cancel_build();
         self.implementation_cache.clear();
         self.state.completion_sources_changed(Some(path));
         let key = path_key(path);
@@ -944,7 +984,11 @@ impl Engine {
                 None,
                 None,
             )
-            && disk.text.stamp == observation.stamp
+            && disk
+                .ticket
+                .as_ref()
+                .map(|ticket| ticket.observation().stamp)
+                == observation.stamp
         {
             same_declarations = disk.declarations.summary.as_ref() == Some(previous);
             if same_declarations && let Some(input) = semantic_input {
@@ -1216,6 +1260,7 @@ impl EngineState {
             completion_names: HashMap::new(),
             completion_weights: HashMap::new(),
             diagnostic_file_changes: Arc::default(),
+            pending_package_watches: HashSet::new(),
             diagnostic_keys: RefCell::default(),
             workspace_cache_changes: None,
         }
@@ -1240,6 +1285,10 @@ impl EngineState {
             source.declaration_revision = self.declaration_generation;
         }
         let draft = self.diagnostic_draft(key);
+        self.shared_disk.invalidate_package_path(
+            key,
+            previous_draft.is_some() || draft.is_some() || self.new_documents.contains(key),
+        );
         self.diagnostic_keys.get_mut().invalidate_file(
             key,
             [previous_draft.as_ref(), draft.as_ref()]

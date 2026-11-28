@@ -23,6 +23,22 @@ impl Hash for DeclarationSummary {
 }
 
 impl DeclarationSummary {
+    pub(in crate::semantic) fn records(&self) -> &[u8] {
+        &self.records
+    }
+
+    pub(in crate::semantic) fn from_records(records: Box<[u8]>) -> Option<Self> {
+        if records.len() > BYTE_LIMIT {
+            return None;
+        }
+        let mut hasher = DefaultHasher::new();
+        records.hash(&mut hasher);
+        Some(Self {
+            fingerprint: hasher.finish(),
+            records,
+        })
+    }
+
     pub(in crate::semantic) fn heap_weight(&self) -> usize {
         self.records.len()
     }
@@ -102,15 +118,10 @@ impl DeclarationSummary {
 
             records.node(node, &source.text, body, 0)?;
         }
-        (seen_package && !root.is_error()).then(|| {
-            let records = records.0.into_boxed_slice();
-            let mut hasher = DefaultHasher::new();
-            records.hash(&mut hasher);
-            Self {
-                fingerprint: hasher.finish(),
-                records,
-            }
-        })
+        if !seen_package || root.is_error() {
+            return None;
+        }
+        Self::from_records(records.0.into_boxed_slice())
     }
 }
 

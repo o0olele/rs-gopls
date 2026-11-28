@@ -266,6 +266,7 @@ impl Engine {
         {
             return false;
         }
+        self.implementation_sources.cancel_build();
         let _loop_op = telemetry::loop_start("workspace_install", 20.0);
         let started = telemetry::now();
         telemetry::event!("workspace_install_start", {
@@ -324,8 +325,12 @@ impl Engine {
         }
         let cache_validation_ms = cache_started.map(telemetry::elapsed);
         self.implementation_sources.retain_workspace(&workspace);
+        self.state
+            .shared_disk
+            .set_stub_toolchain(workspace.stub_toolchain());
         self.state.workspace = Some(Arc::new(workspace));
         self.state.completion_graph_generation += 1;
+        self.state.shared_disk.clear_package_views();
         self.state.completion_sources_changed(None);
         self.state.diagnostic_keys.get_mut().clear();
         self.state.graph_changes = GraphChanges::Clean;

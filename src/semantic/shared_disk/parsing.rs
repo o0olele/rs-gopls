@@ -48,12 +48,12 @@ impl SharedDiskCache {
                 let produce = self.declaration_job(path.to_owned(), key.clone(), producer, trace);
                 Self::dispatch_parse(parser, slot, trace, produce)
             })?;
-        Ok(PreparedDeclarations {
+        Ok(PreparedDeclarations::from_text(
+            path,
             declarations,
             text,
-            fingerprint: key.fingerprint,
-            path: path.to_owned(),
-        })
+            key.fingerprint,
+        ))
     }
 
     pub(in crate::semantic) fn source_declarations(
@@ -291,6 +291,11 @@ impl SharedDiskCache {
         self.test_event(&path_key(path), CacheEvent::Declarations);
         let projected = scan_function_bodies(&key.text)
             .map(|bodies| {
+                if self.stub_active() {
+                    telemetry::event!("stub_cache", {
+                        "outcome": "parse", "kind": "file", "document": telemetry::path_key(&path_key(path)),
+                    });
+                }
                 let mode = if bodies.is_empty() {
                     "full"
                 } else {
@@ -403,6 +408,11 @@ impl SharedDiskCache {
         trace: Option<FlightTrace>,
         parse_mode: &'static str,
     ) {
+        if self.stub_active() {
+            telemetry::event!("stub_cache", {
+                "outcome": "parse", "kind": "file", "document": telemetry::path_key(&path_key(path)),
+            });
+        }
         #[cfg(test)]
         self.test_event(&path_key(path), CacheEvent::Parse);
         let result = trace::measure(trace, "parse", Some(parse_mode), || {
@@ -420,13 +430,20 @@ impl SharedDiskCache {
             .map(|(revision, _)| revision.as_ref().clone().into_indexed());
         let recovery = source.as_ref().is_some_and(|source| {
             !has_reliable_package_scope(source.tree.root_node(), None).unwrap_or(false)
+                || self.full_disproves_stub(path, key, source)
         });
+        if recovery {
+            self.disprove_file_stub(path, key);
+        }
         let mut parsed = self.parsed.lock().unwrap();
         let needs_recovery = recovery
             && !matches!(
                 parsed.declarations.peek(key),
                 Some(DeclarationProjection::FullRecovery(_))
             );
+        if needs_recovery {
+            self.invalidate_package_content(key.fingerprint);
+        }
         let superseded = needs_recovery
             .then(|| parsed.declarations.remove(key))
             .flatten();

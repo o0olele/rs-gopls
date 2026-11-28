@@ -27,15 +27,21 @@ use super::source::{EditorNames, Source, check_cancelled};
 use crate::telemetry;
 use crate::workspace::path_key;
 
+mod batch;
 mod declarations;
 mod foreground;
+mod package_views;
 mod parsing;
+mod persistent;
+pub(crate) use persistent::{enabled as stub_cache_enabled, flush as flush_stub_cache};
 mod queue;
 mod trace;
+pub(super) use batch::BatchReader;
 pub(super) use declarations::SharedDeclarations;
 use foreground::CacheLock;
 pub(crate) use foreground::QueryReadMemo;
 pub(super) use foreground::{DiskSourceRev, QueryReadLimit};
+pub(in crate::semantic) use package_views::{LivePackageKey, PackageViewFile, PackageViewStart};
 pub(super) use parsing::NeedsFullDeclarations;
 use queue::{LoadSlot, QueueWake};
 use trace::{Artifact, FlightTrace, Operation, Removal, Retired};
@@ -121,9 +127,11 @@ pub(super) struct SharedDiskCache {
     files: Arc<CacheLock<Files>>,
     parsed: Arc<CacheLock<Parsed>>,
     disk_generation: Arc<AtomicU64>,
+    persistent_active: Arc<AtomicBool>,
     queue_wake: Arc<QueueWake>,
     builtin_paths: Arc<CacheLock<foreground::BuiltinPaths>>,
     package_indexes: Arc<CacheLock<Lru<Arc<PackageDeclKey>, Arc<PackageDeclIndex>>>>,
+    package_views: Arc<CacheLock<package_views::PackageViews>>,
     reference_identifiers: Arc<CacheLock<Lru<ContentKey, Arc<ReferenceIdentifiers>>>>,
     wake: (Sender<()>, Receiver<()>),
     #[cfg(test)]
@@ -145,6 +153,21 @@ pub(super) struct FileObservation {
 }
 
 impl FileObservation {
+    #[cfg(windows)]
+    fn from_windows_times(len: u64, modified: u64, created: u64) -> Self {
+        fn time(ticks: u64) -> Option<SystemTime> {
+            const EPOCH_OFFSET: Duration = Duration::from_secs(11_644_473_600);
+            const TICKS_PER_SECOND: u64 = 10_000_000;
+            let seconds = ticks / TICKS_PER_SECOND;
+            let nanos = (ticks % TICKS_PER_SECOND) as u32 * 100;
+            (SystemTime::UNIX_EPOCH - EPOCH_OFFSET).checked_add(Duration::new(seconds, nanos))
+        }
+        Self {
+            stamp: Stamp::new(time(modified), len),
+            created: time(created),
+        }
+    }
+
     pub(super) fn read(path: &Path) -> io::Result<Self> {
         fs::metadata(path).map(Self::from_metadata)
     }
@@ -183,6 +206,7 @@ pub(super) struct FileReadTicket {
     fingerprint: u64,
     generation: u64,
     captured: bool,
+    persistent_revision: Option<persistent::SourceRevision>,
 }
 
 impl TextRevision {
@@ -194,6 +218,7 @@ impl TextRevision {
             fingerprint: self.fingerprint,
             generation,
             captured: false,
+            persistent_revision: None,
         });
         text
     }
@@ -206,6 +231,11 @@ impl FileReadTicket {
 
     pub(super) fn observation(&self) -> FileObservation {
         self.observation
+    }
+
+    pub(super) fn source_sha256(&self) -> Option<[u8; 32]> {
+        self.persistent_revision
+            .map(|revision| revision.source_sha256)
     }
 
     pub(super) fn fingerprint(&self) -> u64 {
@@ -237,8 +267,9 @@ impl NavigationText {
 struct Files {
     cached: Lru<PathBuf, Arc<TextRevision>>,
     package_names: Lru<PathBuf, PackageNames>,
-    loading: HashMap<PathBuf, (Option<FileObservation>, Arc<ReadFlight>)>,
+    loading: HashMap<PathBuf, FileLoad>,
     checking: HashMap<foreground::ValidationKey, Arc<Flight<()>>>,
+    stubs: persistent::FileStubs,
     generation: u64,
     invalidations: VecDeque<PathBuf>,
 }
@@ -250,6 +281,13 @@ struct PackageNames {
 }
 
 type ReadFlight = Flight<Option<Arc<TextRevision>>>;
+
+struct FileLoad {
+    observation: Option<FileObservation>,
+    flight: Arc<ReadFlight>,
+    // The starter publishes this handoff before waking text subscribers.
+    declarations: Option<foreground::InlineDeclarations>,
+}
 
 #[derive(Clone)]
 struct ContentKey {
@@ -292,9 +330,43 @@ impl Hash for ContentKey {
 #[derive(Clone)]
 pub(super) struct PreparedDeclarations {
     pub(super) declarations: Arc<SharedDeclarations>,
-    pub(super) text: NavigationText,
+    pub(super) text: Option<NavigationText>,
+    pub(super) ticket: Option<FileReadTicket>,
+    pub(super) persistent_spellings:
+        Option<Arc<super::implementation::interface_probe::InterfaceSpellings>>,
     pub(super) fingerprint: u64,
     pub(super) path: PathBuf,
+}
+
+impl PreparedDeclarations {
+    pub(super) fn from_text(
+        path: &Path,
+        declarations: Arc<SharedDeclarations>,
+        text: NavigationText,
+        fingerprint: u64,
+    ) -> Self {
+        Self {
+            declarations,
+            ticket: text.read_ticket.clone(),
+            persistent_spellings: None,
+            text: Some(text),
+            fingerprint,
+            path: path.to_owned(),
+        }
+    }
+
+    fn stub_weight(&self) -> usize {
+        self.declarations.cache_weight()
+            + self.persistent_spellings.as_ref().map_or(0, |spellings| {
+                size_of_val(spellings.as_ref()) + spellings.heap_weight()
+            })
+    }
+
+    pub(super) fn is_captured(&self) -> bool {
+        self.ticket
+            .as_ref()
+            .is_some_and(FileReadTicket::is_captured)
+    }
 }
 
 struct Parsed {
@@ -417,6 +489,7 @@ impl SharedDiskCache {
                     package_names: Lru::new(PACKAGE_NAMES_ENTRIES, PACKAGE_NAMES_BYTES),
                     loading: HashMap::new(),
                     checking: HashMap::new(),
+                    stubs: persistent::FileStubs::default(),
                     generation: 0,
                     invalidations: VecDeque::new(),
                 },
@@ -431,9 +504,11 @@ impl SharedDiskCache {
                 &wake.0,
             )),
             disk_generation: Arc::default(),
+            persistent_active: Arc::default(),
             queue_wake: QueueWake::register(&wake.0),
             builtin_paths: Arc::new(CacheLock::new(foreground::BuiltinPaths::default(), &wake.0)),
-            package_indexes: Arc::new(CacheLock::registry(Lru::new(256, 32 * 1024 * 1024))),
+            package_indexes: Arc::new(CacheLock::registry(Lru::new(256, 16 * 1024 * 1024))),
+            package_views: Arc::new(CacheLock::registry(package_views::PackageViews::default())),
             reference_identifiers: Arc::new(CacheLock::registry(Lru::new(
                 REFERENCE_INDEX_ENTRIES,
                 REFERENCE_INDEX_BYTES,
@@ -464,8 +539,6 @@ impl SharedDiskCache {
         populate: bool,
         cancelled: &AtomicBool,
     ) -> Result<Option<Arc<PackageDeclIndex>>> {
-        // Holding the registry lock through construction gives each key one
-        // producer. All I/O and source preparation happens before this call.
         let mut indexes = if populate {
             self.package_indexes.lock().unwrap()
         } else if let Ok(indexes) = self.package_indexes.try_lock() {
@@ -480,9 +553,14 @@ impl SharedDiskCache {
         if !populate {
             return Ok(None);
         }
+        drop(indexes);
         let index = Arc::new(PackageDeclIndex::collect(files, package_name, cancelled)?);
         check_cancelled(cancelled)?;
         let weight = key.cache_weight() + index.cache_weight();
+        let mut indexes = self.package_indexes.lock().unwrap();
+        if let Some(index) = indexes.get(&key) {
+            return Ok(Some(index.clone()));
+        }
         let retired = (weight <= 4 * 1024 * 1024)
             .then(|| indexes.insert(Arc::new(key), index.clone(), weight));
         drop(indexes);
@@ -517,15 +595,18 @@ impl SharedDiskCache {
             if known_only
                 && files.cached.peek(key).is_none()
                 && files.package_names.peek(key).is_none()
+                && files.stubs.ready(key).is_none()
                 && !files.loading.contains_key(key)
             {
                 return;
             }
+            files.stubs.invalidate(key);
             files.generation += 1;
             if files.invalidations.len() == INVALIDATION_HISTORY {
                 files.invalidations.pop_front();
             }
             files.invalidations.push_back(key.to_owned());
+            self.invalidate_package_path(key, false);
             self.disk_generation
                 .store(files.generation, Ordering::Release);
             (
@@ -595,6 +676,14 @@ impl SharedDiskCache {
     ) -> Option<Arc<SharedDeclarations>> {
         let content = {
             let mut files = self.files.try_lock().ok()?;
+            if let Some(prepared) = files.stubs.ready(key)
+                && prepared
+                    .ticket
+                    .as_ref()
+                    .is_some_and(|ticket| ticket.observation.stamp == stamp)
+            {
+                return Some(prepared.declarations);
+            }
             let summary = files.package_names.get(key)?;
             if summary.observation.stamp != stamp {
                 return None;
@@ -640,6 +729,7 @@ impl SharedDiskCache {
 
     /// The caller reserved space for this particular observation. A turnover
     /// is retried by the normal consumer, outside the prefilter's byte budget.
+    /// The prefilter validates the returned revision after inspecting the bytes.
     pub(super) fn read_for_prefilter(
         &self,
         path: &Path,
@@ -648,12 +738,20 @@ impl SharedDiskCache {
         cancelled: &AtomicBool,
         metadata_ms: Option<f64>,
     ) -> Result<Option<(NavigationText, bool)>> {
-        self.read_observation(path, key, observation, Some(cancelled), None, metadata_ms)
-            .map(|product| {
-                product.map(|(text, generation, produced)| {
-                    (text.navigation_text(key, generation), produced)
-                })
+        self.read_observation(
+            path,
+            key,
+            observation,
+            Some(cancelled),
+            None,
+            metadata_ms,
+            false,
+        )
+        .map(|product| {
+            product.map(|(text, generation, produced)| {
+                (text.navigation_text(key, generation), produced)
             })
+        })
     }
 
     pub(super) fn cached_read(&self, path: &Path, key: &Path) -> Option<NavigationText> {
@@ -702,12 +800,12 @@ impl SharedDiskCache {
             self.remember_package_names(key, &text, generation);
         }
         trace::lookup(Artifact::Text, telemetry::DiskLookup::Hit, None);
-        Some(PreparedDeclarations {
+        Some(PreparedDeclarations::from_text(
+            path,
             declarations,
-            text: verified,
-            fingerprint: text.fingerprint,
-            path: path.to_owned(),
-        })
+            verified,
+            text.fingerprint,
+        ))
     }
 
     pub(super) fn cached_parse(
@@ -778,11 +876,17 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
+        if prefetched.is_none()
+            && let Some(source) = self.load_file_stub(path, probe)?
+        {
+            return Ok(source);
+        }
         let (source, text, generation) =
             self.load_observed(path, prefetched, cancelled, probe, |text| {
                 self.declarations_snapshot(parser, path, text, cancelled, probe)
             })?;
         self.remember_package_names(&path_key(path), &text, generation);
+        self.enqueue_file_stub(&source);
         Ok(source)
     }
 
@@ -794,6 +898,11 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
+        if prefetched.is_none()
+            && let Some(source) = self.load_file_stub(path, probe)?
+        {
+            return Ok(source);
+        }
         let (source, text, generation) =
             self.load_observed(path, prefetched, cancelled, probe, |text| {
                 self.projected_snapshot(
@@ -806,6 +915,7 @@ impl SharedDiskCache {
                 )
             })?;
         self.remember_package_names(&path_key(path), &text, generation);
+        self.enqueue_file_stub(&source);
         Ok(source)
     }
 
@@ -1000,7 +1110,7 @@ impl SharedDiskCache {
                 })
                 .with_context(|| format!("reading {}", path.display()))?;
             if let Some(product) =
-                self.read_observation(path, key, observation, cancelled, probe, metadata_ms)?
+                self.read_observation(path, key, observation, cancelled, probe, metadata_ms, true)?
             {
                 return Ok(product);
             }
@@ -1016,6 +1126,7 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
         metadata_ms: Option<f64>,
+        validate_after_wait: bool,
     ) -> Result<Option<(Arc<TextRevision>, u64, bool)>> {
         loop {
             check_cancelled(cancelled.unwrap_or(&SHARED_LOAD))?;
@@ -1031,19 +1142,26 @@ impl SharedDiskCache {
                     SourceRequest::Cached(Some(text.clone()))
                 } else {
                     match files.loading.get(key) {
-                        Some((current, flight))
-                            if current.is_none_or(|current| current == observation) =>
+                        Some(load)
+                            if load
+                                .observation
+                                .is_none_or(|current| current == observation) =>
                         {
-                            SourceRequest::Join(flight.clone())
+                            SourceRequest::Join(load.flight.clone())
                         }
                         _ if let Err(pending) = self.reserve_for(cancelled, &mut slot) => {
                             SourceRequest::Busy(pending)
                         }
                         _ => {
                             let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Text));
-                            files
-                                .loading
-                                .insert(key.to_owned(), (Some(observation), flight.clone()));
+                            files.loading.insert(
+                                key.to_owned(),
+                                FileLoad {
+                                    observation: Some(observation),
+                                    flight: flight.clone(),
+                                    declarations: None,
+                                },
+                            );
                             SourceRequest::Produce(flight)
                         }
                     }
@@ -1078,7 +1196,8 @@ impl SharedDiskCache {
             diagnostic_cold_read(key);
             if let Some(text) = flight.wait(cancelled)?
                 && text.observation == observation
-                && self.current(path, key, text.observation, &text.text.text, generation)
+                && (!validate_after_wait
+                    || self.current(path, key, text.observation, &text.text.text, generation))
             {
                 return Ok(Some((text, generation, producer)));
             }
@@ -1147,7 +1266,7 @@ impl SharedDiskCache {
                 if files
                     .loading
                     .get(&key)
-                    .is_some_and(|(_, current)| Arc::ptr_eq(current, &flight))
+                    .is_some_and(|load| Arc::ptr_eq(&load.flight, &flight))
                 {
                     files.loading.remove(&key);
                 }
@@ -1167,11 +1286,17 @@ impl SharedDiskCache {
         let _ = key;
         #[cfg(test)]
         self.test_event(key, CacheEvent::Read);
+        self.note_source_read(key);
         let result = trace::measure(trace, "read", None, || {
             NavigationText::read_observation(path, observation, &SHARED_LOAD)
         });
         #[cfg(test)]
         self.test_event(key, CacheEvent::ReadFinished);
+        if let Ok(Some(text)) = &result
+            && !self.matches_stub_text(key, &text.text)
+        {
+            return Ok(None);
+        }
         result.map(|text| {
             text.filter(|_| {
                 trace::measure(trace, "metadata", None, || FileObservation::read(path)).ok()
@@ -1198,8 +1323,13 @@ impl SharedDiskCache {
             if files
                 .loading
                 .get(key)
-                .is_some_and(|(_, current)| Arc::ptr_eq(current, flight))
+                .is_some_and(|load| Arc::ptr_eq(&load.flight, flight))
             {
+                let revision = match &result {
+                    Ok(Some(text)) => Some((text.observation, text.fingerprint)),
+                    _ => None,
+                };
+                self.observe_package_revision(key, revision);
                 let (retired, names_removed, text_removed) = match &result {
                     Ok(Some(text)) => {
                         let names_removed = files.package_names.peek(key).is_some_and(|cached| {
@@ -1291,13 +1421,15 @@ fn changed_source(path: &Path) -> anyhow::Error {
 
 type FlightResult<T> = std::result::Result<T, Arc<anyhow::Error>>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SharedLoadPending(PendingLoad);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum PendingLoad {
     Flight(Arc<AtomicBool>),
     Epoch(Arc<AtomicU64>, u64),
+    Batch(u64, Arc<[SharedLoadPending]>),
+    Unsubmitted,
 }
 
 impl SharedLoadPending {
@@ -1309,10 +1441,19 @@ impl SharedLoadPending {
         Self(PendingLoad::Epoch(epoch, observed))
     }
 
+    pub(crate) fn batch_id(&self) -> Option<u64> {
+        match self.0 {
+            PendingLoad::Batch(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn ready(&self) -> bool {
         match &self.0 {
             PendingLoad::Flight(finished) => finished.load(Ordering::Acquire),
             PendingLoad::Epoch(epoch, observed) => epoch.load(Ordering::Acquire) != *observed,
+            PendingLoad::Batch(_, dependencies) => dependencies.iter().any(Self::ready),
+            PendingLoad::Unsubmitted => true,
         }
     }
 
@@ -1563,6 +1704,7 @@ struct TestChecks {
 pub(crate) enum CacheEvent {
     Read,
     ReadFinished,
+    ReadPublished,
     WaitRead,
     Parse,
     WaitParse,

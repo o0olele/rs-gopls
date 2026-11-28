@@ -503,6 +503,10 @@ impl<T, Task: SemanticTask<T>> SearchTask for EncodedTask<T, Task> {
         self.task.ready(engine)
     }
 
+    fn requires_current_graph(&self) -> bool {
+        self.task.requires_current_graph()
+    }
+
     fn discard(&mut self, code: ErrorCode) {
         self.task.discard(code);
     }

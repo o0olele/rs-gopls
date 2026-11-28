@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::ops;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use lsp_types::Range;
+use lsp_types::{Position, Range};
 use tree_sitter::{Node, Tree};
 
 use crate::scope::{initializer_at, lexical_binding_cancellable};
@@ -166,9 +167,9 @@ pub(crate) struct TypeDetails {
 
 #[derive(Default)]
 pub(crate) struct FileSymbols {
-    declarations: HashMap<String, Symbol>,
-    members: HashMap<String, HashMap<String, Symbol>>,
-    types: HashMap<String, TypeDetails>,
+    pub(crate) declarations: HashMap<String, Symbol>,
+    pub(crate) members: HashMap<String, HashMap<String, Symbol>>,
+    pub(crate) types: HashMap<String, TypeDetails>,
 }
 
 impl FileSymbols {
@@ -266,7 +267,7 @@ pub(crate) struct FileOutline {
 }
 
 pub(crate) fn collect_outline(tree: &Tree, text: &str) -> FileOutline {
-    collect_outline_with(tree, text, true, None, || {})
+    collect_outline_with(tree, text, true, true, None, || {})
 }
 
 pub(crate) struct DiagnosticOutline {
@@ -281,6 +282,133 @@ pub(crate) struct DiagnosticDeclaration {
     pub(crate) receiver: Option<String>,
     pub(crate) selection_range: ops::Range<usize>,
     pub(crate) direct_fields: Box<[String]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct WorkspaceSymbolName(pub(crate) NonZeroU32);
+
+impl WorkspaceSymbolName {
+    pub(crate) fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct WorkspaceSymbolProjection {
+    pub(crate) package: Option<WorkspaceSymbolName>,
+    pub(crate) strings: Box<str>,
+    pub(crate) string_offsets: Box<[u32]>,
+    pub(crate) entries: Box<[WorkspaceSymbolDeclaration]>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct WorkspaceSymbolDeclaration {
+    pub(crate) name: WorkspaceSymbolName,
+    pub(crate) owner: Option<WorkspaceSymbolName>,
+    pub(crate) kind: OutlineKind,
+    pub(crate) range: Range,
+}
+
+impl WorkspaceSymbolProjection {
+    fn collect<'a>(
+        outline: &'a FileOutline,
+        cancelled: Option<&AtomicBool>,
+        mut position: impl FnMut(usize) -> Position,
+    ) -> anyhow::Result<Self> {
+        let mut names = HashMap::new();
+        let mut strings = String::new();
+        let mut string_offsets = vec![0];
+        let mut intern = |name: &'a str| {
+            if let Some(id) = names.get(name) {
+                return *id;
+            }
+            let id = WorkspaceSymbolName(
+                u32::try_from(string_offsets.len())
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .expect("workspace symbol string table fits in u32"),
+            );
+            names.insert(name, id);
+            strings.push_str(name);
+            string_offsets
+                .push(u32::try_from(strings.len()).expect("workspace symbol strings fit in u32"));
+            id
+        };
+        let package = outline.package.as_deref().map(&mut intern);
+        let mut entries = Vec::new();
+        let mut push = |symbol: &'a OutlineSymbol, owner: Option<&'a str>| {
+            anyhow::ensure!(!is_cancelled(cancelled), "declaration collection cancelled");
+            let start = position(symbol.selection_range.start);
+            let end = if symbol.name.bytes().any(|byte| byte == b'\n') {
+                position(symbol.selection_range.end)
+            } else {
+                let width = if symbol.name.is_ascii() {
+                    symbol.name.len()
+                } else {
+                    symbol.name.encode_utf16().count()
+                };
+                Position::new(start.line, start.character + width as u32)
+            };
+            entries.push(WorkspaceSymbolDeclaration {
+                name: intern(&symbol.name),
+                owner: owner.map(&mut intern),
+                kind: symbol.kind,
+                range: Range::new(start, end),
+            });
+            Ok(())
+        };
+        for symbol in &outline.symbols {
+            push(
+                symbol,
+                symbol
+                    .receiver
+                    .as_ref()
+                    .map(|receiver| receiver.base.as_str()),
+            )?;
+            workspace_symbol_members(symbol.children(), &symbol.name, &mut push)?;
+        }
+        Ok(Self {
+            package,
+            strings: strings.into_boxed_str(),
+            string_offsets: string_offsets.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn name(&self, id: WorkspaceSymbolName) -> &str {
+        let index = id.index();
+        &self.strings[self.string_offsets[index] as usize..self.string_offsets[index + 1] as usize]
+    }
+
+    pub(crate) fn names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.string_offsets
+            .windows(2)
+            .map(|range| &self.strings[range[0] as usize..range[1] as usize])
+    }
+
+    pub(crate) fn heap_weight(&self) -> usize {
+        std::mem::size_of_val(&*self.entries)
+            + std::mem::size_of_val(&*self.string_offsets)
+            + self.strings.len()
+    }
+}
+
+fn workspace_symbol_members<'a>(
+    children: &'a [OutlineSymbol],
+    owner: &'a str,
+    push: &mut impl FnMut(&'a OutlineSymbol, Option<&'a str>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut previous_children = &[][..];
+    for child in children {
+        push(child, Some(owner))?;
+        let children = child.children();
+        // Multiple names of one field share the inline type's children.
+        if !children.is_empty() && !std::ptr::eq(children, previous_children) {
+            workspace_symbol_members(children, owner, push)?;
+        }
+        previous_children = children;
+    }
+    Ok(())
 }
 
 impl DiagnosticOutline {
@@ -304,21 +432,43 @@ impl DiagnosticOutline {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn collect_diagnostic_outline(
     tree: &Tree,
     text: &str,
     cancelled: Option<&AtomicBool>,
 ) -> anyhow::Result<DiagnosticOutline> {
-    let outline = collect_outline_with(tree, text, false, cancelled, || {});
+    let outline = collect_outline_with(tree, text, false, false, cancelled, || {});
+    diagnostic_from_outline(outline, cancelled)
+}
+
+pub(crate) fn collect_declaration_outlines(
+    tree: &Tree,
+    text: &str,
+    cancelled: &AtomicBool,
+    position: impl FnMut(usize) -> Position,
+) -> anyhow::Result<(DiagnosticOutline, WorkspaceSymbolProjection)> {
+    let cancelled = Some(cancelled);
+    let outline = collect_outline_with(tree, text, false, true, cancelled, || {});
+    let workspace = WorkspaceSymbolProjection::collect(&outline, cancelled, position)?;
+    Ok((diagnostic_from_outline(outline, cancelled)?, workspace))
+}
+
+fn diagnostic_from_outline(
+    outline: FileOutline,
+    cancelled: Option<&AtomicBool>,
+) -> anyhow::Result<DiagnosticOutline> {
     anyhow::ensure!(!is_cancelled(cancelled), "diagnostics cancelled");
     let mut declarations = Vec::with_capacity(outline.symbols.len());
     for symbol in outline.symbols {
         anyhow::ensure!(!is_cancelled(cancelled), "diagnostics cancelled");
         let mut direct_fields = Vec::new();
-        for field in symbol.children() {
-            anyhow::ensure!(!is_cancelled(cancelled), "diagnostics cancelled");
-            if field.kind == OutlineKind::Field {
-                direct_fields.push(field.name.clone());
+        if symbol.kind == OutlineKind::Struct {
+            for field in symbol.children() {
+                anyhow::ensure!(!is_cancelled(cancelled), "diagnostics cancelled");
+                if field.kind == OutlineKind::Field {
+                    direct_fields.push(field.name.clone());
+                }
             }
         }
         declarations.push(DiagnosticDeclaration {
@@ -339,6 +489,7 @@ fn collect_outline_with(
     tree: &Tree,
     text: &str,
     details: bool,
+    all_members: bool,
     cancelled: Option<&AtomicBool>,
     mut before_declaration: impl FnMut(),
 ) -> FileOutline {
@@ -351,6 +502,7 @@ fn collect_outline_with(
     let collector = OutlineCollector {
         text,
         details,
+        all_members,
         cancelled,
     };
     for node in root.named_children(&mut cursor) {
@@ -380,7 +532,7 @@ fn diagnostic_declaration_collection_honors_cancellation_before_the_next_declara
     let cancelled = AtomicBool::new(false);
     let mut steps = 0;
     let mut signalled = None;
-    let outline = collect_outline_with(&tree, &text, false, Some(&cancelled), || {
+    let outline = collect_outline_with(&tree, &text, false, false, Some(&cancelled), || {
         steps += 1;
         if steps == 5 {
             signalled = Some(Instant::now());
@@ -395,6 +547,7 @@ fn diagnostic_declaration_collection_honors_cancellation_before_the_next_declara
 struct OutlineCollector<'a> {
     text: &'a str,
     details: bool,
+    all_members: bool,
     cancelled: Option<&'a AtomicBool>,
 }
 
@@ -542,7 +695,7 @@ impl<'a> OutlineCollector<'a> {
             });
         }
         if let Some(inline) = inline
-            && (self.details || kind == OutlineKind::Struct)
+            && (self.all_members || kind == OutlineKind::Struct)
         {
             symbol.children = self.members(inline);
         }
@@ -595,7 +748,7 @@ impl<'a> OutlineCollector<'a> {
             return;
         }
 
-        if !self.details {
+        if !self.all_members {
             members.extend(
                 names
                     .take_while(|_| !is_cancelled(self.cancelled))
@@ -614,14 +767,16 @@ impl<'a> OutlineCollector<'a> {
             })
             .and_then(outline_inline_type);
         let children = inline.and_then(|inline| self.members(inline));
-        let ty_detail = self.type_detail(ty, inline);
-        let detail = match field.child_by_field_name("tag") {
-            Some(tag) => format!("{ty_detail} {}", self.text(tag)),
-            None => ty_detail.to_owned(),
-        };
-        for name in names {
+        let detail = self.details.then(|| {
+            let ty_detail = self.type_detail(ty, inline);
+            match field.child_by_field_name("tag") {
+                Some(tag) => format!("{ty_detail} {}", self.text(tag)),
+                None => ty_detail.to_owned(),
+            }
+        });
+        for name in names.take_while(|_| !is_cancelled(self.cancelled)) {
             if let Some(mut symbol) = self.symbol(name, field, OutlineKind::Field) {
-                symbol.detail = Some(detail.clone());
+                symbol.detail = detail.clone();
                 symbol.children = children.clone();
                 members.push(symbol);
             }
@@ -638,8 +793,10 @@ impl<'a> OutlineCollector<'a> {
         }
         let syntax = named_type_syntax(term)?;
         let mut symbol = self.symbol(syntax.name, member, OutlineKind::EmbeddedInterface)?;
-        let spelling = self.text(term);
-        symbol.detail = (spelling != symbol.name).then(|| spelling.to_owned());
+        if self.details {
+            let spelling = self.text(term);
+            symbol.detail = (spelling != symbol.name).then(|| spelling.to_owned());
+        }
         Some(symbol)
     }
 

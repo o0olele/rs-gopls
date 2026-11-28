@@ -259,6 +259,7 @@ fn main() -> Result<()> {
     );
     drop(connection);
     result?;
+    semantic::flush_stub_cache();
     threads.join().context("joining LSP transport threads")
 }
 
@@ -306,8 +307,19 @@ fn serve_state_with_times(
             }
             _ => never(),
         };
+        let (search_receiver, idle_implementation_receiver) = match &state {
+            State::Running(running) if !watching => {
+                if running.scheduler.ready_search(&running.engine).is_some() {
+                    (&search_ready, &search_idle)
+                } else if running.scheduler.idle_implementation_ready(&running.engine) {
+                    (&search_idle, &search_ready)
+                } else {
+                    (&search_idle, &search_idle)
+                }
+            }
+            _ => (&search_idle, &search_idle),
+        };
         let (
-            search_receiver,
             completion_receiver,
             reference_wake,
             implementation_wake,
@@ -317,14 +329,6 @@ fn serve_state_with_times(
             highlight_receiver,
         ) = match &state {
             State::Running(running) => (
-                if !watching
-                    && (running.scheduler.ready_search(&running.engine).is_some()
-                        || running.engine.implementation_index_ready())
-                {
-                    &search_ready
-                } else {
-                    &search_idle
-                },
                 if watching {
                     &completion_idle
                 } else {
@@ -355,7 +359,6 @@ fn serve_state_with_times(
                 },
             ),
             _ => (
-                &search_idle,
                 &completion_idle,
                 &search_idle,
                 &search_idle,
@@ -447,17 +450,24 @@ fn serve_state_with_times(
                     }
                 }
             }
+            recv(shared_disk_wake) -> _ => {}
             recv(reference_wake) -> _ => {}
             recv(implementation_wake) -> _ => {}
-            recv(shared_disk_wake) -> _ => {}
             recv(search_receiver) -> ready => {
                 ready.context("receiving navigation search work")?;
                 if let State::Running(running) = &mut state {
-                    if running.scheduler.ready_search(&running.engine).is_some() {
-                        running.advance_search(connection)?;
-                    } else {
-                        running.engine.advance_implementation_index()?;
-                    }
+                    running.advance_search(connection)?;
+                }
+                search_token.send(()).context("scheduling further navigation searches")?;
+            }
+            recv(idle_implementation_receiver) -> ready => {
+                ready.context("receiving idle implementation indexing work")?;
+                // A worker can publish a shared load after select has chosen the idle branch.
+                if let State::Running(running) = &mut state
+                    && running.scheduler.idle_implementation_ready(&running.engine)
+                    && running.scheduler.ready_search(&running.engine).is_none()
+                {
+                    running.engine.advance_implementation_index()?;
                 }
                 search_token.send(()).context("scheduling further navigation searches")?;
             }
@@ -911,6 +921,7 @@ fn handle_notification_with_delay(
                 "method": DidSaveTextDocument::METHOD, "document": telemetry::path(&path),
                 "doc_version": running.engine.open_document_version(&path),
             });
+            running.engine.persist_saved_declarations(&path);
             if workspace::is_watched_go_file(&path) && running.scheduler.watching_files() {
                 running
                     .scheduler

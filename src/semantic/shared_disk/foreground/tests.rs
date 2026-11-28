@@ -25,6 +25,39 @@ fn replay<T>(cache: &SharedDiskCache, mut run: impl FnMut() -> Result<T>) -> Res
     panic!("foreground source replay did not terminate");
 }
 
+fn wait_for_producer<T>(
+    cache: &SharedDiskCache,
+    started: &Receiver<()>,
+    mut run: impl FnMut() -> Result<T>,
+) -> SharedLoadPending {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut submit = || {
+        run()
+            .err()
+            .expect("pending producer")
+            .downcast::<SharedLoadPending>()
+            .unwrap()
+    };
+    let mut pending = submit();
+    loop {
+        crossbeam_channel::select! {
+            recv(started) -> result => {
+                result.unwrap();
+                return pending;
+            }
+            recv(cache.wake()) -> signal => {
+                signal.unwrap();
+                if pending.ready() {
+                    pending = submit();
+                }
+            }
+            default(deadline.saturating_duration_since(Instant::now())) => {
+                panic!("foreground producer did not start");
+            }
+        }
+    }
+}
+
 #[test]
 fn oversized_text_ast_and_declarations_survive_foreground_replay() {
     let project = TestProject::new();
@@ -114,13 +147,13 @@ fn rewrite_after_artifact_start_is_detected_without_a_file_event() {
         }
     })));
 
-    let pending = cache.load_foreground(&path, &memo, None).err().unwrap();
-    assert!(pending.is::<SharedLoadPending>());
-    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let pending = wait_for_producer(&cache, &started, || {
+        cache.load_foreground(&path, &memo, None)
+    });
     let result = fs::write(&path, "package p\nvar Replacement = 2\n");
     resume.send(()).unwrap();
     result.unwrap();
-    wait(&cache, pending.downcast_ref().unwrap());
+    wait(&cache, &pending);
     let changed = replay(&cache, || cache.load_foreground(&path, &memo, None))
         .err()
         .unwrap();
@@ -132,6 +165,52 @@ fn rewrite_after_artifact_start_is_detected_without_a_file_event() {
     let fresh = QueryReadMemo::default();
     let source = replay(&cache, || cache.load_foreground(&path, &fresh, None)).unwrap();
     assert!(source.text.text.contains("Replacement"));
+}
+
+#[test]
+fn rewrite_during_inline_declarations_revokes_the_read_revision() {
+    let project = TestProject::new();
+    let path = project.write("p.go", "package p\nvar Old = 1\n");
+    let cache = SharedDiskCache::default();
+    let memo = QueryReadMemo::default();
+    let (entered, started) = bounded(1);
+    let (resume, blocked) = bounded(1);
+    cache.set_hook(Some(Arc::new(move |_, event| {
+        if event == CacheEvent::DeclarationBuild {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    })));
+    let pending = wait_for_producer(&cache, &started, || {
+        cache.load_declarations_batch_item(&path, &memo, None)
+    });
+    fs::write(&path, "package p\nvar Replacement = 200\n").unwrap();
+    resume.send(()).unwrap();
+    wait(&cache, &pending);
+    let error = cache
+        .load_declarations_batch_item(&path, &memo, None)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
+
+    cache.set_hook(None);
+    let fresh = QueryReadMemo::default();
+    let prepared = replay(&cache, || {
+        cache.load_declarations_batch_item(&path, &fresh, None)
+    })
+    .unwrap();
+    assert!(
+        prepared
+            .declarations
+            .index
+            .symbols
+            .declaration("Replacement")
+            .is_some()
+    );
+    assert_eq!(cache.counts(&path), (2, 2));
 }
 
 #[test]
