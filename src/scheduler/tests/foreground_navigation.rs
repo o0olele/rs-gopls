@@ -278,6 +278,7 @@ fn cold_navigation_requests_produce_in_background_and_preserve_utf16_results() {
         (GotoDefinition::METHOD, false, CacheEvent::Read),
         (GotoTypeDefinition::METHOD, true, CacheEvent::Read),
         (HoverRequest::METHOD, false, CacheEvent::Read),
+        (HoverRequest::METHOD, false, CacheEvent::PresentationBuild),
         (HoverRequest::METHOD, false, CacheEvent::Parse),
     ] {
         let project = TestProject::new();
@@ -346,7 +347,13 @@ fn cold_navigation_requests_produce_in_background_and_preserve_utf16_results() {
             session.reply(2).result.as_ref().unwrap()["range"]["end"]["character"],
             10,
         );
-        session.count(2);
+        session.collect();
+        assert_eq!(
+            session.replies.len(),
+            2,
+            "{method}, {block_event:?}: {:?}",
+            session.replies.get(&1.into())
+        );
 
         release.send(()).unwrap();
         session.finish_searches();

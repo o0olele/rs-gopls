@@ -20,7 +20,10 @@ impl Client {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rs-gopls"))
             .current_dir(root)
             .env_remove("RS_GOPLS_LOG_FILE")
+            .env_remove("RS_GOPLS_LOG_VERBOSE")
             .env("RS_GOPLS_COMPLETION_PROFILE", log)
+            .env("RS_GOPLS_STUB_CACHE", "1")
+            .env("RS_GOPLS_STUB_CACHE_DIR", root.join("stubs"))
             .env("GO111MODULE", "on")
             .env("GOENV", "off")
             .env("GOWORK", "off")
@@ -95,6 +98,7 @@ impl Drop for Project {
 #[test]
 fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     const NAME: &str = "private-stdio-document.go";
+    const OVERSIZED: &str = "private-oversized-telemetry.go";
     const REQUEST: &str = "private-completion-id";
     const CANARY: &str = "private_stdio_source";
     let nonce = SystemTime::now()
@@ -113,6 +117,14 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     );
     let path = project.0.join(NAME);
     fs::write(&path, &content).unwrap();
+    fs::write(
+        project.0.join(OVERSIZED),
+        format!(
+            "package sample\nfunc OversizedTelemetryCandidate() {{/*{}*/}}\n",
+            " ".repeat(4 * 1024 * 1024)
+        ),
+    )
+    .unwrap();
     let log = project.0.join("logs").join("telemetry.jsonl");
     let root = url::Url::from_directory_path(&project.0)
         .unwrap()
@@ -147,10 +159,12 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
             }),
         );
     }
-    assert_eq!(
-        client.request(5, "workspace/symbol", json!({"query": "NoSuchGraphProbe"})),
-        json!([])
+    let symbols = client.request(
+        5,
+        "workspace/symbol",
+        json!({"query": "OversizedTelemetryCandidate"}),
     );
+    assert_eq!(symbols[0]["name"], "OversizedTelemetryCandidate");
     let completion = client.request(
         REQUEST.to_owned(),
         "textDocument/completion",
@@ -187,6 +201,7 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     let raw = fs::read_to_string(log).unwrap();
     for secret in [
         NAME,
+        OVERSIZED,
         REQUEST,
         CANARY,
         project.0.file_name().unwrap().to_str().unwrap(),
@@ -199,6 +214,18 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
         .collect();
     assert_eq!(rows[0]["source"], "completion_profile_env");
     assert_eq!(rows[0]["redact"], true);
+    assert_eq!(rows[0]["mode"], "default");
+    assert!(matches!(
+        rows[0]["profile"].as_str(),
+        Some("debug" | "release")
+    ));
+    let sha = rows[0].get("git_sha").unwrap();
+    assert!(
+        sha.is_null()
+            || sha.as_str().is_some_and(|sha| {
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    );
     let changes: Vec<_> = rows
         .iter()
         .filter(|row| row["event"] == "notification" && row["method"] == "textDocument/didChange")
@@ -261,4 +288,73 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     assert_eq!(resolve["method"], "completionItem/resolve");
     assert!(resolve["phases_ms"]["rev_check"].is_number());
     assert!(resolve["phases_ms"]["detail_doc"].is_number());
+    for event in [
+        "shared_disk_flight",
+        "shared_disk_lookup",
+        "shared_disk_wait",
+        "shared_disk_lru",
+        "stub_cache",
+        "stub_cache_package_verify",
+        "stub_cache_package_ready",
+        "stub_cache_package_consumed",
+        "log_dropped",
+    ] {
+        assert!(rows.iter().all(|row| row["event"] != event), "{event}");
+    }
+    assert!(rows.iter().any(|row| row["event"] == "stub_cache_storage"));
+    let summaries: Vec<_> = rows
+        .iter()
+        .filter(|row| row["event"] == "cache_summary")
+        .collect();
+    let shutdown = summaries.last().unwrap();
+    assert_eq!(shutdown["phase"], "shutdown");
+    assert!(summaries.iter().any(|summary| {
+        summary["counts"]["lookup"]
+            .as_object()
+            .is_some_and(|counts| !counts.is_empty())
+    }));
+    let flight_lists = summaries
+        .iter()
+        .map(|summary| &summary["slow_flights"])
+        .chain(std::iter::once(&shutdown["session_slow_flights"]));
+    for flights in flight_lists {
+        let slow = flights.as_array().unwrap();
+        assert!(slow.len() <= 16);
+        let durations: Vec<_> = slow
+            .iter()
+            .map(|sample| {
+                assert!(sample["flight_id"].as_u64().unwrap() > 0);
+                sample["duration_ms"].as_f64().unwrap()
+            })
+            .collect();
+        assert!(durations.iter().all(|duration| *duration >= 20.0));
+        assert!(durations.windows(2).all(|pair| pair[0] >= pair[1]));
+    }
+    let rejection = shutdown["session_rejections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|sample| {
+            sample["source_capacity"]
+                .as_u64()
+                .is_some_and(|n| n > 4 << 20)
+        })
+        .expect("large declarations were rejected");
+    let object = rejection["object"].as_str().unwrap();
+    assert_eq!(object.len(), 18);
+    assert!(
+        object
+            .strip_prefix("h:")
+            .unwrap()
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    );
+    assert!(
+        rejection["weight_bytes"].as_u64().unwrap() > rejection["limit_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(rejection["largest_component"], "source_capacity");
+    assert_eq!(
+        rejection["largest_component_bytes"],
+        rejection["source_capacity"]
+    );
 }

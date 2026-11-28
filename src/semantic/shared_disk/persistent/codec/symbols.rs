@@ -1,12 +1,9 @@
-use std::collections::HashSet;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::symbols::{
     ConstraintTerm, Container, DiagnosticDeclaration, DiagnosticOutline, FileSymbols,
     FunctionOrigin, FunctionSignature, GenericParameter, InlineField, InlineType, NamedType,
     OutlineKind, Symbol, SymbolKind, TypeConstraint, TypeDetails, TypeRef, TypeRefKind,
-    WorkspaceSymbolDeclaration, WorkspaceSymbolName, WorkspaceSymbolProjection,
 };
 
 use super::wire::{Reader, Wire, Writer, wire_fields};
@@ -22,7 +19,6 @@ wire_fields!(TypeDetails, { alias, underlying, interface, structure, method_name
 wire_fields!(FileSymbols, { declarations, members, types });
 wire_fields!(DiagnosticOutline, { package, declarations });
 wire_fields!(DiagnosticDeclaration, { name, kind, receiver, selection_range, direct_fields });
-wire_fields!(WorkspaceSymbolDeclaration, { name, owner, kind, range });
 
 // Shared signatures and inline types use postorder ids. A malformed reference
 // can only name an already decoded object, so it cannot introduce a cycle.
@@ -242,57 +238,5 @@ impl Wire for OutlineKind {
             8 => Some(Self::Method),
             _ => None,
         }
-    }
-}
-
-impl Wire for WorkspaceSymbolName {
-    fn write<'a>(&'a self, out: &mut Writer<'a>) -> Option<()> {
-        out.number(self.0.get() as usize)
-    }
-
-    fn read(input: &mut Reader<'_>) -> Option<Self> {
-        Some(Self(NonZeroU32::new(input.item()?)?))
-    }
-}
-
-impl Wire for WorkspaceSymbolProjection {
-    fn write<'a>(&'a self, out: &mut Writer<'a>) -> Option<()> {
-        out.count(self.string_offsets.len().checked_sub(1)?)?;
-        for offsets in self.string_offsets.windows(2) {
-            out.string(self.strings.get(offsets[0] as usize..offsets[1] as usize)?)?;
-        }
-        out.item(&self.package)?;
-        out.item(&self.entries)
-    }
-
-    fn read(input: &mut Reader<'_>) -> Option<Self> {
-        let count = input.count(size_of::<u32>() + 3 * size_of::<&str>())?;
-        let mut unique = HashSet::with_capacity(count);
-        let mut strings = String::new();
-        let mut offsets = Vec::with_capacity(count + 1);
-        offsets.push(0);
-        for _ in 0..count {
-            let string = input.interned()?;
-            if !unique.insert(string) {
-                return None;
-            }
-            strings.push_str(string);
-            offsets.push(u32::try_from(strings.len()).ok()?);
-        }
-        let package: Option<WorkspaceSymbolName> = input.item()?;
-        let entries: Box<[WorkspaceSymbolDeclaration]> = input.item()?;
-        if package.is_some_and(|name| name.index() >= count)
-            || entries.iter().any(|entry| {
-                entry.name.index() >= count || entry.owner.is_some_and(|name| name.index() >= count)
-            })
-        {
-            return None;
-        }
-        Some(Self {
-            package,
-            strings: strings.into_boxed_str(),
-            string_offsets: offsets.into_boxed_slice(),
-            entries,
-        })
     }
 }

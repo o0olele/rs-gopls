@@ -7,6 +7,7 @@ use anyhow::Result;
 use lsp_types::Range;
 use tree_sitter::{Node, Tree};
 
+use super::worker::{DiagnosticAnalysis, PreviewUnavailable};
 use super::{DiagnosticCode, DiagnosticFixData, DiagnosticReport, DiagnosticSnapshotKey};
 use crate::semantic::source::{LineIndex, Source, check_cancelled, text_change_ranges};
 
@@ -110,7 +111,7 @@ impl Retention<'_> {
         mut report: DiagnosticReport,
         not_verified: HashSet<(usize, usize)>,
         cancelled: &AtomicBool,
-    ) -> Result<Option<DiagnosticReport>> {
+    ) -> Result<DiagnosticAnalysis> {
         let mut retained = Vec::new();
         let visible: HashSet<_> = report
             .items
@@ -128,14 +129,19 @@ impl Retention<'_> {
             if item.code == DiagnosticCode::PackageLoad {
                 // A graph-backed fast report already reevaluated these errors.
                 if report.snapshot.partial {
-                    return Ok(None);
+                    return Ok(DiagnosticAnalysis::Unavailable(
+                        PreviewUnavailable::RetainedPackageContextUnavailable,
+                    ));
                 }
                 continue;
             }
             let Some(old_bytes) = self.previous.bytes(item.range) else {
-                return Ok(None);
+                return Ok(DiagnosticAnalysis::Unavailable(
+                    PreviewUnavailable::RetainedRangeUnmappable,
+                ));
             };
-            if let Some(new_bytes) = self.changed.map(old_bytes.clone()) {
+            let mapped = self.changed.map(old_bytes.clone());
+            if let Some(new_bytes) = &mapped {
                 let range = self.current.byte_range(new_bytes.clone());
                 if visible.contains(&item.visible_identity(range)) {
                     continue;
@@ -146,7 +152,7 @@ impl Retention<'_> {
                 }
                 if self.reusable_inputs
                     && (!self.changed.has_edit()
-                        || self.same_function(old_bytes.clone(), &new_bytes))
+                        || self.same_function(old_bytes.clone(), new_bytes))
                 {
                     let mut item = item.clone();
                     item.range = range;
@@ -162,13 +168,20 @@ impl Retention<'_> {
                 // A removed spelling cannot produce the earlier missing-name finding.
                 continue;
             }
-            return Ok(None);
+            let reason = if mapped.is_none() {
+                PreviewUnavailable::RetainedRangeUnmappable
+            } else if !self.reusable_inputs {
+                PreviewUnavailable::RetainedDependenciesChanged
+            } else {
+                PreviewUnavailable::RetentionMergeFailed
+            };
+            return Ok(DiagnosticAnalysis::Unavailable(reason));
         }
         if retained.is_empty() {
-            return Ok(Some(report));
+            return Ok(DiagnosticAnalysis::Report(report));
         }
         report.items.extend(retained);
-        Ok(Some(DiagnosticReport::at_stage(
+        Ok(DiagnosticAnalysis::Report(DiagnosticReport::at_stage(
             report.snapshot,
             report.items,
             report.diagnostic_stage,

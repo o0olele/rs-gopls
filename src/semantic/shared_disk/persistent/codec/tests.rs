@@ -2,11 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use lsp_types::{CompletionItemKind, Position};
+use lsp_types::Position;
 
 use super::*;
 use crate::semantic::index::IndexedSource;
-use crate::semantic::package_index::{PackageDeclFile, PackageLookup, PackageLookupFiles};
+use crate::semantic::package_index::{
+    FileOrdinals, PackageDeclFile, PackageLookup, PackageLookupFiles,
+};
 use crate::semantic::source::Source;
 use crate::symbols::{Container, SymbolKind, TypeRefKind};
 
@@ -51,7 +53,7 @@ fn collect(path: &Path, text: &str) -> SharedDeclarations {
 }
 
 #[test]
-fn file_round_trip_preserves_declarations_and_projections() {
+fn file_round_trip_preserves_core_declarations_without_display_data() {
     let path = Path::new("fixtures/a.go");
     let original = collect(path, SOURCE);
     let bytes = encode_file(&original).unwrap();
@@ -64,8 +66,22 @@ fn file_round_trip_preserves_declarations_and_projections() {
         original.index.package_selection
     );
     assert_eq!(restored.summary, original.summary);
-    assert_eq!(restored.package_doc, original.package_doc);
-    assert_eq!(restored.workspace_symbols, original.workspace_symbols);
+    let ordinary_package_doc = "Package sample contains ordinary docs.";
+    let ordinary_package = collect(
+        path,
+        &format!("// {ordinary_package_doc}\npackage sample\n"),
+    );
+    assert!(
+        !encode_file(&ordinary_package)
+            .unwrap()
+            .windows(ordinary_package_doc.len())
+            .any(|window| window == ordinary_package_doc.as_bytes())
+    );
+    assert!(
+        !bytes
+            .windows(b"Transform preserves its argument.".len())
+            .any(|window| window == b"Transform preserves its argument.")
+    );
     assert_eq!(
         restored.reliable_declarations,
         original.reliable_declarations
@@ -109,22 +125,21 @@ fn file_round_trip_preserves_declarations_and_projections() {
             .count(),
         2
     );
-    let projection = &restored.workspace_symbols;
-    for (name, owner) in [("Deep", "Sequence"), ("Check", "Gate"), ("Reader", "Gate")] {
-        assert!(
-            projection
-                .entries
-                .iter()
-                .any(|entry| projection.name(entry.name) == name
-                    && entry.owner.map(|id| projection.name(id)) == Some(owner)),
-            "{owner}.{name}"
-        );
-    }
-    let after = projection
-        .entries
+    let structure = restored
+        .outline
+        .declarations
         .iter()
-        .find(|entry| projection.name(entry.name) == "AfterUnicode")
+        .find(|entry| entry.name == "Sequence")
         .unwrap();
+    assert_eq!(
+        structure.direct_fields.as_ref(),
+        ["Nested", "Second", "Array", "Receiver", "Sender"]
+    );
+    assert_eq!(
+        &SOURCE.as_bytes()[structure.selection_range.clone()],
+        b"Sequence"
+    );
+    let after = restored.index.symbols.declaration("AfterUnicode").unwrap();
     assert_eq!(
         after.range.start,
         Position::new((SOURCE.lines().count() - 1) as u32, 11)
@@ -137,17 +152,6 @@ fn file_round_trip_preserves_declarations_and_projections() {
     assert!(signature.variadic);
     assert_eq!(signature.type_parameters[0].constraint.terms.len(), 2);
     assert_eq!(signature.results.len(), 2);
-    let presentation = &restored.presentation[&function.range];
-    assert!(Arc::ptr_eq(
-        presentation.callable.as_ref().unwrap(),
-        signature
-    ));
-    let description = presentation.description(CompletionItemKind::FUNCTION, true);
-    assert!(description.deprecated && description.has_parameters);
-    assert_eq!(
-        presentation.hover(),
-        original.presentation[&function.range].hover()
-    );
     let ty = restored.index.symbols.member("Sequence", "Array").unwrap();
     let SymbolKind::Value(Some(ty)) = &ty.kind else {
         panic!("array expected")
@@ -266,6 +270,14 @@ fn envelope_rejects_wrong_schema_length_checksum_kind_and_key() {
         assert_eq!(record.revision, &revision);
         assert_eq!(record.metadata, b"stamp");
         assert_eq!(record.body, b"decl");
+        let mut previous_schema = bytes.clone();
+        previous_schema[8..10].copy_from_slice(&(SCHEMA_VERSION - 1).to_le_bytes());
+        let hash = checksum(
+            &previous_schema[..PREFIX_SIZE],
+            &previous_schema[HEADER_SIZE..],
+        );
+        previous_schema[PREFIX_SIZE..HEADER_SIZE].copy_from_slice(&hash);
+        assert!(decode_record(&previous_schema, kind, &key).is_none());
         for offset in [0, 8, 10, 11, 12, 16, 48, 80, bytes.len() - 1] {
             let mut damaged = bytes.clone();
             damaged[offset] ^= 1;
@@ -315,9 +327,13 @@ fn package_rejects_postings_outside_the_file_and_diagnostic_vectors() {
         path,
     };
     let mut index = PackageDeclIndex::collect(&[file], "sample", &AtomicBool::new(false)).unwrap();
-    index.declarations.insert("Value".to_owned(), vec![1]);
+    index
+        .declarations
+        .insert("Value".into(), FileOrdinals::One(1));
     assert!(decode_package(&encode_package(&index).unwrap()).is_none());
-    index.declarations.insert("Value".to_owned(), vec![0]);
+    index
+        .declarations
+        .insert("Value".into(), FileOrdinals::One(0));
     index
         .diagnostics
         .first_globals

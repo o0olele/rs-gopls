@@ -5,22 +5,30 @@ use std::hash::{BuildHasher, Hash, RandomState};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select_biased, tick};
 use lsp_server::RequestId;
 use serde_json::{Value, json};
 
 use crate::go_environment::{EnvironmentOverrides, GoEnvironment};
 use crate::semantic::diagnostics::{DiagnosticItem, DiagnosticProvenance, DiagnosticReport};
 
+mod cache;
+pub(crate) use cache::{
+    CacheKind, FlightPhase, PackageOutcome, Rejection, RejectionSize, Removal, StubKind,
+    StubOutcome, WaitOutcome,
+};
+use cache::{CacheSummary, CacheWindows};
+
 #[cfg(test)]
 mod tests;
 
 pub(crate) const FILE_ENV: &str = "RS_GOPLS_LOG_FILE";
 pub(crate) const REDACT_ENV: &str = "RS_GOPLS_LOG_REDACT";
+pub(crate) const VERBOSE_ENV: &str = "RS_GOPLS_LOG_VERBOSE";
 const COMPLETION_PROFILE_ENV: &str = "RS_GOPLS_COMPLETION_PROFILE";
 const CAPACITY: usize = 4096;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
@@ -41,15 +49,14 @@ pub(crate) enum DiskArtifact {
     Text,
     Declarations,
     FullAst,
+    Presentation,
 }
 
 impl DiskArtifact {
+    const LABELS: &'static [&'static str] = &["text", "declarations", "full_ast", "presentation"];
+
     pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Declarations => "declarations",
-            Self::FullAst => "full_ast",
-        }
+        Self::LABELS[self as usize]
     }
 }
 
@@ -72,7 +79,7 @@ impl DiskLookup {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct SharedDiskStats {
-    lookups: [[u64; 3]; 3],
+    lookups: [[u64; 3]; 4],
     mutex_acquired: u64,
     mutex_wait: Duration,
     try_lock_busy: u64,
@@ -105,6 +112,7 @@ impl SharedDiskStats {
                 DiskArtifact::Text,
                 DiskArtifact::Declarations,
                 DiskArtifact::FullAst,
+                DiskArtifact::Presentation,
             ] {
                 let count = self.lookups[artifact as usize][kind as usize];
                 if count > 0 {
@@ -130,6 +138,9 @@ fn update_shared_disk_stats(update: impl FnOnce(&mut SharedDiskStats)) {
 pub(crate) fn disk_lookup(artifact: DiskArtifact, outcome: DiskLookup) {
     if enabled() {
         update_shared_disk_stats(|stats| stats.lookups[artifact as usize][outcome as usize] += 1);
+        if let Some(summary) = cache_summary() {
+            summary.lookup(artifact, outcome);
+        }
     }
 }
 
@@ -289,7 +300,8 @@ struct Logger {
     events: Sender<Entry>,
     stop: Sender<()>,
     writer: Mutex<Option<JoinHandle<()>>>,
-    dropped: std::sync::Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+    summary: Option<Arc<CacheSummary>>,
     origin: Instant,
     source: &'static str,
 }
@@ -297,6 +309,20 @@ struct Logger {
 #[inline]
 pub(crate) fn enabled() -> bool {
     ENABLED.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn verbose() -> bool {
+    enabled() && LOGGER.get().is_some_and(|logger| logger.summary.is_none())
+}
+
+#[inline]
+pub(crate) fn cache_summary() -> Option<&'static CacheSummary> {
+    if enabled() {
+        LOGGER.get()?.summary.as_deref()
+    } else {
+        None
+    }
 }
 
 macro_rules! event {
@@ -308,17 +334,37 @@ macro_rules! event {
 }
 pub(crate) use event;
 
+pub(crate) fn stub_event(
+    kind: StubKind,
+    outcome: StubOutcome,
+    key: &Path,
+    error: Option<io::ErrorKind>,
+) {
+    if let Some(summary) = cache_summary() {
+        summary.stub(kind, outcome);
+    } else if verbose() {
+        let mut fields = json!({
+            "outcome": outcome.name(), "kind": kind.name(), "document": path_key(key),
+        });
+        if let Some(error) = error {
+            fields["error_kind"] = json!(format!("{error:?}"));
+        }
+        emit("stub_cache", fields);
+    }
+}
+
 pub(super) struct Session;
 
 impl Session {
     pub(super) fn start() -> Self {
         SESSION_CLOCK.get_or_init(SessionClock::capture);
+        let verbose = process_verbose();
         if let Some(file) = std::env::var_os(FILE_ENV).filter(|path| !path.is_empty()) {
-            start(file.into(), "process_env");
+            start(file.into(), "process_env", verbose);
         } else if let Some(file) =
             std::env::var_os(COMPLETION_PROFILE_ENV).filter(|path| !path.is_empty())
         {
-            start(file.into(), "completion_profile_env");
+            start(file.into(), "completion_profile_env", verbose);
         }
         Self
     }
@@ -339,16 +385,22 @@ impl Drop for Session {
 pub(super) fn start_options(overrides: &mut EnvironmentOverrides) {
     let file = overrides.remove(FILE_ENV);
     overrides.remove(REDACT_ENV);
+    let verbose = overrides.remove(VERBOSE_ENV);
     if !enabled()
         && let Some(file) = file.filter(|value| !value.is_empty())
     {
-        start(file.into(), "initialization_options");
+        let verbose = process_verbose() || verbose.is_some_and(|value| value == "1");
+        start(file.into(), "initialization_options", verbose);
     }
 }
 
-fn start(file: PathBuf, source: &'static str) {
+fn process_verbose() -> bool {
+    std::env::var_os(VERBOSE_ENV).is_some_and(|value| value == "1")
+}
+
+fn start(file: PathBuf, source: &'static str, verbose: bool) {
     let clock = SESSION_CLOCK.get_or_init(SessionClock::capture);
-    match Logger::spawn(file, clock.origin, source, CAPACITY) {
+    match Logger::spawn(file, clock.origin, source, CAPACITY, verbose) {
         Ok(logger) => {
             logger.send(
                 "session_start",
@@ -358,6 +410,9 @@ fn start(file: PathBuf, source: &'static str) {
                     "started_at_unix_ms": clock.started_at_unix_ms,
                     "source": source,
                     "redact": true,
+                    "git_sha": option_env!("RS_GOPLS_BUILD_GIT_SHA").filter(|sha| !sha.is_empty()),
+                    "profile": env!("RS_GOPLS_BUILD_PROFILE"),
+                    "mode": if verbose { "verbose" } else { "default" },
                 }),
             );
             if LOGGER.set(logger).is_ok() {
@@ -474,6 +529,14 @@ pub(crate) fn path_key(key: &Path) -> String {
     digest(("path", key))
 }
 
+pub(crate) fn object_key(key: &Path) -> u64 {
+    HASH_KEY.hash_one(("path", key))
+}
+
+pub(crate) fn text_key(value: &str) -> u64 {
+    HASH_KEY.hash_one(("text", value))
+}
+
 pub(super) fn hash(value: &str) -> String {
     digest(("text", value))
 }
@@ -541,15 +604,26 @@ impl Logger {
         origin: Instant,
         source: &'static str,
         capacity: usize,
+        verbose: bool,
     ) -> io::Result<Self> {
         let (events, receiver) = bounded(capacity);
         let (stop, stopped) = bounded(1);
-        let dropped = std::sync::Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = dropped.clone();
+        let summary = (!verbose).then(|| Arc::new(CacheSummary::default()));
+        let writer_summary = summary.clone();
         let writer = thread::Builder::new()
             .name("go-diagnostic-log".into())
             .spawn(move || {
-                if let Err(error) = write_log(&file, receiver, stopped, &writer_dropped, origin) {
+                if let Err(error) = write_log(
+                    &file,
+                    receiver,
+                    stopped,
+                    &writer_dropped,
+                    origin,
+                    writer_summary.as_deref(),
+                    cache::WINDOW,
+                ) {
                     report_writer_error(&error);
                 }
             })?;
@@ -558,6 +632,7 @@ impl Logger {
             stop,
             writer: Mutex::new(Some(writer)),
             dropped,
+            summary,
             origin,
             source,
         })
@@ -585,6 +660,8 @@ fn write_log(
     stopped: Receiver<()>,
     dropped: &AtomicU64,
     origin: Instant,
+    summary: Option<&CacheSummary>,
+    window: Duration,
 ) -> io::Result<()> {
     if let Some(parent) = file
         .parent()
@@ -597,9 +674,23 @@ fn write_log(
     let mut last_ts = 0.0;
     let mut reported_drops = 0;
     let mut last_flush = Instant::now();
+    let windows = if summary.is_some() {
+        tick(window)
+    } else {
+        never()
+    };
+    let mut cache_windows = CacheWindows::default();
     loop {
         let entry = select_biased! {
             recv(stopped) -> _ => break,
+            recv(windows) -> _ => {
+                let entry = cache_windows.entry(summary.unwrap(), origin.elapsed(), false);
+                write_entry(&mut output, entry, &mut last_ts)?;
+                write_drops(&mut output, dropped, origin, &mut last_ts, &mut reported_drops)?;
+                output.flush()?;
+                last_flush = Instant::now();
+                continue;
+            },
             recv(events) -> entry => match entry {
                 Ok(entry) => entry,
                 Err(_) => break,
@@ -628,6 +719,10 @@ fn write_log(
         &mut last_ts,
         &mut reported_drops,
     )?;
+    if let Some(summary) = summary {
+        let entry = cache_windows.entry(summary, origin.elapsed(), true);
+        write_entry(&mut output, entry, &mut last_ts)?;
+    }
     output.flush()
 }
 

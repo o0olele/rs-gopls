@@ -115,11 +115,17 @@ fn projection_eviction_and_oversized_delivery_release_unpinned_entries() {
         "large.go",
         &format!(
             "package p\nfunc F() {{/*{}*/}}\n",
-            " ".repeat(DECLARATION_ITEM_BYTES)
+            " ".repeat(LARGE_DECLARATION_ITEM_BYTES)
         ),
     );
     let cache = SharedDiskCache::default();
-    cache.parsed.lock().unwrap().declarations.entry_limit = 1;
+    cache
+        .parsed
+        .lock()
+        .unwrap()
+        .declarations
+        .ordinary
+        .entry_limit = 1;
     let mut parser = parser();
     let first_result = cache
         .load_declarations(&mut parser, &first, None, None, None)
@@ -147,6 +153,304 @@ fn projection_eviction_and_oversized_delivery_release_unpinned_entries() {
             .is_some()
     );
     assert!(cache.parsed.lock().unwrap().loading.is_empty());
+}
+
+fn large_file(project: &TestProject, index: usize) -> PathBuf {
+    project.write(
+        &format!("big{index}.go"),
+        &format!(
+            "package p\n// Symbol{index} is the original.\nfunc Symbol{index}() {{/*{}*/}}\n",
+            " ".repeat(DECLARATION_ITEM_BYTES + index * 4096)
+        ),
+    )
+}
+
+#[test]
+fn large_declaration_pool_keeps_nine_cold_flights_and_reuses_warm_text_after_restart() {
+    let project = TestProject::new();
+    let paths: Vec<_> = (0..9).map(|index| large_file(&project, index)).collect();
+    let isolated_cache = |toolchain| {
+        let mut cache = SharedDiskCache::default();
+        cache.file_store = persistent::PersistentStore::open(project.root.join("stubs"));
+        assert!(cache.file_store.is_some());
+        cache.set_stub_toolchain(Some([toolchain; 32]));
+        cache
+    };
+    let cold = isolated_cache(1);
+    let (started, reading) = bounded(1);
+    let (joined, waiting) = bounded(1);
+    let (release, blocked) = bounded(1);
+    cold.set_hook(Some(Arc::new(move |_, event| match event {
+        CacheEvent::Declarations => {
+            started.send(()).unwrap();
+            blocked.recv_timeout(LIMIT).unwrap();
+        }
+        CacheEvent::WaitDeclarations => joined.send(()).unwrap(),
+        _ => {}
+    })));
+
+    for (index, path) in paths.iter().enumerate() {
+        let text = cold.read(path, None, None).unwrap();
+        let load = || {
+            cold.load_declarations(
+                &mut parser(),
+                path,
+                Some(text.clone()),
+                Some(&SHARED_LOAD),
+                None,
+            )
+            .unwrap()
+        };
+        let product = thread::scope(|scope| {
+            let first = scope.spawn(load);
+            reading.recv_timeout(LIMIT).unwrap();
+            let second = scope.spawn(load);
+            let observed_join = waiting.recv_timeout(LIMIT);
+            release.send(()).unwrap();
+            observed_join.unwrap();
+            let first = first.join().unwrap();
+            let second = second.join().unwrap();
+            assert!(Arc::ptr_eq(&first.declarations, &second.declarations));
+            first
+        });
+        assert!(
+            product
+                .declarations
+                .index
+                .symbols
+                .declaration(&format!("Symbol{index}"))
+                .is_some()
+        );
+        // Explicitly offer through the blocking background path so this fixed
+        // fixture never depends on acquiring a best-effort foreground lock.
+        cold.enqueue_prepared_stub(&product, true);
+        assert_eq!(cold.counts(path), (1, 1));
+    }
+    cold.set_hook(None);
+    let (min_weight, max_weight, sum_weight) = {
+        let parsed = cold.parsed.lock().unwrap();
+        assert!(parsed.declarations.ordinary.entries.is_empty());
+        let large = &parsed.declarations.large;
+        assert_eq!(large.entries.len(), 9);
+        let weights = large.entries.values().map(|(_, weight, _)| *weight);
+        (
+            weights.clone().min().unwrap(),
+            weights.max().unwrap(),
+            large.bytes,
+        )
+    };
+    assert!(min_weight > DECLARATION_ITEM_BYTES);
+    assert!(max_weight <= LARGE_DECLARATION_ITEM_BYTES && sum_weight <= LARGE_DECLARATION_BYTES);
+    println!("nine fixture declarations: min={min_weight} max={max_weight} total={sum_weight}");
+    for path in &paths {
+        let text = cold.cached_read(path, &path_key(path)).unwrap();
+        let declaration = cold.cached_declarations(&text).unwrap();
+        let stamp = text.read_ticket.as_ref().unwrap().observation.stamp;
+        assert!(Arc::ptr_eq(
+            &declaration,
+            &cold
+                .cached_declaration_revision(&path_key(path), stamp)
+                .unwrap()
+        ));
+        assert_eq!(cold.counts(path), (1, 1));
+    }
+    for (path, requests) in paths
+        .iter()
+        .zip([1122, 1017, 799, 668, 262, 193, 159, 148, 139])
+    {
+        let text = cold.cached_read(path, &path_key(path)).unwrap();
+        let mut parser = parser();
+        let declaration = cold.cached_declarations(&text).unwrap();
+        for _ in 0..requests {
+            let next = cold
+                .load_declarations(&mut parser, path, Some(text.clone()), None, None)
+                .unwrap();
+            assert!(Arc::ptr_eq(&declaration, &next.declarations));
+        }
+        assert_eq!(cold.counts(path), (1, 1));
+    }
+    assert!(cold.file_store.as_ref().unwrap().flush(LIMIT));
+    drop(cold);
+
+    let restart = isolated_cache(1);
+    for (index, path) in paths.iter().enumerate() {
+        let text = restart.read(path, None, None).unwrap();
+        assert!(restart.cached_declarations(&text).is_none());
+        let product = if index % 2 == 0 {
+            restart
+                .load_declarations(
+                    &mut parser(),
+                    path,
+                    (index == 0).then_some(text),
+                    None,
+                    None,
+                )
+                .unwrap()
+        } else {
+            let memo = QueryReadMemo::default();
+            let deadline = Instant::now() + LIMIT;
+            loop {
+                match restart.load_declarations_foreground(path, &memo, None) {
+                    Err(error) if error.is::<SharedLoadPending>() => {
+                        let pending = error.downcast::<SharedLoadPending>().unwrap();
+                        while !pending.ready() {
+                            restart
+                                .wake()
+                                .recv_deadline(deadline)
+                                .expect("foreground source wake");
+                        }
+                    }
+                    product => break product.unwrap(),
+                }
+            }
+        };
+        let name = format!("Symbol{index}");
+        let symbol = product
+            .declarations
+            .index
+            .symbols
+            .declaration(&name)
+            .unwrap();
+        let display = restart
+            .presentation_snapshot(&mut parser(), path, product.text.as_ref().unwrap(), None)
+            .unwrap();
+        let (_, doc) = display.presentation[&symbol.range].hover().unwrap();
+        assert_eq!(doc, format!("{name} is the original."));
+        assert_eq!(restart.counts(path), (1, 0), "{path:?}");
+    }
+
+    let path = &paths[0];
+    let captured_cache = isolated_cache(1);
+    let captured = captured_cache.read(path, None, None).unwrap().capture();
+    project.write("big0.go", "package p\n// Edited is new.\nvar Edited int\n");
+    let prior = captured_cache
+        .load_declarations(&mut parser(), path, Some(captured), None, None)
+        .unwrap();
+    assert!(prior.is_captured());
+    assert!(
+        prior
+            .declarations
+            .index
+            .symbols
+            .declaration("Symbol0")
+            .is_some()
+    );
+    assert!(
+        captured_cache
+            .files
+            .lock()
+            .unwrap()
+            .stubs
+            .ready(&path_key(path))
+            .is_none()
+    );
+    assert_eq!(captured_cache.counts(path), (1, 0));
+
+    let edited = restart
+        .load_declarations(&mut parser(), path, None, None, None)
+        .unwrap();
+    let edited_symbol = edited
+        .declarations
+        .index
+        .symbols
+        .declaration("Edited")
+        .unwrap();
+    assert!(
+        edited
+            .declarations
+            .index
+            .symbols
+            .declaration("Symbol0")
+            .is_none()
+    );
+    let display = restart
+        .presentation_snapshot(&mut parser(), path, edited.text.as_ref().unwrap(), None)
+        .unwrap();
+    assert_eq!(
+        display.presentation[&edited_symbol.range]
+            .hover()
+            .unwrap()
+            .1,
+        "Edited is new."
+    );
+    assert_eq!(restart.counts(path).1, 1);
+
+    let replacement = project.write("replacement.go", "package p\nvar Replacement int\n");
+    fs::rename(replacement, path).unwrap();
+    let replaced = restart
+        .load_declarations(&mut parser(), path, None, None, None)
+        .unwrap();
+    assert!(
+        replaced
+            .declarations
+            .index
+            .symbols
+            .declaration("Replacement")
+            .is_some()
+    );
+    assert!(
+        replaced
+            .declarations
+            .index
+            .symbols
+            .declaration("Edited")
+            .is_none()
+    );
+    assert_eq!(restart.counts(path).1, 2);
+
+    let changed_build = isolated_cache(2);
+    let path = &paths[1];
+    let text = changed_build.read(path, None, None).unwrap();
+    let new_build = changed_build
+        .load_declarations(&mut parser(), path, Some(text), None, None)
+        .unwrap();
+    assert!(
+        new_build
+            .declarations
+            .index
+            .symbols
+            .declaration("Symbol1")
+            .is_some()
+    );
+    assert_eq!(changed_build.counts(path), (1, 1));
+    assert!(changed_build.file_store.as_ref().unwrap().flush(LIMIT));
+    assert!(restart.file_store.as_ref().unwrap().flush(LIMIT));
+}
+
+#[test]
+fn large_declaration_pool_evicts_its_oldest_entry_independently() {
+    let project = TestProject::new();
+    let cache = SharedDiskCache::default();
+    let mut parser = parser();
+    let ordinary_path = project.write("small.go", "package p\nvar Small int\n");
+    let ordinary = cache
+        .load_declarations(&mut parser, &ordinary_path, None, None, None)
+        .unwrap();
+    let mut loaded = Vec::new();
+    for index in 0..=LARGE_DECLARATION_ENTRIES {
+        if index == LARGE_DECLARATION_ENTRIES {
+            assert!(cache.cached_declarations(&loaded[0]).is_some());
+        }
+        let path = large_file(&project, index);
+        let large = cache
+            .load_declarations(&mut parser, &path, None, None, None)
+            .unwrap();
+        loaded.push(large.text.unwrap());
+    }
+    for (index, text) in loaded.iter().enumerate() {
+        assert_eq!(cache.cached_declarations(text).is_some(), index != 1);
+    }
+    assert!(
+        cache
+            .cached_declarations(ordinary.text.as_ref().unwrap())
+            .is_some()
+    );
+    let parsed = cache.parsed.lock().unwrap();
+    assert_eq!(
+        parsed.declarations.large.entries.len(),
+        LARGE_DECLARATION_ENTRIES
+    );
+    assert!(parsed.declarations.large.bytes <= LARGE_DECLARATION_BYTES);
 }
 
 #[test]

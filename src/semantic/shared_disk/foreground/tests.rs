@@ -61,7 +61,7 @@ fn wait_for_producer<T>(
 #[test]
 fn oversized_text_ast_and_declarations_survive_foreground_replay() {
     let project = TestProject::new();
-    let large_comment = "x".repeat(DECLARATION_ITEM_BYTES);
+    let large_comment = "x".repeat(LARGE_DECLARATION_ITEM_BYTES);
     let path = project.write(
         "large.go",
         &format!("package p\n// {large_comment}\nfunc Value() int {{ return 1 }}\n"),

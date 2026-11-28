@@ -52,6 +52,7 @@ pub(crate) struct EngineSnapshot<'a> {
     #[cfg(test)]
     completion_source_generation: u64,
     installed_graph_generation: u64,
+    captured_package_view_epoch: Option<u64>,
     diagnostic_file_changes: &'a HashMap<PathBuf, DiagnosticFileObservation>,
     pending_package_watches: &'a HashSet<PathBuf>,
     diagnostic_keys: &'a RefCell<DiagnosticKeys>,
@@ -103,6 +104,7 @@ impl EngineState {
             #[cfg(test)]
             completion_source_generation: self.completion_source_generation,
             installed_graph_generation: self.completion_graph_generation,
+            captured_package_view_epoch: None,
             diagnostic_file_changes: &self.diagnostic_file_changes,
             pending_package_watches: &self.pending_package_watches,
             diagnostic_keys: &self.diagnostic_keys,
@@ -111,6 +113,11 @@ impl EngineState {
 }
 
 impl<'a> EngineSnapshot<'a> {
+    pub(super) fn with_package_view_epoch(mut self, epoch: Option<u64>) -> Self {
+        self.captured_package_view_epoch = epoch;
+        self
+    }
+
     pub(super) fn with_completion_cancelled(mut self, cancelled: &'a AtomicBool) -> Self {
         self.completion_cancelled = Some(cancelled);
         self
@@ -403,6 +410,7 @@ impl<'a> EngineSnapshot<'a> {
                 })
                 .map(|_| PackageViewInputs {
                     graph: self.installed_graph_generation,
+                    captured_epoch: self.captured_package_view_epoch,
                     changes: self.graph_changes,
                     selections: self.disk_package_selections,
                     disk_changes: self.diagnostic_file_changes,

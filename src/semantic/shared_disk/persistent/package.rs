@@ -76,7 +76,7 @@ struct PackageTiming<'a> {
 
 impl<'a> PackageTiming<'a> {
     fn start(directory: &'a Path, files: usize) -> Option<Self> {
-        telemetry::enabled().then(|| {
+        telemetry::verbose().then(|| {
             PACKAGE_SYSCALLS.with_borrow_mut(|current| *current = Some(PackageSyscalls::default()));
             Self {
                 directory,
@@ -310,7 +310,7 @@ impl PackageVerification {
             return batch.observation(path);
         }
         let source = SourceProbe::open_for_content(path, key).ok()?;
-        if !verified(&source, revision, "package", key) {
+        if !verified(&source, revision, StubKind::Package, key) {
             return None;
         }
         let observation = FileObservation::from_metadata(source.metadata().ok()?);
@@ -384,7 +384,7 @@ fn directory_listing(
             let source = SourceProbe::open_for_content(&path, &key).ok()?;
             let fingerprint = source.content_fingerprint().ok()?;
             if let Some(guarded) = guarded.as_deref_mut() {
-                note_weak_read("package", &key);
+                note_weak_read(StubKind::Package, &key);
                 guarded.push(source.into_guard());
             }
             hash.update(fingerprint);
@@ -394,6 +394,24 @@ fn directory_listing(
 }
 
 pub(in crate::semantic::shared_disk) fn read_package_stub(
+    cache: &SharedDiskCache,
+    locator: Digest,
+    directory: &Path,
+    paths: &[PathBuf],
+) -> Option<(Arc<[PackageViewFile]>, Arc<PackageDeclIndex>, Digest)> {
+    use telemetry::PackageOutcome;
+    let result = read_package_stub_inner(cache, locator, directory, paths);
+    if let Some(summary) = telemetry::cache_summary() {
+        summary.package(if result.is_some() {
+            PackageOutcome::VerifyHit
+        } else {
+            PackageOutcome::VerifyMiss
+        });
+    }
+    result
+}
+
+fn read_package_stub_inner(
     cache: &SharedDiskCache,
     locator: Digest,
     directory: &Path,
@@ -511,7 +529,7 @@ pub(in crate::semantic::shared_disk) fn read_package_stub(
         timing.hit = unchanged.is_some();
     }
     unchanged?;
-    note_hit("package", directory);
+    note_hit(StubKind::Package, directory);
     Some(verified_files)
 }
 

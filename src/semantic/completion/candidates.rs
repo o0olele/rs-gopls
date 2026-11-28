@@ -9,6 +9,7 @@ use tree_sitter::Node;
 
 use crate::scope::{VisibleBinding, VisibleBindingKind, visible_bindings_cancellable};
 use crate::semantic::{
+    SharedLoadPending,
     index::IndexedSource,
     presentation::{builtin_function, parameter_labels_with, result_label_with, syntax_text_with},
     resolver::{
@@ -1011,12 +1012,12 @@ pub(super) fn resolved_candidate<'w>(
             caps.deprecated_support,
         ))
     } else {
-        let declaration = resolver
-            .indexes
-            .declaration_source(&resolved.file)
-            .ok()
-            .flatten();
-        declaration
+        let display = match resolver.indexes.presentation_source(&resolved.file) {
+            Ok(display) => display,
+            Err(error) if error.is::<SharedLoadPending>() => return Err(error),
+            Err(_) => None,
+        };
+        display
             .as_ref()
             .and_then(|source| source.presentation.get(&symbol.range))
             .map(|presentation| presentation.description(kind, caps.deprecated_support))

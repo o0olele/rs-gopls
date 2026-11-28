@@ -96,6 +96,7 @@ mod wire_integer {
 pub(crate) struct QueryReadMemo {
     pub(super) package_views:
         RefCell<HashMap<LivePackageKey, Arc<super::package_views::LivePackageView>>>,
+    pub(in crate::semantic) ordered_package_scans: RefCell<HashSet<LivePackageKey>>,
     pub(super) pending_type_locations: RefCell<HashSet<LivePackageKey>>,
     generation: Cell<Option<u64>>,
     persistent: RefCell<HashMap<PathBuf, ReadState<Option<PreparedDeclarations>>>>,
@@ -108,8 +109,7 @@ pub(crate) struct QueryReadMemo {
     verified: RefCell<HashMap<PathBuf, ReadState<Option<Arc<TextRevision>>>>>,
     full: RefCell<HashMap<ContentKey, ReadState<Arc<IndexedSourceRevision>>>>,
     declarations: RefCell<HashMap<ContentKey, ReadState<Arc<SharedDeclarations>>>>,
-    documentation: RefCell<HashMap<ContentKey, ReadState<Arc<SharedDeclarations>>>>,
-    recovered: RefCell<HashMap<ContentKey, ReadState<Arc<SharedDeclarations>>>>,
+    presentation: RefCell<HashMap<ContentKey, ReadState<Arc<SharedPresentation>>>>,
     builtin: RefCell<HashMap<BuiltinKey, ReadState<Arc<PathBuf>>>>,
     validated: RefCell<HashMap<ValidationKey, ReadState<()>>>,
     retention: Retention,
@@ -158,8 +158,13 @@ impl<T: Clone> ReadState<T> {
                 .result
                 .get()
                 .ok_or_else(|| SharedLoadPending::new(flight.finished.clone()))?;
-            if let Some((trace, subscribed)) = flight.trace.zip(*subscribed) {
-                trace.wait(subscribed, if result.is_ok() { "ready" } else { "failed" });
+            if let Some(trace) = flight.trace {
+                let outcome = if result.is_ok() {
+                    WaitOutcome::Ready
+                } else {
+                    WaitOutcome::Failed
+                };
+                trace.wait(*subscribed, outcome);
             }
             *self = match result {
                 Ok(value) => Self::retain(value.clone(), true, retention, weight),
@@ -255,7 +260,7 @@ impl QueryReadMemo {
                 ReadState::retain(value, false, &self.retention, weight)
             }
             SourceRequest::Join(flight) | SourceRequest::Produce(flight) => ReadState::InFlight {
-                subscribed: flight.trace.map(|_| Instant::now()),
+                subscribed: flight.trace.and_then(|_| trace::verbose_now()),
                 flight,
             },
             SourceRequest::Busy(pending) => return Err(pending.into()),
@@ -272,6 +277,7 @@ impl QueryReadMemo {
 enum ParsedArtifact {
     Full,
     Declarations,
+    Presentation,
 }
 
 impl ParsedArtifact {
@@ -279,6 +285,7 @@ impl ParsedArtifact {
         match self {
             Self::Full => Artifact::FullAst,
             Self::Declarations => Artifact::Declarations,
+            Self::Presentation => Artifact::Presentation,
         }
     }
 }
@@ -656,11 +663,12 @@ impl SharedDiskCache {
             },
             SourceRequest::Busy(_) => return Ok(()),
             SourceRequest::Produce(flight) => {
-                self.declaration_job(path.to_owned(), key, producer, flight.trace)(parser);
+                let ticket = text.navigation_text(file_key, generation).read_ticket;
+                self.declaration_job(path.to_owned(), key, ticket, flight.trace)(parser);
                 // Recovery may have handed production to a running full parse.
                 let validated = flight.result.get().is_some();
                 if validated
-                    && trace::measure(flight.trace, "metadata", None, || {
+                    && trace::measure(flight.trace, FlightPhase::Metadata, None, || {
                         FileObservation::read(path)
                     })
                     .ok()
@@ -705,21 +713,22 @@ impl SharedDiskCache {
         trace: Option<FlightTrace>,
     ) -> Result<Option<Arc<TextRevision>>> {
         for _ in 0..OBSERVATION_RETRIES {
-            let observation =
-                trace::measure(trace, "metadata", None, || FileObservation::read(path))
-                    .with_context(|| format!("reading {}", path.display()))?;
-            let cached = self
-                .files
-                .lock()
-                .unwrap()
-                .cached
-                .get(key)
-                .filter(|text| text.observation == observation)
-                .cloned();
-            if cached.is_some() {
-                return Ok(cached);
-            }
-            if let Some(text) = self.read_observed_text(path, key, observation, trace)? {
+            let observation = trace::measure(trace, FlightPhase::Metadata, None, || {
+                FileObservation::read(path)
+            })
+            .with_context(|| format!("reading {}", path.display()))?;
+            let on_demand = {
+                let mut files = self.files.lock().unwrap();
+                if let Some(text) = files
+                    .cached
+                    .get(key)
+                    .filter(|text| text.observation == observation)
+                {
+                    return Ok(Some(text.clone()));
+                }
+                telemetry::enabled() && files.stubs.has_ready(key)
+            };
+            if let Some(text) = self.read_observed_text(path, key, observation, trace, on_demand)? {
                 return Ok(Some(text));
             }
         }
@@ -797,7 +806,7 @@ impl SharedDiskCache {
         memo: &QueryReadMemo,
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
-        self.project_foreground(path, memo, probe, DeclarationProducer::Stub, false)
+        self.project_foreground(path, memo, probe, false)
     }
 
     pub(in crate::semantic) fn load_declarations_batch_item(
@@ -806,16 +815,65 @@ impl SharedDiskCache {
         memo: &QueryReadMemo,
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
-        self.project_foreground(path, memo, probe, DeclarationProducer::Stub, true)
+        self.project_foreground(path, memo, probe, true)
     }
 
-    pub(in crate::semantic) fn load_documentation_foreground(
+    pub(in crate::semantic) fn presentation_foreground(
         &self,
         path: &Path,
+        text: &NavigationText,
         memo: &QueryReadMemo,
-        probe: Option<&NavigationProbe>,
-    ) -> Result<PreparedDeclarations> {
-        self.project_foreground(path, memo, probe, DeclarationProducer::Light, false)
+    ) -> Result<Arc<SharedPresentation>> {
+        let key = ContentKey::new(text);
+        let presentation = self.project_presentation_foreground(path, &key, memo, None)?;
+        if text.read_ticket.is_some()
+            && matches!(
+                memo.presentation.borrow().get(&key),
+                Some(ReadState::Ready {
+                    from_flight: true,
+                    ..
+                })
+            )
+        {
+            self.validate_artifact(path, text, memo, ParsedArtifact::Presentation, None)?;
+        }
+        Ok(presentation)
+    }
+
+    pub(in crate::semantic) fn source_presentation_foreground(
+        &self,
+        source: &IndexedSource,
+        memo: &QueryReadMemo,
+    ) -> Result<Arc<SharedPresentation>> {
+        let key = Self::presentation_source_key(source);
+        self.project_presentation_foreground(&source.path, &key, memo, Some(source))
+    }
+
+    fn project_presentation_foreground(
+        &self,
+        path: &Path,
+        key: &ContentKey,
+        memo: &QueryReadMemo,
+        overlay: Option<&IndexedSource>,
+    ) -> Result<Arc<SharedPresentation>> {
+        memo.product(
+            &memo.presentation,
+            key,
+            |display| display.cache_weight(),
+            || {
+                let mut slot = None;
+                let request = self
+                    .presentation
+                    .foreground()?
+                    .request(key, &self.wake.0, || self.reserve(memo, &mut slot));
+                request.trace(Artifact::Presentation);
+                if let (Some(slot), SourceRequest::Produce(flight)) = (slot, &request) {
+                    let job = self.presentation_job(path, key, overlay, flight.trace);
+                    slot.submit_traced(flight.trace, Box::new(job))?;
+                }
+                Ok(request)
+            },
+        )
     }
 
     fn project_foreground(
@@ -823,15 +881,14 @@ impl SharedDiskCache {
         path: &Path,
         memo: &QueryReadMemo,
         probe: Option<&NavigationProbe>,
-        producer: DeclarationProducer,
         inline: bool,
     ) -> Result<PreparedDeclarations> {
         let path_key = path_key(path);
         let verified = memo.verified.borrow().contains_key(&path_key);
         let mut warm = None;
         if self.stub_active() && !verified && !memo.text.borrow().contains_key(&path_key) {
-            // Hand the warm text to the ordinary loader so it keeps its one
-            // cache lock. Only cold declaration requests probe persistence.
+            // Cold stubs can answer without reading text. The declaration
+            // producer probes persistence when warm text misses the core cache.
             warm = self.files.foreground()?.cached.get(&path_key).cloned();
             if warm.is_none()
                 && let Some(prepared) = self.foreground_file_stub(path, &path_key, memo, probe)?
@@ -839,10 +896,10 @@ impl SharedDiskCache {
                 return Ok(prepared);
             }
         }
-        let product = match (producer, inline) {
-            (DeclarationProducer::Stub, true) => QueryTextProduct::InlineDeclarations,
-            (DeclarationProducer::Stub, false) => QueryTextProduct::Declarations,
-            _ => QueryTextProduct::Text,
+        let product = if inline {
+            QueryTextProduct::InlineDeclarations
+        } else {
+            QueryTextProduct::Declarations
         };
         let text = self.read_query_text(path, memo, probe, verified, product, warm)?;
         let key = ContentKey::new(&text);
@@ -856,29 +913,17 @@ impl SharedDiskCache {
                     ..
                 })
             );
-        if producer == DeclarationProducer::Stub {
-            self.adopt_inline_declarations(memo, (path_key, verified), &key, &text)?;
-        }
-        let result = self.declarations_foreground(path, &key, memo, producer, None);
-        let entries = if producer == DeclarationProducer::Light {
-            &memo.documentation
-        } else {
-            &memo.declarations
-        };
+        self.adopt_inline_declarations(memo, (path_key, verified), &key, &text)?;
+        let result =
+            self.declarations_foreground(path, &key, memo, text.read_ticket.as_ref(), None);
         let projected_by_worker = matches!(
-            entries.borrow().get(&key),
+            memo.declarations.borrow().get(&key),
             Some(ReadState::Ready {
                 from_flight: true,
                 ..
             })
         );
-        if text.read_ticket.is_some()
-            && (projected_by_worker
-                || cold_text
-                || result
-                    .as_ref()
-                    .is_err_and(|error| error.is::<NeedsFullDeclarations>()))
-        {
+        if text.read_ticket.is_some() && (projected_by_worker || cold_text) {
             let persist = if self.stub_active() {
                 result.as_ref().ok().cloned()
             } else {
@@ -932,7 +977,7 @@ impl SharedDiskCache {
             }
             InlineDeclaration::Flight { flight, .. } => ReadState::InFlight {
                 flight: flight.clone(),
-                subscribed: flight.trace.map(|_| Instant::now()),
+                subscribed: flight.trace.and_then(|_| trace::verbose_now()),
             },
         };
         entries.insert(key.clone(), state);
@@ -956,13 +1001,8 @@ impl SharedDiskCache {
             text: source.text.clone(),
             overlay_syntax,
         };
-        let declarations = self.declarations_foreground(
-            &source.path,
-            &key,
-            memo,
-            DeclarationProducer::Stub,
-            Some(source),
-        )?;
+        let declarations =
+            self.declarations_foreground(&source.path, &key, memo, None, Some(source))?;
         source.remember_file_index(declarations.index.clone());
         Ok(declarations)
     }
@@ -972,16 +1012,12 @@ impl SharedDiskCache {
         path: &Path,
         key: &ContentKey,
         memo: &QueryReadMemo,
-        producer: DeclarationProducer,
+        ticket: Option<&FileReadTicket>,
         overlay: Option<&IndexedSource>,
     ) -> Result<Arc<SharedDeclarations>> {
-        let entries = if producer == DeclarationProducer::Light {
-            &memo.documentation
-        } else {
-            &memo.declarations
-        };
-        let result = memo.product(
-            entries,
+        let producer = DeclarationProducer::Stub;
+        memo.product(
+            &memo.declarations,
             key,
             |declarations| declarations.cache_weight(),
             || {
@@ -1005,80 +1041,22 @@ impl SharedDiskCache {
                             let source = revision.into_indexed();
                             #[cfg(test)]
                             cache.test_event(&path_key(&source.path), CacheEvent::DeclarationBuild);
-                            let result = trace::measure(trace, "index", None, || {
+                            let result = trace::measure(trace, FlightPhase::Index, None, || {
                                 source.shared_declarations(&SHARED_LOAD)
                             });
-                            cache.publish_declarations(&key, producer, result);
+                            cache.publish_declarations(&source.path, &key, producer, result, trace);
                             abort.0.take();
                         })
                     } else {
                         Box::new(self.declaration_job(
                             path.to_owned(),
                             key.clone(),
-                            producer,
+                            ticket.cloned(),
                             trace,
                         ))
                     };
                     slot.submit_traced(trace, job)?;
                 }
-                Ok(request)
-            },
-        );
-        // Navigation may have joined a docs-only flight that found malformed syntax.
-        // Its recovery follows the same full flight as an explicit AST request.
-        if producer == DeclarationProducer::Stub
-            && result
-                .as_ref()
-                .is_err_and(|error| error.is::<NeedsFullDeclarations>())
-        {
-            if let Some(source) = overlay {
-                return self.recover_overlay_declarations(source, memo);
-            }
-            let text = self.read_foreground(path, memo, None)?;
-            let full = self.parse_foreground(path, text, memo, None)?;
-            return self.recover_overlay_declarations(&full.into_indexed(), memo);
-        }
-        result
-    }
-
-    fn recover_overlay_declarations(
-        &self,
-        source: &IndexedSource,
-        memo: &QueryReadMemo,
-    ) -> Result<Arc<SharedDeclarations>> {
-        let key = ContentKey {
-            fingerprint: source.fingerprint(),
-            text: source.text.clone(),
-            overlay_syntax: None,
-        };
-        memo.product(
-            &memo.recovered,
-            &key,
-            |declarations| declarations.cache_weight(),
-            || {
-                let slot = memo.try_reserve(&self.queue_wake)?;
-                let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Declarations));
-                let request = SourceRequest::Produce(flight.clone());
-                request.trace(Artifact::Declarations);
-                let produce = flight.clone();
-                let abort = AbortOnDrop(Some({
-                    let flight = flight.clone();
-                    move || flight.finish(Err(anyhow::anyhow!("shared Go declarations aborted")))
-                }));
-                let revision = source.revision();
-                let cache = self.clone();
-                slot.submit_traced(
-                    flight.trace,
-                    Box::new(move |_| {
-                        let mut abort = abort;
-                        let source = revision.into_indexed();
-                        let declarations = trace::measure(produce.trace, "index", None, || {
-                            cache.collect_declarations(&source.path, &source)
-                        });
-                        produce.finish(declarations);
-                        abort.0.take();
-                    }),
-                )?;
                 Ok(request)
             },
         )
@@ -1148,11 +1126,12 @@ impl SharedDiskCache {
                     flight.trace,
                     Box::new(move |_| {
                         let mut abort = abort;
-                        let matches = trace::measure(producing.trace, "metadata", None, || {
-                            FileObservation::read(&path)
-                        })
-                        .ok()
-                            == Some(key.observation);
+                        let matches =
+                            trace::measure(producing.trace, FlightPhase::Metadata, None, || {
+                                FileObservation::read(&path)
+                            })
+                            .ok()
+                                == Some(key.observation);
                         let result = if matches && cache.generation() == key.generation {
                             cache.remember_package_names(&key.path, &text, key.generation);
                             if let Some(declarations) = persist {
@@ -1290,7 +1269,7 @@ impl SharedDiskCache {
                     abort.0.take();
                     drop(builtin);
                     if let Some(retired) = retired {
-                        retired.report("builtin_paths");
+                        retired.report(CacheKind::BuiltinPaths);
                     }
                 }))?;
                 Ok(SourceRequest::Produce(flight))

@@ -810,7 +810,7 @@ fn late_workers_and_out_of_order_requests_keep_open_generations_and_versions_mon
 }
 
 #[test]
-fn dependency_changes_invalidate_a_report_at_the_same_lsp_version() {
+fn dependency_changes_requeue_pulls_at_the_same_lsp_version() {
     let project = TestProject::new();
     let body = "package sample\nfunc f() { _ = Exported }\n";
     let dependency = "package sample\nvar Exported = 1\n";
@@ -826,11 +826,12 @@ fn dependency_changes_invalidate_a_report_at_the_same_lsp_version() {
     pull(&mut session, 1, &path, None);
     let old = session.take_diagnostic_completion();
     session.edit(&other, 2, "package sample\nvar Renamed = 1\n");
-    assert_eq!(session.reply(1).error.as_ref().unwrap().code, -32801);
     pull(&mut session, 2, &path, None);
     session.complete_diagnostic(old);
+    assert!(session.client.receiver.is_empty());
     session.finish_diagnostic_job();
-    let missing = session.reply(2).result.clone().unwrap();
+    let missing = session.reply(1).result.clone().unwrap();
+    assert_eq!(session.reply(2).result.as_ref(), Some(&missing));
     assert_eq!(codes(&missing["items"]), ["name.unresolved"]);
     session.edit(&other, 3, dependency);
     pull(&mut session, 3, &path, Some(&missing["resultId"]));

@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use lsp_types::Range;
 
 use crate::semantic::diagnostics::DiagnosticPackageNames;
-use crate::semantic::package_index::{FileCandidates, PackageDeclIndex, ReceiverCandidates};
+use crate::semantic::package_index::{
+    FileCandidates, FileOrdinals, PackageDeclIndex, ReceiverCandidates,
+};
 use crate::workspace::path_key;
 
 use super::wire::{Reader, Wire, Writer};
@@ -41,7 +43,7 @@ impl Wire for PackageDeclIndex {
             if receiver
                 .names
                 .values()
-                .flatten()
+                .flat_map(FileOrdinals::as_slice)
                 .any(|ordinal| receiver.files.binary_search(ordinal).is_err())
                 || members.insert(name, receiver).is_some()
             {
@@ -61,8 +63,14 @@ impl Wire for PackageDeclIndex {
         };
         if type_sites.as_ref().is_some_and(|sites| {
             sites.keys().any(|name| {
-                let first = declarations.get(name).and_then(|files| files.first());
-                first.is_none() || first != types.get(name).and_then(|files| files.first())
+                let first = declarations
+                    .get(name.as_str())
+                    .and_then(|files| files.as_slice().first());
+                first.is_none()
+                    || first
+                        != types
+                            .get(name.as_str())
+                            .and_then(|files| files.as_slice().first())
             })
         }) {
             return None;
@@ -126,18 +134,24 @@ fn write_candidates<'a>(candidates: &'a FileCandidates, out: &mut Writer<'a>) ->
     let mut entries: Vec<_> = candidates.iter().collect();
     entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
     for (name, ordinals) in entries {
-        out.item(name)?;
-        write_postings(ordinals, out)?;
+        out.string(name)?;
+        write_postings(ordinals.as_slice(), out)?;
     }
     Some(())
 }
 
 fn read_candidates(file_count: usize, input: &mut Reader<'_>) -> Option<FileCandidates> {
-    let count = input.count(2 * (size_of::<(String, Vec<usize>)>() + 1))?;
+    let count = input.count(2 * (size_of::<(Box<str>, FileOrdinals)>() + 1))?;
     let mut candidates = HashMap::with_capacity(count);
     for _ in 0..count {
-        let name = input.item()?;
-        let postings = read_postings(file_count, input)?;
+        let name = input.string()?.into();
+        let count = posting_count(file_count, input)?;
+        let mut base = 0;
+        let postings = if count == 1 {
+            FileOrdinals::One(read_ordinal(file_count, &mut base, input)?)
+        } else {
+            FileOrdinals::Many(read_ordinals(count, file_count, input)?)
+        };
         if candidates.insert(name, postings).is_some() {
             return None;
         }
@@ -145,30 +159,41 @@ fn read_candidates(file_count: usize, input: &mut Reader<'_>) -> Option<FileCand
     Some(candidates)
 }
 
-fn write_postings(ordinals: &[usize], out: &mut Writer<'_>) -> Option<()> {
+fn write_postings(ordinals: &[u32], out: &mut Writer<'_>) -> Option<()> {
     out.count(ordinals.len())?;
     let mut base = 0;
-    for ordinal in ordinals {
+    for &ordinal in ordinals {
+        let ordinal = ordinal as usize;
         out.number(ordinal.checked_sub(base)?)?;
         base = ordinal.checked_add(1)?;
     }
     Some(())
 }
 
-fn read_postings(file_count: usize, input: &mut Reader<'_>) -> Option<Vec<usize>> {
-    let count = input.count(size_of::<usize>())?;
-    if count == 0 || count > file_count {
-        return None;
-    }
+fn read_postings(file_count: usize, input: &mut Reader<'_>) -> Option<Vec<u32>> {
+    let count = posting_count(file_count, input)?;
+    read_ordinals(count, file_count, input)
+}
+
+fn posting_count(file_count: usize, input: &mut Reader<'_>) -> Option<usize> {
+    let count = input.count(size_of::<u32>())?;
+    (count > 0 && count <= file_count).then_some(count)
+}
+
+fn read_ordinals(count: usize, file_count: usize, input: &mut Reader<'_>) -> Option<Vec<u32>> {
     let mut ordinals = Vec::with_capacity(count);
     let mut base = 0usize;
     for _ in 0..count {
-        let ordinal = base.checked_add(input.number()?)?;
-        if ordinal >= file_count {
-            return None;
-        }
-        ordinals.push(ordinal);
-        base = ordinal.checked_add(1)?;
+        ordinals.push(read_ordinal(file_count, &mut base, input)?);
     }
     Some(ordinals)
+}
+
+fn read_ordinal(file_count: usize, base: &mut usize, input: &mut Reader<'_>) -> Option<u32> {
+    let ordinal = base.checked_add(input.number()?)?;
+    if ordinal >= file_count {
+        return None;
+    }
+    *base = ordinal.checked_add(1)?;
+    ordinal.try_into().ok()
 }

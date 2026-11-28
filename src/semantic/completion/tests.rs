@@ -2526,10 +2526,13 @@ fn lsp_completion_negotiates_capabilities_and_resolves_docs_detail_and_import_ed
     let cache = engine.state.shared_disk.clone();
     cache.clear_full_cache();
     cache.clear_declaration_cache();
-    let (full, light) = cache.projection_counts(&dep);
+    cache.clear_presentation_cache();
+    let core = cache.projection_counts(&dep);
+    let display = cache.presentation_builds(&dep);
     let resolved: CompletionItem =
         serde_json::from_value(rich.resolve(2, proposal).result.unwrap()).unwrap();
-    assert_eq!(cache.projection_counts(&dep), (full, light + 1));
+    assert_eq!(cache.projection_counts(&dep), core);
+    assert_eq!(cache.presentation_builds(&dep), display + 1);
     assert_eq!(resolved.documentation, baseline_docs);
     assert_eq!(resolved.text_edit, proposal.text_edit);
     assert_eq!(resolved.filter_text, proposal.filter_text);
@@ -2680,11 +2683,14 @@ fn lsp_resolve_uses_inline_member_docs_and_rejects_a_changed_overlay() {
     let cache = engine.state.shared_disk.clone();
     cache.clear_full_cache();
     cache.clear_declaration_cache();
-    let (full, light) = cache.projection_counts(&dep);
+    cache.clear_presentation_cache();
+    let core = cache.projection_counts(&dep);
+    let display = cache.presentation_builds(&dep);
     let resolved: CompletionItem =
         serde_json::from_value(lsp.resolve(2, proposal).result.unwrap()).unwrap();
     assert_eq!(resolved.documentation, expected);
-    assert_eq!(cache.projection_counts(&dep), (full, light + 1));
+    assert_eq!(cache.projection_counts(&dep), core);
+    assert_eq!(cache.presentation_builds(&dep), display + 1);
 
     lsp.running()
         .engine

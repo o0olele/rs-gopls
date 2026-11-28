@@ -34,6 +34,7 @@ mod package_views;
 mod parsing;
 mod persistent;
 pub(crate) use persistent::{enabled as stub_cache_enabled, flush as flush_stub_cache};
+mod presentation;
 mod queue;
 mod trace;
 pub(super) use batch::BatchReader;
@@ -42,9 +43,11 @@ use foreground::CacheLock;
 pub(crate) use foreground::QueryReadMemo;
 pub(super) use foreground::{DiskSourceRev, QueryReadLimit};
 pub(in crate::semantic) use package_views::{LivePackageKey, PackageViewFile, PackageViewStart};
-pub(super) use parsing::NeedsFullDeclarations;
+pub(super) use presentation::SharedPresentation;
 use queue::{LoadSlot, QueueWake};
-use trace::{Artifact, FlightTrace, Operation, Removal, Retired};
+use trace::{
+    Artifact, CacheKind, FlightPhase, FlightTrace, Operation, Removal, Retired, WaitOutcome,
+};
 
 const TEXT_ENTRIES: usize = 2048;
 const TEXT_BYTES: usize = 64 * 1024 * 1024;
@@ -53,8 +56,13 @@ const PARSED_BYTES: usize = 256 * 1024 * 1024;
 const DECLARATION_ENTRIES: usize = 4096;
 const DECLARATION_BYTES: usize = 64 * 1024 * 1024;
 const DECLARATION_ITEM_BYTES: usize = 1024 * 1024;
+const LARGE_DECLARATION_ENTRIES: usize = 12;
+const LARGE_DECLARATION_BYTES: usize = 48 * 1024 * 1024;
+const LARGE_DECLARATION_ITEM_BYTES: usize = 4 * 1024 * 1024;
 const PACKAGE_NAMES_ENTRIES: usize = 4096;
 const PACKAGE_NAMES_BYTES: usize = 16 * 1024 * 1024;
+const PACKAGE_INDEX_BYTES: usize = 32 * 1024 * 1024;
+const PACKAGE_INDEX_ITEM_BYTES: usize = 8 * 1024 * 1024;
 const REFERENCE_INDEX_ENTRIES: usize = 1024;
 const REFERENCE_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const OBSERVATION_RETRIES: usize = 3;
@@ -128,6 +136,7 @@ pub(super) struct SharedDiskCache {
     parsed: Arc<CacheLock<Parsed>>,
     disk_generation: Arc<AtomicU64>,
     persistent_active: Arc<AtomicBool>,
+    presentation: Arc<CacheLock<presentation::PresentationCache>>,
     queue_wake: Arc<QueueWake>,
     builtin_paths: Arc<CacheLock<foreground::BuiltinPaths>>,
     package_indexes: Arc<CacheLock<Lru<Arc<PackageDeclKey>, Arc<PackageDeclIndex>>>>,
@@ -136,6 +145,8 @@ pub(super) struct SharedDiskCache {
     wake: (Sender<()>, Receiver<()>),
     #[cfg(test)]
     checks: Arc<Mutex<TestChecks>>,
+    #[cfg(test)]
+    file_store: Option<persistent::PersistentStore>,
 }
 
 impl Default for SharedDiskCache {
@@ -371,8 +382,44 @@ impl PreparedDeclarations {
 
 struct Parsed {
     cached: Lru<ContentKey, Arc<IndexedSourceRevision>>,
-    declarations: Lru<ContentKey, DeclarationProjection>,
+    declarations: DeclarationCache,
     loading: HashMap<ContentKey, SourceFlights>,
+}
+
+struct DeclarationCache {
+    ordinary: Lru<ContentKey, DeclarationProjection>,
+    large: Lru<ContentKey, DeclarationProjection>,
+}
+
+impl Default for DeclarationCache {
+    fn default() -> Self {
+        Self {
+            ordinary: Lru::new(DECLARATION_ENTRIES, DECLARATION_BYTES),
+            large: Lru::new(LARGE_DECLARATION_ENTRIES, LARGE_DECLARATION_BYTES),
+        }
+    }
+}
+
+impl DeclarationCache {
+    fn get(&mut self, key: &ContentKey) -> Option<&DeclarationProjection> {
+        self.ordinary.get(key).or_else(|| self.large.get(key))
+    }
+
+    fn peek(&self, key: &ContentKey) -> Option<&DeclarationProjection> {
+        self.ordinary.peek(key).or_else(|| self.large.peek(key))
+    }
+
+    fn remove(&mut self, key: &ContentKey) -> Option<DeclarationProjection> {
+        self.ordinary.remove(key).or_else(|| self.large.remove(key))
+    }
+
+    fn retained_key(&self, key: &ContentKey) -> Option<&ContentKey> {
+        self.ordinary
+            .entries
+            .get_key_value(key)
+            .or_else(|| self.large.entries.get_key_value(key))
+            .map(|(retained, _)| retained)
+    }
 }
 
 enum DeclarationProjection {
@@ -394,7 +441,6 @@ type DeclarationFlight = Flight<Arc<SharedDeclarations>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeclarationProducer {
     Stub,
-    Light,
     Full,
 }
 
@@ -432,7 +478,7 @@ impl Parsed {
                 usize::from(loads.active_full().is_some())
                     + usize::from(matches!(
                         loads.declarations,
-                        Some((DeclarationProducer::Stub | DeclarationProducer::Light, _))
+                        Some((DeclarationProducer::Stub, _))
                     ))
             })
             .sum::<usize>();
@@ -498,16 +544,20 @@ impl SharedDiskCache {
             parsed: Arc::new(CacheLock::new(
                 Parsed {
                     cached: Lru::new(parse_entries, parse_bytes),
-                    declarations: Lru::new(DECLARATION_ENTRIES, DECLARATION_BYTES),
+                    declarations: DeclarationCache::default(),
                     loading: HashMap::new(),
                 },
                 &wake.0,
             )),
             disk_generation: Arc::default(),
             persistent_active: Arc::default(),
+            presentation: Arc::new(CacheLock::new(
+                presentation::PresentationCache::default(),
+                &wake.0,
+            )),
             queue_wake: QueueWake::register(&wake.0),
             builtin_paths: Arc::new(CacheLock::new(foreground::BuiltinPaths::default(), &wake.0)),
-            package_indexes: Arc::new(CacheLock::registry(Lru::new(256, 16 * 1024 * 1024))),
+            package_indexes: Arc::new(CacheLock::registry(Lru::new(256, PACKAGE_INDEX_BYTES))),
             package_views: Arc::new(CacheLock::registry(package_views::PackageViews::default())),
             reference_identifiers: Arc::new(CacheLock::registry(Lru::new(
                 REFERENCE_INDEX_ENTRIES,
@@ -516,6 +566,8 @@ impl SharedDiskCache {
             wake,
             #[cfg(test)]
             checks: Arc::default(),
+            #[cfg(test)]
+            file_store: None,
         }
     }
 
@@ -556,18 +608,26 @@ impl SharedDiskCache {
         drop(indexes);
         let index = Arc::new(PackageDeclIndex::collect(files, package_name, cancelled)?);
         check_cancelled(cancelled)?;
-        let weight = key.cache_weight() + index.cache_weight();
+        let key_bytes = key.cache_weight();
+        let index_bytes = index.cache_weight();
+        let weight = key_bytes + index_bytes;
         let mut indexes = self.package_indexes.lock().unwrap();
         if let Some(index) = indexes.get(&key) {
             return Ok(Some(index.clone()));
         }
-        let retired = (weight <= 4 * 1024 * 1024)
-            .then(|| indexes.insert(Arc::new(key), index.clone(), weight));
-        drop(indexes);
-        if let Some(retired) = retired {
-            retired.report("package_indexes");
+        if weight <= PACKAGE_INDEX_ITEM_BYTES {
+            let retired = indexes.insert(Arc::new(key), index.clone(), weight);
+            drop(indexes);
+            retired.report(CacheKind::PackageIndexes);
         } else {
-            Removal::OversizedReject.report("package_indexes", 1);
+            drop(indexes);
+            trace::oversized_package(
+                CacheKind::PackageIndexes,
+                &key.id,
+                files.len(),
+                index_bytes,
+                key_bytes,
+            );
         }
         Ok(Some(index))
     }
@@ -615,8 +675,8 @@ impl SharedDiskCache {
                 files.loading.remove(key),
             )
         };
-        reason.report("text", usize::from(text.is_some()));
-        reason.report("package_names", usize::from(names.is_some()));
+        reason.report(CacheKind::Text, usize::from(text.is_some()));
+        reason.report(CacheKind::PackageNames, usize::from(names.is_some()));
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -876,43 +936,28 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
-        if prefetched.is_none()
-            && let Some(source) = self.load_file_stub(path, probe)?
+        if prefetched
+            .as_ref()
+            .and_then(|text| text.read_ticket.as_ref())
+            .is_some_and(FileReadTicket::is_captured)
         {
+            return self.declarations_snapshot(parser, path, prefetched.unwrap(), cancelled, probe);
+        }
+        let probe_cold = self.stub_active()
+            && prefetched.is_none()
+            && self
+                .files
+                .lock()
+                .unwrap()
+                .cached
+                .peek(&path_key(path))
+                .is_none();
+        if probe_cold && let Some(source) = self.load_file_stub(path, probe)? {
             return Ok(source);
         }
         let (source, text, generation) =
             self.load_observed(path, prefetched, cancelled, probe, |text| {
                 self.declarations_snapshot(parser, path, text, cancelled, probe)
-            })?;
-        self.remember_package_names(&path_key(path), &text, generation);
-        self.enqueue_file_stub(&source);
-        Ok(source)
-    }
-
-    pub(super) fn load_documentation(
-        &self,
-        parser: &mut Parser,
-        path: &Path,
-        prefetched: Option<NavigationText>,
-        cancelled: Option<&AtomicBool>,
-        probe: Option<&NavigationProbe>,
-    ) -> Result<PreparedDeclarations> {
-        if prefetched.is_none()
-            && let Some(source) = self.load_file_stub(path, probe)?
-        {
-            return Ok(source);
-        }
-        let (source, text, generation) =
-            self.load_observed(path, prefetched, cancelled, probe, |text| {
-                self.projected_snapshot(
-                    parser,
-                    path,
-                    text,
-                    cancelled,
-                    probe,
-                    DeclarationProducer::Light,
-                )
             })?;
         self.remember_package_names(&path_key(path), &text, generation);
         self.enqueue_file_stub(&source);
@@ -992,7 +1037,7 @@ impl SharedDiskCache {
         };
         let weak_text = {
             let parsed = self.parsed.lock().unwrap();
-            let Some((retained, _)) = parsed.declarations.entries.get_key_value(&content) else {
+            let Some(retained) = parsed.declarations.retained_key(&content) else {
                 return;
             };
             Arc::downgrade(&retained.text)
@@ -1027,7 +1072,7 @@ impl SharedDiskCache {
                 weight,
             )
         };
-        retired.report("package_names");
+        retired.report(CacheKind::PackageNames);
     }
 
     pub(super) fn reference_identifiers(
@@ -1056,7 +1101,7 @@ impl SharedDiskCache {
             }
             cached.insert(key, Arc::clone(&identifiers), weight)
         };
-        retired.report("reference_identifiers");
+        retired.report(CacheKind::ReferenceIdentifiers);
         Ok(identifiers)
     }
 
@@ -1131,9 +1176,10 @@ impl SharedDiskCache {
         loop {
             check_cancelled(cancelled.unwrap_or(&SHARED_LOAD))?;
             let mut slot = None;
-            let (request, generation) = {
+            let (request, generation, on_demand) = {
                 let mut files = self.files.lock().unwrap();
                 let generation = files.generation;
+                let mut on_demand = false;
                 let request = if let Some(text) = files
                     .cached
                     .get(key)
@@ -1153,6 +1199,7 @@ impl SharedDiskCache {
                             SourceRequest::Busy(pending)
                         }
                         _ => {
+                            on_demand = telemetry::enabled() && files.stubs.has_ready(key);
                             let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Text));
                             files.loading.insert(
                                 key.to_owned(),
@@ -1166,7 +1213,7 @@ impl SharedDiskCache {
                         }
                     }
                 };
-                (request, generation)
+                (request, generation, on_demand)
             };
             request.trace(Artifact::Text);
             let (flight, producer) = match request {
@@ -1187,7 +1234,15 @@ impl SharedDiskCache {
                     counts.text_misses += 1;
                     counts.disk_reads += 1;
                 });
-                self.start_read(path, key, observation, &flight, slot, metadata_ms)?;
+                self.start_read(
+                    path,
+                    key,
+                    observation,
+                    &flight,
+                    slot,
+                    metadata_ms,
+                    on_demand,
+                )?;
             } else {
                 record(probe, |counts| counts.text_hits += 1);
                 #[cfg(test)]
@@ -1226,6 +1281,7 @@ impl SharedDiskCache {
         flight: &Arc<ReadFlight>,
         slot: Option<LoadSlot>,
         metadata_ms: Option<f64>,
+        on_demand: bool,
     ) -> Result<()> {
         let abort = self.abort_read(key, flight);
         let cache = self.clone();
@@ -1236,9 +1292,9 @@ impl SharedDiskCache {
         let job = move || {
             let mut abort = abort;
             if let Some((trace, metadata_ms)) = trace.zip(metadata_ms) {
-                trace.phase("metadata", metadata_ms, None);
+                trace.phase(FlightPhase::Metadata, metadata_ms, None);
             }
-            let result = cache.read_observed_text(&path, &key, observation, trace);
+            let result = cache.read_observed_text(&path, &key, observation, trace, on_demand);
             cache.publish_read(&key, &flight, result);
             abort.0.take();
         };
@@ -1281,13 +1337,12 @@ impl SharedDiskCache {
         key: &Path,
         observation: FileObservation,
         trace: Option<FlightTrace>,
+        on_demand: bool,
     ) -> Result<Option<Arc<TextRevision>>> {
-        #[cfg(not(test))]
-        let _ = key;
         #[cfg(test)]
         self.test_event(key, CacheEvent::Read);
-        self.note_source_read(key);
-        let result = trace::measure(trace, "read", None, || {
+        self.note_source_read(key, on_demand);
+        let result = trace::measure(trace, FlightPhase::Read, None, || {
             NavigationText::read_observation(path, observation, &SHARED_LOAD)
         });
         #[cfg(test)]
@@ -1299,7 +1354,10 @@ impl SharedDiskCache {
         }
         result.map(|text| {
             text.filter(|_| {
-                trace::measure(trace, "metadata", None, || FileObservation::read(path)).ok()
+                trace::measure(trace, FlightPhase::Metadata, None, || {
+                    FileObservation::read(path)
+                })
+                .ok()
                     == Some(observation)
             })
             .map(|text| {
@@ -1362,10 +1420,10 @@ impl SharedDiskCache {
             }
         };
         if let Some(retired) = retired {
-            retired.report("text");
+            retired.report(CacheKind::Text);
         }
-        Removal::Validation.report("package_names", usize::from(names_removed));
-        Removal::Validation.report("text", usize::from(text_removed.is_some()));
+        Removal::Validation.report(CacheKind::PackageNames, usize::from(names_removed));
+        Removal::Validation.report(CacheKind::Text, usize::from(text_removed.is_some()));
     }
 
     fn current(
@@ -1523,6 +1581,7 @@ impl<T: Clone> Flight<T> {
     }
 
     fn finish(&self, result: Result<T>) {
+        let success = result.is_ok();
         let published = self
             .gate
             .lock()
@@ -1536,17 +1595,22 @@ impl<T: Clone> Flight<T> {
             let _ = wake.try_send(());
         }
         self.ready.notify_all();
+        if success && let Some(trace) = self.trace {
+            trace.completed();
+        }
     }
 
     fn wait(&self, cancelled: Option<&AtomicBool>) -> Result<T> {
-        let start = self.trace.map(|_| Instant::now());
+        let start = self.trace.and_then(|_| trace::verbose_now());
         let result = self.wait_result(cancelled);
-        if let Some((trace, start)) = self.trace.zip(start) {
+        if let Some(trace) = self.trace {
             let outcome = match &result {
-                Ok(_) => "ready",
-                Err(error) if error.is::<SharedLoadPending>() => "pending",
-                Err(_) if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) => "cancelled",
-                Err(_) => "failed",
+                Ok(_) => WaitOutcome::Ready,
+                Err(error) if error.is::<SharedLoadPending>() => WaitOutcome::Pending,
+                Err(_) if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) => {
+                    WaitOutcome::Cancelled
+                }
+                Err(_) => WaitOutcome::Failed,
             };
             trace.wait(start, outcome);
         }
@@ -1580,9 +1644,6 @@ impl<T: Clone> Flight<T> {
 }
 
 fn clone_load_error(error: Arc<anyhow::Error>) -> anyhow::Error {
-    if error.is::<NeedsFullDeclarations>() {
-        return NeedsFullDeclarations.into();
-    }
     if let Some(limit) = error.downcast_ref::<QueryReadLimit>() {
         return (*limit).into();
     }
@@ -1592,7 +1653,7 @@ fn clone_load_error(error: Arc<anyhow::Error>) -> anyhow::Error {
     }
 }
 
-struct Lru<K, V> {
+pub(super) struct Lru<K, V> {
     entries: HashMap<K, (u64, usize, V)>,
     age: BTreeMap<u64, K>,
     clock: u64,
@@ -1602,7 +1663,7 @@ struct Lru<K, V> {
 }
 
 impl<K: Clone + Eq + Hash, V> Lru<K, V> {
-    fn new(entry_limit: usize, byte_limit: usize) -> Self {
+    pub(super) fn new(entry_limit: usize, byte_limit: usize) -> Self {
         Self {
             entries: HashMap::new(),
             age: BTreeMap::new(),
@@ -1613,18 +1674,21 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
         }
     }
 
-    fn peek<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
+    pub(super) fn peek<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: std::borrow::Borrow<Q>,
     {
         self.entries.get(key).map(|(_, _, value)| value)
     }
 
-    fn get<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&V>
+    pub(super) fn get<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&V>
     where
         K: std::borrow::Borrow<Q>,
     {
         let (age, _, value) = self.entries.get_mut(key)?;
+        if *age == self.clock {
+            return Some(value);
+        }
         self.clock += 1;
         let key = self.age.remove(age).expect("cache entry has an age");
         *age = self.clock;
@@ -1632,7 +1696,7 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
         Some(value)
     }
 
-    fn remove<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<V>
+    pub(super) fn remove<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<V>
     where
         K: std::borrow::Borrow<Q>,
     {
@@ -1644,6 +1708,10 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
 
     fn insert(&mut self, key: K, value: V, bytes: usize) -> Retired<V> {
         self.insert_with_counts(key, value, bytes, telemetry::enabled())
+    }
+
+    pub(super) fn insert_untracked(&mut self, key: K, value: V, bytes: usize) {
+        self.insert_with_counts(key, value, bytes, false);
     }
 
     fn insert_with_counts(&mut self, key: K, value: V, bytes: usize, count: bool) -> Retired<V> {
@@ -1696,6 +1764,7 @@ type TestHook = Arc<dyn Fn(&Path, CacheEvent) + Send + Sync>;
 struct TestChecks {
     counts: HashMap<PathBuf, (usize, usize)>,
     projections: HashMap<PathBuf, (usize, usize)>,
+    presentations: HashMap<PathBuf, usize>,
     hook: Option<TestHook>,
 }
 
@@ -1711,6 +1780,7 @@ pub(crate) enum CacheEvent {
     Declarations,
     WaitDeclarations,
     DeclarationBuild,
+    PresentationBuild,
 }
 
 #[cfg(test)]
@@ -1735,6 +1805,16 @@ impl SharedDiskCache {
             .unwrap_or_default()
     }
 
+    pub(super) fn presentation_builds(&self, path: &Path) -> usize {
+        self.checks
+            .lock()
+            .unwrap()
+            .presentations
+            .get(&path_key(path))
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(super) fn clear_full_cache(&self) {
         let retired = {
             let mut parsed = self.parsed.lock().unwrap();
@@ -1747,11 +1827,7 @@ impl SharedDiskCache {
     pub(super) fn clear_declaration_cache(&self) {
         let retired = {
             let mut parsed = self.parsed.lock().unwrap();
-            let empty = Lru::new(
-                parsed.declarations.entry_limit,
-                parsed.declarations.byte_limit,
-            );
-            std::mem::replace(&mut parsed.declarations, empty)
+            std::mem::take(&mut parsed.declarations)
         };
         drop(retired);
     }
@@ -1781,6 +1857,9 @@ impl SharedDiskCache {
                 } else {
                     counts.1 += 1;
                 }
+            }
+            if event == CacheEvent::PresentationBuild {
+                *checks.presentations.entry(key.to_owned()).or_default() += 1;
             }
             checks.hook.clone()
         };
@@ -1888,6 +1967,30 @@ mod tests {
             cache
                 .declarations_snapshot(&mut parser, &path, malformed, None, None)
                 .unwrap();
+            let oversized = NavigationText {
+                text: Arc::new(format!(
+                    "package p\nfunc Oversized() {{/*{}*/}}\n",
+                    " ".repeat(LARGE_DECLARATION_ITEM_BYTES)
+                )),
+                stamp: None,
+                read_ticket: None,
+            };
+            let oversized = cache
+                .declarations_snapshot(&mut parser, &path, oversized, None, None)
+                .unwrap();
+            assert!(
+                oversized
+                    .declarations
+                    .index
+                    .symbols
+                    .declaration("Oversized")
+                    .is_some()
+            );
+            assert!(
+                cache
+                    .cached_declarations(oversized.text.as_ref().unwrap())
+                    .is_none()
+            );
             return;
         }
 
@@ -1901,6 +2004,7 @@ mod tests {
             ])
             .env(FIXTURE, path)
             .env(telemetry::FILE_ENV, &log)
+            .env(telemetry::VERBOSE_ENV, "1")
             .output()
             .unwrap();
         assert!(
@@ -1986,6 +2090,28 @@ mod tests {
                 && row["flight_id"] == declarations["flight_id"]
                 && row["producer_flight_id"] == full["flight_id"]
         }));
+        let oversized = rows
+            .iter()
+            .find(|row| {
+                row["event"] == "shared_disk_lru"
+                    && row["cache"] == "large_declarations"
+                    && row["reason"] == "oversized_reject"
+            })
+            .unwrap();
+        assert!(oversized["document"].as_str().unwrap().starts_with("h:"));
+        let weight = oversized["weight_bytes"].as_u64().unwrap();
+        assert_eq!(oversized["limit_bytes"], LARGE_DECLARATION_ITEM_BYTES);
+        assert!(weight > LARGE_DECLARATION_ITEM_BYTES as u64);
+        let parts = oversized["weight_parts"].as_object().unwrap();
+        assert_eq!(parts.len(), 4);
+        assert!(parts.values().all(|part| part.as_u64().unwrap() > 0));
+        assert_eq!(
+            parts
+                .values()
+                .map(|part| part.as_u64().unwrap())
+                .sum::<u64>(),
+            weight
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::semantic::{
     actions::{ImportOperation, import_edits},
     index::CompletionRead,
     presentation::{documentation, function_signature, syntax_text},
-    shared_disk::SharedDeclarations,
+    shared_disk::SharedPresentation,
     snapshot::{DocumentSnapshot, EngineSnapshot},
     source::{Source, check_optional_cancelled, node_at_range, node_text},
 };
@@ -84,6 +84,18 @@ pub(in crate::semantic) struct Description {
     pub(in crate::semantic) has_parameters: bool,
 }
 
+impl Description {
+    pub(super) fn without_detail(kind: CompletionItemKind) -> Self {
+        Self {
+            kind,
+            detail: None,
+            label_suffix: None,
+            deprecated: false,
+            has_parameters: false,
+        }
+    }
+}
+
 pub(in crate::semantic) fn describe_with_docs(
     source: &Source,
     range: Range,
@@ -143,13 +155,7 @@ fn describe_owner(
     name: &str,
     default_kind: CompletionItemKind,
 ) -> Description {
-    let mut description = Description {
-        kind: default_kind,
-        detail: None,
-        label_suffix: None,
-        deprecated: false,
-        has_parameters: false,
-    };
+    let mut description = Description::without_detail(default_kind);
     let Some(owner) = owner else {
         return description;
     };
@@ -448,31 +454,39 @@ fn eager_target_markup(
         return None;
     };
     let disk = Arc::clone(snapshot.shared_disk());
-    if let Some(source) = request.declarations(&key)
-        && source.ticket.as_ref().is_some_and(|ticket| {
-            ticket.source_revision() == *expected
-                && disk.validates_ticket(
-                    &target.file,
-                    ticket,
-                    source.text.as_ref().map(|text| &text.text),
-                )
-        })
-    {
-        return declaration_markup(&source.declarations, target.range, caps);
-    }
     let cancelled = snapshot.completion_cancelled();
-    let source = disk
-        .load_documentation(snapshot.parser(), &target.file, None, cancelled, None)
-        .ok()?;
-    let actual = source.ticket.as_ref()?.source_revision();
+    let prepared = request.declarations(&key).filter(|source| {
+        source
+            .ticket
+            .as_ref()
+            .is_some_and(|ticket| ticket.source_revision() == *expected)
+    });
+    let text = prepared
+        .as_ref()
+        .and_then(|source| source.text.clone())
+        .filter(|text| disk.validates_read(&target.file, text))
+        .or_else(|| disk.read(&target.file, cancelled, None).ok())?;
+    let actual = text.read_ticket.as_ref()?.source_revision();
     if actual != *expected {
         return None;
     }
-    declaration_markup(&source.declarations, target.range, caps)
+    let display = disk
+        .presentation_snapshot(snapshot.parser(), &target.file, &text, cancelled)
+        .ok()?;
+    if prepared.is_none()
+        && !disk
+            .can_document_presentation(&text, &display, false)
+            .ok()?
+    {
+        return None;
+    }
+    disk.validates_read(&target.file, &text)
+        .then(|| declaration_markup(&display, target.range, caps))
+        .flatten()
 }
 
 pub(super) fn declaration_markup(
-    source: &SharedDeclarations,
+    source: &SharedPresentation,
     range: Range,
     caps: &CompletionClientCapabilities,
 ) -> Option<Documentation> {

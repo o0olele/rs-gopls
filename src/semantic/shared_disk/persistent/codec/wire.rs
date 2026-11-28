@@ -58,7 +58,6 @@ pub(super) struct Reader<'a> {
     pub(super) inline_types: Vec<(Arc<InlineType>, usize)>,
     bytes: &'a [u8],
     strings: Vec<&'a str>,
-    arcs: HashMap<usize, Arc<str>>,
     depth: usize,
     deepest: usize,
     budget: usize,
@@ -86,7 +85,6 @@ pub(super) fn decode<T: Wire>(bytes: &[u8], source_len: Option<u64>) -> Option<T
         inline_types: Vec::new(),
         bytes,
         strings: Vec::new(),
-        arcs: HashMap::new(),
         depth: 0,
         deepest: 0,
         budget: MAX_DECODED_BYTES,
@@ -239,13 +237,9 @@ impl<'a> Reader<'a> {
         self.source_len.is_none_or(|length| byte_bound <= length)
     }
 
-    fn string_id(&mut self) -> Option<(usize, &'a str)> {
+    pub(super) fn string(&mut self) -> Option<&'a str> {
         let id = self.number()?.checked_sub(1)?;
-        Some((id, *self.strings.get(id)?))
-    }
-
-    pub(super) fn interned(&mut self) -> Option<&'a str> {
-        let (_, text) = self.string_id()?;
+        let text = *self.strings.get(id)?;
         self.account(text.len())?;
         Some(text)
     }
@@ -331,9 +325,7 @@ impl Wire for String {
     }
 
     fn read(input: &mut Reader<'_>) -> Option<Self> {
-        let (_, text) = input.string_id()?;
-        input.account(text.len())?;
-        Some(text.to_owned())
+        Some(input.string()?.to_owned())
     }
 }
 
@@ -343,26 +335,7 @@ impl Wire for Box<str> {
     }
 
     fn read(input: &mut Reader<'_>) -> Option<Self> {
-        let (_, text) = input.string_id()?;
-        input.account(text.len())?;
-        Some(text.into())
-    }
-}
-
-impl Wire for Arc<str> {
-    fn write<'a>(&'a self, out: &mut Writer<'a>) -> Option<()> {
-        out.string(self)
-    }
-
-    fn read(input: &mut Reader<'_>) -> Option<Self> {
-        let (id, text) = input.string_id()?;
-        if let Some(existing) = input.arcs.get(&id) {
-            return Some(existing.clone());
-        }
-        input.account(text.len() + 64)?;
-        let text: Arc<str> = text.into();
-        input.arcs.insert(id, text.clone());
-        Some(text)
+        Some(input.string()?.into())
     }
 }
 

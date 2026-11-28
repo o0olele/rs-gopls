@@ -30,6 +30,7 @@ const LOCAL_EDITED: &str =
     "package local\nfunc OnlyHere() int {\n\n\tlocalValue := 12\n\treturn localValue\n}\n";
 const DEP_SOURCE: &str = "package stubdep\n\nfunc OnlyThere() int { return 23 }\n";
 const DEP_MOD: &str = "module example.test/stubdep\n\ngo 1.22\n";
+const STUB_SCHEMA: u16 = 2;
 
 struct Project {
     root: PathBuf,
@@ -169,6 +170,7 @@ impl Client {
             .env("RS_GOPLS_STUB_CACHE", "1")
             .env("RS_GOPLS_STUB_CACHE_DIR", project.root.join("stubs"))
             .env("RS_GOPLS_LOG_FILE", &log)
+            .env("RS_GOPLS_LOG_VERBOSE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -270,11 +272,15 @@ impl Client {
             assert!(Instant::now() < deadline, "server did not exit");
             thread::sleep(Duration::from_millis(5));
         }
-        fs::read_to_string(&self.log)
+        let rows: Vec<Value> = fs::read_to_string(&self.log)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+            .collect();
+        assert_eq!(rows[0]["event"], "session_start");
+        assert_eq!(rows[0]["mode"], "verbose");
+        assert!(rows.iter().all(|row| row["event"] != "cache_summary"));
+        rows
     }
 }
 
@@ -394,8 +400,12 @@ fn assert_hydrated(rows: &[Value], measured: &[Value], ordinal: usize) {
     }
 }
 
-fn cache_records(project: &Project, kind: &str) -> Vec<Vec<u8>> {
-    let directory = project.root.join("stubs/v1").join(kind);
+fn cache_record_paths(project: &Project, kind: &str) -> Vec<PathBuf> {
+    let directory = project
+        .root
+        .join("stubs")
+        .join(format!("v{STUB_SCHEMA}"))
+        .join(kind);
     let shards = match fs::read_dir(directory) {
         Ok(shards) => shards,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -403,7 +413,15 @@ fn cache_records(project: &Project, kind: &str) -> Vec<Vec<u8>> {
     };
     shards
         .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
-        .map(|record| fs::read(record.unwrap().path()).unwrap())
+        .map(|record| record.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "stub"))
+        .collect()
+}
+
+fn cache_records(project: &Project, kind: &str) -> Vec<Vec<u8>> {
+    cache_record_paths(project, kind)
+        .iter()
+        .map(|path| fs::read(path).unwrap())
         .collect()
 }
 
@@ -575,4 +593,68 @@ fn declaration_stubs_restart_and_invalidate_by_source_and_build_context() {
     assert_hydrated(&events, measured, 0);
     assert!(count(measured, document_hash(&events, 1), "source_read") > 0);
     assert!(count(measured, document_hash(&events, 1), "parse") > 0);
+}
+
+#[test]
+fn stale_and_damaged_file_records_rebuild_and_restart() {
+    let project = Project::new();
+    let (sdk_line, _) = position(&fs::read_to_string(&project.sdk).unwrap(), "func New(");
+    warm_records(&project, sdk_line);
+    let record_paths = cache_record_paths(&project, "file");
+    let record_for = |source: &Path| {
+        let digest = source_digest(source);
+        record_paths
+            .iter()
+            .find(|path| contains_digest(&fs::read(path).unwrap(), &digest))
+            .unwrap()
+    };
+    let stale = record_for(&project.local);
+    let damaged = record_for(&project.module);
+
+    // The format version and its directory are both part of record compatibility.
+    let current_root = project.root.join("stubs").join(format!("v{STUB_SCHEMA}"));
+    let previous_root = project
+        .root
+        .join("stubs")
+        .join(format!("v{}", STUB_SCHEMA - 1));
+    let previous_record = previous_root.join(stale.strip_prefix(&current_root).unwrap());
+    fs::create_dir_all(previous_record.parent().unwrap()).unwrap();
+    let mut old_envelope = fs::read(stale).unwrap();
+    old_envelope[8..10].copy_from_slice(&(STUB_SCHEMA - 1).to_le_bytes());
+    let mut checksum = Sha256::new();
+    checksum.update(&old_envelope[..16]);
+    checksum.update(&old_envelope[48..]);
+    old_envelope[16..48].copy_from_slice(&checksum.finalize());
+    fs::write(previous_record, old_envelope).unwrap();
+    fs::remove_file(stale).unwrap();
+
+    let mut corrupted = fs::read(damaged).unwrap();
+    corrupted.truncate(24);
+    fs::write(damaged, corrupted).unwrap();
+
+    let mut rebuilding = Client::start(&project, "rebuilding", false);
+    query_targets(&mut rebuilding, &project, sdk_line, 2);
+    let events = rebuilding.finish(&project.targets());
+    let measured = completed_before(&events, 5);
+    assert_hydrated(&events, measured, 0);
+    for ordinal in [1, 2] {
+        let document = document_hash(&events, ordinal);
+        assert!(count(measured, document, "parse") > 0, "target {ordinal}");
+    }
+    assert!(events.iter().any(|row| {
+        row["event"] == "stub_cache_storage" && row["corrupt"].as_u64().is_some_and(|n| n > 0)
+    }));
+    for path in [stale, damaged] {
+        let record = fs::read(path).unwrap();
+        assert!(record.len() > 24);
+        assert_eq!(&record[8..10], &STUB_SCHEMA.to_le_bytes());
+    }
+
+    let mut restarted = Client::start(&project, "rebuilt", false);
+    query_targets(&mut restarted, &project, sdk_line, 2);
+    let events = restarted.finish(&project.targets());
+    let measured = completed_before(&events, 5);
+    for ordinal in 0..3 {
+        assert_hydrated(&events, measured, ordinal);
+    }
 }

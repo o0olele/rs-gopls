@@ -568,10 +568,11 @@ impl CachedFile {
                     symbols.projection.clone(),
                 ));
             }
-            let declarations = cache.source_declarations_foreground(source, memo)?;
+            cache.source_declarations_foreground(source, memo)?;
+            let display = cache.source_presentation_foreground(source, memo)?;
             return Ok(LoadedProjection::Overlay(
                 version,
-                declarations.workspace_symbols.clone(),
+                display.workspace_symbols.clone(),
             ));
         }
 
@@ -583,20 +584,28 @@ impl CachedFile {
                 });
                 // A graph rebuild may see a new disk revision before the
                 // watcher has invalidated an existing shared-cache entry.
-                if prepared
-                    .ticket
-                    .as_ref()
-                    .is_some_and(|ticket| Some(ticket.observation().stamp) == expected)
+                if let Some(ticket) = prepared.ticket.as_ref()
+                    && Some(ticket.observation().stamp) == expected
                 {
-                    return Ok(prepared);
+                    let text = prepared
+                        .text
+                        .map_or_else(|| cache.read_foreground(&self.path, memo, None), Ok)?;
+                    if text
+                        .read_ticket
+                        .as_ref()
+                        .is_some_and(|read| read.source_revision() == ticket.source_revision())
+                    {
+                        return cache.presentation_foreground(&self.path, &text, memo);
+                    }
                 }
             }
-            cache.read_foreground_verified(&self.path, memo, None)?;
-            cache.load_declarations_batch_item(&self.path, memo, None)
+            let text = cache.read_foreground_verified(&self.path, memo, None)?;
+            cache.load_declarations_batch_item(&self.path, memo, None)?;
+            cache.presentation_foreground(&self.path, &text, memo)
         };
         match load() {
-            Ok(prepared) => Ok(LoadedProjection::Disk(Some(
-                prepared.declarations.workspace_symbols.clone(),
+            Ok(display) => Ok(LoadedProjection::Disk(Some(
+                display.workspace_symbols.clone(),
             ))),
             Err(error)
                 if error.downcast_ref::<io::Error>().is_some_and(|error| {

@@ -21,6 +21,7 @@ from workspace_checks.gopath_fixture import dual_gopath, isolated_go_environment
 _BINARY = os.environ.get("RS_GOPLS_TEST_TELEMETRY_BINARY")
 _LOG_FILE = "RS_GOPLS_LOG_FILE"
 _REDACT = "RS_GOPLS_LOG_REDACT"
+_VERBOSE = "RS_GOPLS_LOG_VERBOSE"
 _SOURCE_CANARY = "SOURCE_CANARY_58cb5c7320"
 _ID_CANARY = "RPC_ID_CANARY_a918ba0754"
 _DIAGNOSTIC_NAME = "MissingIdentifier_ef1713a99e"
@@ -92,7 +93,7 @@ class DiagnosticTelemetryTests(unittest.TestCase):
         self.fixture = dual_gopath(self.root / "project")
         self.environment = {
             key: value for key, value in isolated_go_environment().items()
-            if key.upper() not in {_LOG_FILE, _REDACT}
+            if key.upper() not in {_LOG_FILE, _REDACT, _VERBOSE}
         }
         self.environment.update(GOPATH=self.fixture.gopath, GO111MODULE="auto")
 
@@ -309,6 +310,10 @@ class DiagnosticTelemetryTests(unittest.TestCase):
         self.assertGreater(start["started_at_unix_ms"], 0)
         self.assertEqual(start["source"], source)
         self.assertIs(start["redact"], True)
+        self.assertEqual(start["mode"], "default")
+        self.assertIn(start["profile"], {"debug", "release"})
+        if start["git_sha"] is not None:
+            self.assertRegex(start["git_sha"], r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
         self.assertEqual(config["source"], source)
         self.assertEqual(config["workspace_folders"], 1)
         self.assertEqual(config["go111module"], "auto")
@@ -332,6 +337,35 @@ class DiagnosticTelemetryTests(unittest.TestCase):
                     self.assertGreaterEqual(row["package_count"], 3)
                     self.assertGreaterEqual(row["project_file_count"], 3)
                     self.assertEqual(row["error_count"], 0)
+
+    def _check_default_cache_summary(self, rows):
+        start, = self._events(rows, "session_start")
+        self.assertEqual(start["mode"], "default")
+        suppressed = {
+            "shared_disk_flight", "shared_disk_lookup", "shared_disk_wait", "shared_disk_lru",
+            "shared_disk_mutex", "stub_cache", "stub_cache_package_verify",
+            "stub_cache_package_ready", "stub_cache_package_consumed", "log_dropped",
+        }
+        self.assertFalse(suppressed.intersection(row["event"] for row in rows))
+        summaries = self._events(rows, "cache_summary")
+        self.assertTrue(summaries)
+        self.assertEqual([row["phase"] for row in summaries], ["window"] * (len(summaries) - 1) + ["shutdown"])
+        self.assertTrue(any(row["counts"].get("lookup") for row in summaries))
+        shutdown = summaries[-1]
+        for flights in [row["slow_flights"] for row in summaries] + [shutdown["session_slow_flights"]]:
+            durations = [flight["duration_ms"] for flight in flights]
+            self.assertLessEqual(len(flights), 16)
+            self.assertEqual(durations, sorted(durations, reverse=True))
+            for flight in flights:
+                self.assertGreaterEqual(flight["duration_ms"], 20)
+                self.assertGreater(flight["flight_id"], 0)
+        for samples in [row["rejections"] for row in summaries] + [shutdown["session_rejections"]]:
+            for sample in samples:
+                self.assertRegex(sample["object"], _HASH)
+                self.assertGreater(sample["weight_bytes"], sample["limit_bytes"])
+                self.assertLessEqual(sample["largest_component_bytes"], sample["weight_bytes"])
+                self.assertTrue("source_capacity" in sample or "file_count" in sample)
+        return shutdown
 
     def _check_requests(self, rows, requests):
         origin = self.fixture.reference
@@ -470,6 +504,48 @@ class DiagnosticTelemetryTests(unittest.TestCase):
         self.assertFalse(late_log.exists())
         self.assertEqual(fixture_files, {path for path in self.root.rglob("*") if path.is_file()})
 
+    def test_large_document_preview_unavailable_keeps_its_legacy_reason(self):
+        project, path, _, _ = self._diagnostic_fixture()
+        before = 'package sample\nvar value int = "bad"\n// ' + "x" * (1024 * 1024) + "\n"
+        after = before.replace('var value int = "bad"', "var value int = Missing")
+        write(path, before)
+        write(project / "dep" / "private-oversized-telemetry.go",
+              "package dep\nfunc OversizedTelemetryCandidate() {/*" + " " * (4 * 1024 * 1024) + "*/}\n")
+        log = self.root / "diagnostics" / "large-preview.jsonl"
+        capabilities = {
+            "workspace": {"diagnostics": {"refreshSupport": True}},
+            "textDocument": {"diagnostic": {}},
+        }
+        with self._diagnostic_session(project, capabilities, log=log) as (client, _):
+            client.open_document(path, before)
+            client.request("workspace/symbol", query="value")
+            initial = pull(client, path)
+            if not initial["items"]:
+                self._wait_log(log, "diagnostic_refresh_merge", lambda row: row["stage"] == "stage2")
+                initial = pull(client, path)
+            previous_id = full_report(initial, ["type.mismatch"])
+
+            client.change_document(path, 2, after)
+            current = pull(client, path, previous_id)
+            self.assertNotEqual(full_report(current, ["name.unresolved"]), previous_id)
+            symbols = client.request("workspace/symbol", query="OversizedTelemetryCandidate")
+            self.assertEqual([symbol["name"] for symbol in symbols], ["OversizedTelemetryCandidate"])
+
+        rows = self._read_log(log)
+        summary = self._check_default_cache_summary(rows)
+        rejected = [sample for sample in summary["session_rejections"]
+                    if sample.get("source_capacity", 0) > 4 * 1024 * 1024]
+        self.assertTrue(rejected)
+        for sample in rejected:
+            self.assertEqual(sample["largest_component"], "source_capacity")
+            self.assertEqual(sample["largest_component_bytes"], sample["source_capacity"])
+        unavailable, = [
+            row for row in self._events(rows, "diagnostic_delivery")
+            if row.get("doc_version") == 2 and row.get("reason") == "preview_unavailable"
+        ]
+        self.assertEqual(unavailable["delivery"], "discarded")
+        self.assertEqual(unavailable["preview_reason"], "large_file_retention_budget")
+
     def test_pull_stage_upgrade_cache_and_refresh_lifecycle(self):
         project, path, _, text = self._diagnostic_fixture()
         log = self.root / "diagnostics" / "pull.jsonl"
@@ -561,9 +637,7 @@ class DiagnosticTelemetryTests(unittest.TestCase):
                                              for artifact in stats.get("artifacts", {}).values()))
         self.assertGreater(stats["artifacts"]["declarations"].get("producer_requested", 0)
                            + stats["artifacts"]["declarations"].get("joins", 0), 0)
-        self.assertFalse(self._events(rows, "shared_disk_mutex"))
-        self.assertFalse(any(row["outcome"] == "cache_hit"
-                             for row in self._events(rows, "shared_disk_lookup")))
+        self._check_default_cache_summary(rows)
         self.assertFalse(self._events(rows, "diagnostic_push_write"))
 
         sent = {row["refresh_id"]: row for row in self._events(rows, "diagnostic_refresh_send")}

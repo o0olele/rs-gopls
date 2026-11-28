@@ -432,7 +432,6 @@ impl DiagnosticOutline {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn collect_diagnostic_outline(
     tree: &Tree,
     text: &str,
@@ -442,16 +441,15 @@ pub(crate) fn collect_diagnostic_outline(
     diagnostic_from_outline(outline, cancelled)
 }
 
-pub(crate) fn collect_declaration_outlines(
+pub(crate) fn collect_workspace_symbol_projection(
     tree: &Tree,
     text: &str,
     cancelled: &AtomicBool,
     position: impl FnMut(usize) -> Position,
-) -> anyhow::Result<(DiagnosticOutline, WorkspaceSymbolProjection)> {
+) -> anyhow::Result<WorkspaceSymbolProjection> {
     let cancelled = Some(cancelled);
     let outline = collect_outline_with(tree, text, false, true, cancelled, || {});
-    let workspace = WorkspaceSymbolProjection::collect(&outline, cancelled, position)?;
-    Ok((diagnostic_from_outline(outline, cancelled)?, workspace))
+    WorkspaceSymbolProjection::collect(&outline, cancelled, position)
 }
 
 fn diagnostic_from_outline(

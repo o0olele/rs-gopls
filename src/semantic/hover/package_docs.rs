@@ -147,7 +147,7 @@ fn package_documentation(
 ) -> Result<Option<Arc<str>>> {
     Ok(resolver
         .indexes
-        .declaration_source(path)?
+        .presentation_source(path)?
         .and_then(|source| {
             let (name, doc) = source.package_doc.as_ref()?;
             (name.as_ref() == package.name.as_str()).then(|| doc.clone())

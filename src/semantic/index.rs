@@ -30,8 +30,9 @@ use super::package_index::{
 };
 use super::references::{DependencySource, ReferenceDependencies};
 use super::shared_disk::{
-    BatchReader, DiskSourceRev, FileObservation, FileReadTicket, LivePackageKey, PackageViewFile,
-    PackageViewStart, PreparedDeclarations, QueryReadMemo, SharedDeclarations, SharedDiskCache,
+    BatchReader, DiskSourceRev, FileObservation, FileReadTicket, LivePackageKey, Lru,
+    PackageViewFile, PackageViewStart, PreparedDeclarations, QueryReadMemo, SharedDeclarations,
+    SharedDiskCache, SharedPresentation,
 };
 use super::source::{
     Import, Source, SourceRevision, TextEditDelta, check_cancelled, check_optional_cancelled,
@@ -602,6 +603,7 @@ pub(super) struct IndexReader<'a> {
 
 pub(super) struct PackageViewInputs<'a> {
     pub(super) graph: u64,
+    pub(super) captured_epoch: Option<u64>,
     pub(super) changes: &'a super::GraphChanges,
     pub(super) selections: &'a HashMap<PathBuf, DiskPackageSelection>,
     pub(super) disk_changes: &'a HashMap<PathBuf, DiagnosticFileObservation>,
@@ -668,10 +670,23 @@ pub(super) fn track_overlay(
     }
 }
 
-#[derive(Default)]
 pub(super) struct RequestDeclarations {
-    entries: HashMap<PathBuf, Rc<PreparedDeclarations>>,
-    bytes: usize,
+    entries: Lru<PathBuf, Rc<PreparedDeclarations>>,
+    // The immediate caller may need to borrow from a result above the byte
+    // limit. Keep it through that lookup without evicting the warm entries.
+    oversized: Option<(PathBuf, Rc<PreparedDeclarations>)>,
+}
+
+const REQUEST_DECLARATION_ENTRIES: usize = 256;
+const REQUEST_DECLARATION_BYTES: usize = 16 * 1024 * 1024;
+
+impl Default for RequestDeclarations {
+    fn default() -> Self {
+        Self {
+            entries: Lru::new(REQUEST_DECLARATION_ENTRIES, REQUEST_DECLARATION_BYTES),
+            oversized: None,
+        }
+    }
 }
 
 /// Cache the directory listing once a diagnostic actually scans siblings.
@@ -723,23 +738,35 @@ impl DiagnosticObservations {
 }
 
 impl RequestDeclarations {
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
+    fn peek(&self, key: &Path) -> Option<&Rc<PreparedDeclarations>> {
+        self.oversized
+            .as_ref()
+            .filter(|(path, _)| path == key)
+            .map(|(_, source)| source)
+            .or_else(|| self.entries.peek(key))
+    }
+
+    fn get(&mut self, key: &Path) -> Option<&Rc<PreparedDeclarations>> {
+        self.oversized
+            .as_ref()
+            .filter(|(path, _)| path == key)
+            .map(|(_, source)| source)
+            .or_else(|| self.entries.get(key))
+    }
+
+    fn loaded(&self, key: &Path) -> &PreparedDeclarations {
+        self.peek(key).expect("request declaration was loaded")
     }
 
     fn insert(&mut self, key: PathBuf, source: Rc<PreparedDeclarations>) {
-        const ENTRIES: usize = 256;
-        const BYTES: usize = 16 * 1024 * 1024;
         let weight = declaration_weight(&source);
-        if let Some(previous) = self.entries.remove(&key) {
-            self.bytes -= declaration_weight(&previous);
+        self.oversized = None;
+        if weight > REQUEST_DECLARATION_BYTES {
+            self.entries.remove(&key);
+            self.oversized = Some((key, source));
+        } else {
+            self.entries.insert_untracked(key, source, weight);
         }
-        if self.entries.len() >= ENTRIES || self.bytes.saturating_add(weight) > BYTES {
-            self.clear();
-        }
-        self.bytes = self.bytes.saturating_add(weight);
-        self.entries.insert(key, source);
     }
 }
 
@@ -1130,7 +1157,7 @@ impl<'a> IndexReader<'a> {
         }
         match self.ensure_declarations(path, &key) {
             Ok(()) => Ok(Some(Arc::clone(
-                &self.request_declarations.entries[&key].declarations,
+                &self.request_declarations.loaded(&key).declarations,
             ))),
             Err(error) if missing_source(&error) => Ok(None),
             Err(error) => Err(error),
@@ -1200,7 +1227,7 @@ impl<'a> IndexReader<'a> {
     }
 
     pub(super) fn verified_declaration_text(&self, key: &Path) -> Option<CachedNavigationText> {
-        let prepared = self.request_declarations.entries.get(key)?;
+        let prepared = self.request_declarations.peek(key)?;
         let text = prepared.text.as_ref()?;
         self.shared_disk
             .validates_read(key, text)
@@ -1208,7 +1235,7 @@ impl<'a> IndexReader<'a> {
     }
 
     pub(super) fn declaration_ticket(&self, key: &Path) -> Option<&FileReadTicket> {
-        self.request_declarations.entries.get(key)?.ticket.as_ref()
+        self.request_declarations.peek(key)?.ticket.as_ref()
     }
 
     pub(super) fn completion_revision(&self, path: &Path) -> Option<SourceRev> {
@@ -1238,7 +1265,7 @@ impl<'a> IndexReader<'a> {
             Err(error) if missing_source(&error) => return Ok(None),
             Err(error) => return Err(error),
         }
-        let text = match &self.request_declarations.entries[&key].text {
+        let text = match &self.request_declarations.loaded(&key).text {
             Some(text) => text.clone(),
             None => self.completion_text(path, &key, false, false)?,
         };
@@ -1390,9 +1417,22 @@ impl<'a> IndexReader<'a> {
         if let Some(Some(index)) = self.package_indexes.get(&package.id) {
             return Ok(Some(index.clone()));
         }
+        if let Some(index) = self.validated_package_index(package)? {
+            self.package_indexes
+                .insert(package.id.clone(), Some(index.clone()));
+            return Ok(Some(index));
+        }
         let view = self.live_package_key(package).and_then(|key| {
             match self.shared_disk.package_view_start(&key) {
-                PackageViewStart::Vacant(epoch) => Some((key, epoch)),
+                PackageViewStart::Vacant(epoch)
+                    if self
+                        .package_view
+                        .as_ref()?
+                        .captured_epoch
+                        .is_none_or(|captured| captured == epoch) =>
+                {
+                    Some((key, epoch))
+                }
                 _ => None,
             }
         });
@@ -1409,16 +1449,17 @@ impl<'a> IndexReader<'a> {
             true,
             self.cancelled.unwrap_or(&UNCANCELLED),
         )?;
-        if let Some(((key, epoch), files)) = view.zip(files.view_files)
+        if let Some(((key, epoch), view_files)) = view.zip(files.view_files)
             && let Some(index) = &index
         {
             self.shared_disk.publish_package_view(
                 epoch,
                 key,
                 package.directory_and_name().0.to_owned(),
-                files.into(),
+                view_files.into(),
                 index.clone(),
-                self.persistent_package_key(package),
+                self.persistent_package_key(package)
+                    .filter(|_| index.current_type_sites(&files.files)),
             );
         }
         self.package_indexes
@@ -1490,33 +1531,35 @@ impl<'a> IndexReader<'a> {
                 let Some(key) = self.live_package_key(package) else {
                     return Ok(PackageLookupFiles::All(self.files(package)));
                 };
-                if let Some(index) = self.shared_disk.live_package_index(&key, Some(memo)) {
-                    record(self.navigation, |counts| counts.package_index_hits += 1);
-                    return Ok(PackageLookupFiles::Indexed(index));
+                let completed_batch = memo.has_completed_declaration_batch();
+                if !memo.ordered_package_scans.borrow().contains(&key) {
+                    if let Some(index) = self.shared_disk.live_package_index(&key, Some(memo)) {
+                        record(self.navigation, |counts| counts.package_index_hits += 1);
+                        return Ok(PackageLookupFiles::Indexed(index));
+                    }
+                    if !completed_batch
+                        && let Some(locator) = self.persistent_package_key(package)
+                        && let Some(index) = self.shared_disk.try_persistent_package_view(
+                            &key,
+                            locator,
+                            package.directory_and_name().0,
+                            &package.files,
+                            memo,
+                            lookup,
+                            self.prefetch_builtin_type
+                                .then_some(self.workspace)
+                                .and_then(Workspace::known_builtin_source)
+                                .and_then(Result::ok),
+                        )?
+                    {
+                        record(self.navigation, |counts| counts.package_index_hits += 1);
+                        return Ok(PackageLookupFiles::Indexed(index));
+                    }
                 }
-                if !memo.has_completed_declaration_batch()
-                    && let Some(locator) = self.persistent_package_key(package)
-                    && let Some(index) = self.shared_disk.try_persistent_package_view(
-                        &key,
-                        locator,
-                        package.directory_and_name().0,
-                        &package.files,
-                        memo,
-                        lookup,
-                        self.prefetch_builtin_type
-                            .then_some(self.workspace)
-                            .and_then(Workspace::known_builtin_source)
-                            .and_then(Result::ok),
-                    )?
-                {
-                    record(self.navigation, |counts| counts.package_index_hits += 1);
-                    return Ok(PackageLookupFiles::Indexed(index));
-                }
-                if memo.has_completed_declaration_batch()
-                    && !self.package_indexes.contains_key(&package.id)
-                {
-                    // The ordered scan can provide its result while the
-                    // reusable index is built for following requests.
+                if completed_batch && !self.package_indexes.contains_key(&package.id) {
+                    // Keep the ordered scan's dependencies through replays.
+                    // Publish the reusable index for following requests.
+                    memo.ordered_package_scans.borrow_mut().insert(key);
                     let _ = self.publish_ready_package_index(package);
                     self.package_indexes.insert(package.id.clone(), None);
                 }
@@ -1593,19 +1636,18 @@ impl<'a> IndexReader<'a> {
         if let Some(cached) = self.package_indexes.get(&package.id) {
             return Ok(cached.clone());
         }
+        if let Some(index) = self.validated_package_index(package)? {
+            self.package_indexes
+                .insert(package.id.clone(), Some(index.clone()));
+            return Ok(Some(index));
+        }
 
-        // Diagnostic workers use a captured workspace without a live view
-        // generation. Check the exact declarations for this snapshot instead.
-        let verify_view = self.diagnostic_observations.is_none();
-        let cached = if verify_view {
-            self.live_package_key(package)
-                .is_some_and(|key| self.shared_disk.live_package_index(&key, None).is_some())
-        } else {
-            self.shared_disk.has_package_index(&package.id)
-        };
+        // Without a matching view, validate the exact cached declarations.
+        let cached = self.diagnostic_observations.is_some()
+            && self.shared_disk.has_package_index(&package.id);
         let index = if cached
             && let Some(files) =
-                self.package_index_files(package, PackageIndexRead::ValidateCached, verify_view)?
+                self.package_index_files(package, PackageIndexRead::ValidateCached, false)?
         {
             let key = PackageDeclKey::new(self.workspace, package, &files.files, files.revisions);
             self.shared_disk.package_index(
@@ -1620,6 +1662,79 @@ impl<'a> IndexReader<'a> {
         };
         self.package_indexes
             .insert(package.id.clone(), index.clone());
+        Ok(index)
+    }
+
+    fn validated_package_index(
+        &mut self,
+        package: &Package,
+    ) -> Result<Option<Arc<PackageDeclIndex>>> {
+        let Some(key) = self.live_package_key(package) else {
+            return Ok(None);
+        };
+        let paths = self.files(package);
+        let view = self.package_view.as_ref().expect("live view inputs");
+        #[cfg(test)]
+        let diagnostics = self.diagnostic_observations.is_some();
+        let mut fallback_observations = DiagnosticObservations::default();
+        let observations = self
+            .diagnostic_observations
+            .as_mut()
+            .unwrap_or(&mut fallback_observations);
+        let generation = self.shared_disk.generation();
+        let batch = paths.len() >= 8;
+        let index = self
+            .shared_disk
+            .validated_package_index(&key, |selected, proof| {
+                selected == paths.as_ref()
+                    && selected.len() == proof.len()
+                    && selected.iter().zip(proof).all(|(path, file)| {
+                        if check_optional_cancelled(self.cancelled).is_err() {
+                            return false;
+                        }
+                        let overlay = self.documents.get(&file.key).and_then(|source| {
+                            source
+                                .document_version
+                                .map(|_| (source.open_generation, source.declaration_revision))
+                        });
+                        if overlay != file.overlay
+                            || self
+                                .pending_documents
+                                .is_some_and(|pending| pending.contains_key(&file.key))
+                        {
+                            return false;
+                        }
+                        let expected = self
+                            .workspace
+                            .verified_selection_stamp(&file.key, view.disk_changes.get(&file.key));
+                        let mut observe = || {
+                            observations
+                                .observe(path, generation, batch)
+                                .map(|(observation, _)| observation)
+                                .or_else(|| FileObservation::read(path).ok())
+                        };
+                        if let Some((disk, _)) = file.disk {
+                            return expected == Some(disk.stamp) && observe() == Some(disk);
+                        }
+                        overlay.is_some()
+                            && (self.workspace.package_of_file(&file.key).is_none()
+                                || expected.is_some_and(|stamp| {
+                                    view.selections
+                                        .get(&file.key)
+                                        .is_some_and(|disk| disk.stamp == stamp)
+                                        && observe().is_some_and(|disk| disk.stamp == stamp)
+                                }))
+                    })
+            });
+        check_optional_cancelled(self.cancelled)?;
+        let index = index.filter(|_| generation == self.shared_disk.generation());
+        #[cfg(test)]
+        if diagnostics && let Some(index) = &index {
+            package_index::observe_snapshot_index(
+                index,
+                observations.directories.enumerated_directories(),
+            );
+        }
         Ok(index)
     }
 
@@ -1769,8 +1884,8 @@ impl<'a> IndexReader<'a> {
                         Err(error) if missing_source(&error) => return Ok(None),
                         Err(error) => return Err(error),
                     }
-                    self.request_declarations.entries[key].as_ref().clone()
-                } else if let Some(prepared) = self.request_declarations.entries.get(key) {
+                    self.request_declarations.loaded(key).clone()
+                } else if let Some(prepared) = self.request_declarations.get(key) {
                     prepared.as_ref().clone()
                 } else {
                     let cached = if matches!(read, PackageIndexRead::Ready) {
@@ -1792,11 +1907,11 @@ impl<'a> IndexReader<'a> {
                 )
             };
         let content = if let Some(summary) = &declarations.summary {
-            DeclarationIdentity::Summary(summary.clone())
+            DeclarationIdentity::Summary(summary.digest())
+        } else if let Some(digest) = ticket.as_ref().and_then(FileReadTicket::source_sha256) {
+            DeclarationIdentity::Source(digest)
         } else if let Some(text) = text {
-            DeclarationIdentity::Exact(fingerprint, text)
-        } else if let Some(sha256) = ticket.as_ref().and_then(FileReadTicket::source_sha256) {
-            DeclarationIdentity::Persistent(sha256)
+            DeclarationIdentity::Source(declarations.source_digest(&text))
         } else {
             return Ok(None);
         };
@@ -1826,7 +1941,7 @@ impl<'a> IndexReader<'a> {
             && self.reference_dependencies.is_none()
             && self.owned_reference.is_none()
             && !self.use_captured_disk
-            && !self.request_declarations.entries.contains_key(&key)
+            && self.request_declarations.peek(&key).is_none()
         {
             check_optional_cancelled(self.cancelled)?;
             let reader = BatchReader {
@@ -1841,7 +1956,7 @@ impl<'a> IndexReader<'a> {
                 });
                 self.request_declarations
                     .insert(key.clone(), Rc::new(prepared));
-                return Ok(&self.request_declarations.entries[&key].declarations.index);
+                return Ok(&self.request_declarations.loaded(&key).declarations.index);
             }
         }
         self.file_index_at(file, &key)
@@ -1873,7 +1988,7 @@ impl<'a> IndexReader<'a> {
             return Ok(self.owned_reference.as_ref().unwrap().1.declarations());
         }
         self.ensure_declarations(file, key)?;
-        Ok(&self.request_declarations.entries[key].declarations.index)
+        Ok(&self.request_declarations.loaded(key).declarations.index)
     }
 
     pub(super) fn trace(&self) -> Option<&Trace> {
@@ -1894,8 +2009,7 @@ impl<'a> IndexReader<'a> {
             .map(ContentIdentity::Buffer)
             .or_else(|| {
                 self.request_declarations
-                    .entries
-                    .get(key)
+                    .peek(key)
                     .map(|index| ContentIdentity::Disk(index.fingerprint))
             })
             .or_else(|| {
@@ -2026,9 +2140,7 @@ impl<'a> IndexReader<'a> {
     ) -> Result<Option<&FileIndex>> {
         let key = path_key(file);
         self.check_pending_overlay(&key)?;
-        if self.overlay_or_owned(&key).is_some()
-            || self.request_declarations.entries.contains_key(&key)
-        {
+        if self.overlay_or_owned(&key).is_some() || self.request_declarations.peek(&key).is_some() {
             return self.file_index_at(file, &key).map(Some);
         }
         if let Some(prepared) = self.cached_declaration_source(file, &key) {
@@ -2131,9 +2243,7 @@ impl<'a> IndexReader<'a> {
         spelling: &str,
         dependencies: &ReferenceDependencies<'_>,
     ) -> Result<ReferenceInput> {
-        if self.overlay_or_owned(key).is_some()
-            || self.request_declarations.entries.contains_key(key)
-        {
+        if self.overlay_or_owned(key).is_some() || self.request_declarations.peek(key).is_some() {
             return Ok(ReferenceInput::Indexed);
         }
         let Some(text) = dependencies
@@ -2224,13 +2334,76 @@ pub(super) fn missing_source(error: &anyhow::Error) -> bool {
 }
 
 impl IndexReader<'_> {
+    pub(super) fn presentation_source(
+        &mut self,
+        path: &Path,
+    ) -> Result<Option<Arc<SharedPresentation>>> {
+        let key = path_key(path);
+        self.check_pending_overlay(&key)?;
+        let syntax = self.documents.get(&key).or_else(|| {
+            let (origin, source) = self.owned_reference.as_ref()?;
+            (*origin == key).then_some(source.as_ref())
+        });
+        if let Some(source) = syntax {
+            return match self.foreground {
+                Some(memo) => self
+                    .shared_disk
+                    .source_presentation_foreground(source, memo),
+                None => self
+                    .shared_disk
+                    .source_presentation(source, self.parser, self.cancelled),
+            }
+            .map(Some);
+        }
+
+        match self.ensure_declarations(path, &key) {
+            Ok(()) => {}
+            Err(error) if missing_source(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let prepared = self.request_declarations.loaded(&key);
+        let text = match (prepared.text.clone(), self.foreground) {
+            (Some(text), _) => text,
+            (None, Some(memo)) => self
+                .shared_disk
+                .read_foreground(path, memo, self.navigation)?,
+            (None, None) => self
+                .shared_disk
+                .read(path, self.cancelled, self.navigation)?,
+        };
+        let expected = prepared
+            .ticket
+            .as_ref()
+            .map(FileReadTicket::source_revision);
+        if text
+            .read_ticket
+            .as_ref()
+            .map(FileReadTicket::source_revision)
+            != expected
+        {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Go source changed").into());
+        }
+        if let Some(memo) = self.foreground {
+            return self
+                .shared_disk
+                .presentation_foreground(path, &text, memo)
+                .map(Some);
+        }
+        let display =
+            self.shared_disk
+                .presentation_snapshot(self.parser, path, &text, self.cancelled)?;
+        if !text.is_captured() && !self.shared_disk.validates_read(path, &text) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Go source changed").into());
+        }
+        Ok(Some(display))
+    }
+
     fn captured_implementation_text(&self, key: &Path) -> Option<NavigationText> {
         if !self.use_captured_disk {
             return None;
         }
         self.request_declarations
-            .entries
-            .get(key)
+            .peek(key)
             .and_then(|source| source.text.clone())
             .or_else(|| {
                 self.navigation_texts
@@ -2288,9 +2461,9 @@ impl IndexReader<'_> {
         if let Some(cancelled) = self.cancelled {
             check_cancelled(cancelled)?;
         }
-        let pinned = self.request_declarations.entries.contains_key(key);
-        record(self.navigation, |counts| counts.declaration_access(pinned));
-        if pinned {
+        let cached = self.request_declarations.get(key).is_some();
+        record(self.navigation, |counts| counts.declaration_access(cached));
+        if cached {
             return Ok(());
         }
         if let Some(observations) = &mut self.diagnostic_observations {
@@ -2333,7 +2506,6 @@ impl IndexReader<'_> {
                     )
                 })
             {
-                self.request_declarations.clear();
                 self.request_declarations.insert(key.to_owned(), saved);
                 return Ok(());
             }
@@ -2395,7 +2567,6 @@ impl IndexReader<'_> {
         }
         let prepared = Rc::new(prepared);
         if let Some(request) = &mut self.completion {
-            self.request_declarations.clear();
             request.store(
                 key.clone(),
                 CompletionSource::Declarations(Rc::clone(&prepared)),
@@ -2410,7 +2581,7 @@ impl IndexReader<'_> {
         if let Some(source) = self.documents.get(&key) {
             return Ok(Some(source.declarations()));
         }
-        if !self.request_declarations.entries.contains_key(&key) {
+        if self.request_declarations.get(&key).is_none() {
             let text = match self.captured_implementation_text(&key) {
                 Some(text) => text.text,
                 None => self.navigation_text(file, &key)?.0,
@@ -2421,7 +2592,7 @@ impl IndexReader<'_> {
             self.ensure_declarations(file, &key)?;
         }
         Ok(Some(
-            &self.request_declarations.entries[&key].declarations.index,
+            &self.request_declarations.loaded(&key).declarations.index,
         ))
     }
 }
@@ -2549,6 +2720,89 @@ mod tests {
             assert!(names.declaration(name).is_some(), "missing {name}");
         }
         assert!(names.declaration("fourth").is_some());
+    }
+
+    fn request_fixture() -> Arc<SharedDeclarations> {
+        let mut engine = Engine::new(PathBuf::new());
+        let source = Source::parse(
+            &mut engine.state.parser,
+            PathBuf::from("fixture.go"),
+            "package sample\nvar Value int\n".into(),
+            None,
+        )
+        .unwrap();
+        IndexedSource::new(source, None)
+            .shared_declarations(&UNCANCELLED)
+            .unwrap()
+    }
+
+    fn request_entry(
+        path: &Path,
+        declarations: &Arc<SharedDeclarations>,
+        text_capacity: usize,
+    ) -> Rc<PreparedDeclarations> {
+        Rc::new(PreparedDeclarations::from_text(
+            path,
+            Arc::clone(declarations),
+            NavigationText {
+                text: Arc::new(String::with_capacity(text_capacity)),
+                stamp: None,
+                read_ticket: None,
+            },
+            0,
+        ))
+    }
+
+    #[test]
+    fn request_declarations_evict_the_least_recent_entry_at_the_count_limit() {
+        let declarations = request_fixture();
+        let mut cache = RequestDeclarations::default();
+        let keys: Vec<_> = (0..=REQUEST_DECLARATION_ENTRIES)
+            .map(|index| PathBuf::from(format!("{index}.go")))
+            .collect();
+        for key in &keys[..REQUEST_DECLARATION_ENTRIES] {
+            cache.insert(key.clone(), request_entry(key, &declarations, 0));
+        }
+        assert!(cache.get(&keys[0]).is_some());
+
+        let key = &keys[REQUEST_DECLARATION_ENTRIES];
+        cache.insert(key.clone(), request_entry(key, &declarations, 0));
+
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(cache.peek(key).is_some(), index != 1, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn request_declarations_keep_warm_entries_when_bytes_or_an_oversized_file_arrive() {
+        let declarations = request_fixture();
+        let mut cache = RequestDeclarations::default();
+        let text_capacity = REQUEST_DECLARATION_BYTES / 4 - declarations.cache_weight();
+        let keys = ["one.go", "two.go", "three.go", "four.go", "five.go"].map(PathBuf::from);
+        for key in &keys[..4] {
+            cache.insert(
+                key.clone(),
+                request_entry(key, &declarations, text_capacity),
+            );
+            assert!(cache.peek(key).is_some());
+        }
+        assert!(cache.get(&keys[0]).is_some());
+
+        let key = PathBuf::from("oversized.go");
+        let oversized = request_entry(&key, &declarations, REQUEST_DECLARATION_BYTES);
+        cache.insert(key.clone(), Rc::clone(&oversized));
+        assert!(Rc::ptr_eq(cache.peek(&key).unwrap(), &oversized));
+        assert!(keys[..4].iter().all(|key| cache.peek(key).is_some()));
+
+        let last = &keys[4];
+        cache.insert(
+            last.clone(),
+            request_entry(last, &declarations, text_capacity),
+        );
+        assert!(cache.peek(&key).is_none());
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(cache.peek(key).is_some(), index != 1, "{key:?}");
+        }
     }
 
     #[test]

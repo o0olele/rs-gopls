@@ -6,12 +6,14 @@ use crate::telemetry;
 static NEXT_FLIGHT: AtomicU64 = AtomicU64::new(1);
 
 pub(super) use telemetry::DiskArtifact as Artifact;
+pub(super) use telemetry::{CacheKind, FlightPhase, Removal, WaitOutcome};
 
 #[derive(Clone, Copy)]
 pub(super) struct FlightTrace {
     id: u64,
     artifact: Artifact,
     operation: Operation,
+    started: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -35,62 +37,95 @@ impl FlightTrace {
             id: NEXT_FLIGHT.fetch_add(1, Ordering::Relaxed),
             artifact,
             operation,
+            started: telemetry::cache_summary().map(|_| Instant::now()),
         })
+    }
+
+    pub(super) fn id(self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn completed(self) {
+        if let Some((started, summary)) = self.started.zip(telemetry::cache_summary()) {
+            summary.completed(
+                self.id,
+                self.artifact,
+                self.operation.name(),
+                started.elapsed(),
+            );
+        }
     }
 
     pub(super) fn phase(
         self,
-        phase: &'static str,
+        phase: FlightPhase,
         duration_ms: f64,
         parse_mode: Option<&'static str>,
     ) {
-        telemetry::event!("shared_disk_flight", {
-            "flight_id": self.id, "artifact": self.artifact.name(), "phase": phase,
-            "operation": self.operation.name(),
-            "duration_ms": duration_ms, "parse_mode": parse_mode,
-        });
+        if let Some(summary) = telemetry::cache_summary() {
+            summary.phase(self.artifact, phase);
+        } else if telemetry::verbose() {
+            telemetry::event!("shared_disk_flight", {
+                "flight_id": self.id, "artifact": self.artifact.name(), "phase": phase.name(),
+                "operation": self.operation.name(),
+                "duration_ms": duration_ms, "parse_mode": parse_mode,
+            });
+        }
     }
 
     pub(super) fn handoff(self, producer: Self) {
-        telemetry::event!("shared_disk_flight", {
-            "flight_id": self.id, "artifact": self.artifact.name(), "phase": "handoff",
-            "operation": self.operation.name(),
-            "producer_flight_id": producer.id,
-        });
+        if let Some(summary) = telemetry::cache_summary() {
+            summary.phase(self.artifact, FlightPhase::Handoff);
+        } else if telemetry::verbose() {
+            telemetry::event!("shared_disk_flight", {
+                "flight_id": self.id, "artifact": self.artifact.name(), "phase": "handoff",
+                "operation": self.operation.name(),
+                "producer_flight_id": producer.id,
+            });
+        }
     }
 
-    pub(super) fn wait(self, start: Instant, outcome: &'static str) {
-        telemetry::event!("shared_disk_wait", {
-            "flight_id": self.id, "artifact": self.artifact.name(),
-            "operation": self.operation.name(),
-            "wait_ms": telemetry::elapsed(start), "outcome": outcome,
-        });
+    pub(super) fn wait(self, start: Option<Instant>, outcome: WaitOutcome) {
+        if let Some(summary) = telemetry::cache_summary() {
+            summary.wait(self.artifact, outcome);
+        } else if let Some(start) = start {
+            telemetry::event!("shared_disk_wait", {
+                "flight_id": self.id, "artifact": self.artifact.name(),
+                "operation": self.operation.name(),
+                "wait_ms": telemetry::elapsed(start), "outcome": outcome.name(),
+            });
+        }
     }
 
     pub(super) fn report_stats(self, stats: telemetry::SharedDiskStats) {
+        if !telemetry::verbose() || stats == telemetry::SharedDiskStats::default() {
+            return;
+        }
         let mut fields = serde_json::json!({
             "flight_id": self.id, "artifact": self.artifact.name(),
             "operation": self.operation.name(), "phase": "cache_stats",
         });
         stats.add_fields(&mut fields);
-        if fields.get("shared_disk").is_some() {
-            telemetry::emit("shared_disk_flight", fields);
-        }
+        telemetry::emit("shared_disk_flight", fields);
     }
 }
 
 pub(super) fn measure<T>(
     trace: Option<FlightTrace>,
-    phase: &'static str,
+    phase: FlightPhase,
     parse_mode: Option<&'static str>,
     run: impl FnOnce() -> T,
 ) -> T {
-    let start = trace.map(|_| Instant::now());
+    let start = trace.and_then(|_| verbose_now());
     let result = run();
-    if let Some((trace, start)) = trace.zip(start) {
-        trace.phase(phase, telemetry::elapsed(start), parse_mode);
+    if let Some(trace) = trace {
+        trace.phase(phase, start.map_or(0.0, telemetry::elapsed), parse_mode);
     }
     result
+}
+
+pub(super) fn verbose_now() -> Option<Instant> {
+    telemetry::verbose().then(Instant::now)
 }
 
 pub(super) fn lookup(
@@ -99,7 +134,9 @@ pub(super) fn lookup(
     trace: Option<FlightTrace>,
 ) {
     telemetry::disk_lookup(artifact, outcome);
-    if let Some(trace) = trace {
+    if let Some(trace) = trace
+        && telemetry::verbose()
+    {
         telemetry::event!("shared_disk_lookup", {
             "artifact": artifact.name(),
             "outcome": match outcome {
@@ -113,45 +150,50 @@ pub(super) fn lookup(
     }
 }
 
-#[derive(Clone, Copy)]
-#[repr(usize)]
-pub(super) enum Removal {
-    Entries,
-    Bytes,
-    Both,
-    OversizedReject,
-    Replacement,
-    Watcher,
-    Modified,
-    Closed,
-    Missing,
-    Validation,
-    Recovery,
-}
-
 impl Removal {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Entries => "entries",
-            Self::Bytes => "bytes",
-            Self::Both => "both",
-            Self::OversizedReject => "oversized_reject",
-            Self::Replacement => "replacement",
-            Self::Watcher => "watcher",
-            Self::Modified => "modified",
-            Self::Closed => "closed",
-            Self::Missing => "missing",
-            Self::Validation => "validation",
-            Self::Recovery => "recovery",
+    pub(super) fn report(self, cache: CacheKind, count: usize) {
+        if count == 0 {
+            return;
         }
-    }
-
-    pub(super) fn report(self, cache: &'static str, count: usize) {
-        if count > 0 {
+        if let Some(summary) = telemetry::cache_summary() {
+            summary.removal(cache, self, count);
+        } else if telemetry::verbose() {
             telemetry::event!("shared_disk_lru", {
-                "cache": cache, "reason": self.name(), "count": count,
+                "cache": cache.name(), "reason": self.name(), "count": count,
             });
         }
+    }
+}
+
+pub(super) fn oversized_package(
+    cache: CacheKind,
+    id: &str,
+    file_count: usize,
+    index_bytes: usize,
+    proof_bytes: usize,
+) {
+    if let Some(summary) = telemetry::cache_summary() {
+        let largest = if index_bytes >= proof_bytes {
+            ("index_bytes", index_bytes)
+        } else {
+            ("key_or_proof_bytes", proof_bytes)
+        };
+        summary.reject(telemetry::Rejection {
+            cache,
+            object: telemetry::text_key(id),
+            weight: index_bytes + proof_bytes,
+            limit: super::PACKAGE_INDEX_ITEM_BYTES,
+            size: telemetry::RejectionSize::FileCount(file_count),
+            largest,
+            flight_id: None,
+        });
+    } else if telemetry::verbose() {
+        telemetry::event!("shared_disk_lru", {
+            "cache": cache.name(), "reason": Removal::OversizedReject.name(), "count": 1,
+            "package": telemetry::hash(id), "file_count": file_count,
+            "weight_bytes": index_bytes + proof_bytes, "limit_bytes": super::PACKAGE_INDEX_ITEM_BYTES,
+            "index_bytes": index_bytes, "key_or_proof_bytes": proof_bytes,
+        });
     }
 }
 
@@ -168,7 +210,7 @@ impl<V> Retired<V> {
         }
     }
 
-    pub(super) fn report(self, cache: &'static str) {
+    pub(super) fn report(self, cache: CacheKind) {
         if telemetry::enabled() {
             let reasons = [
                 Removal::Entries,

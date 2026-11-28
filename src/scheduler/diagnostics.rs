@@ -20,8 +20,9 @@ use serde_json::{Value, json};
 
 use crate::protocol::{internal_error, send_response, serialize_query};
 use crate::semantic::diagnostics::{
-    ContextCompleteness, DiagnosticInput, DiagnosticProvenance, DiagnosticReport,
-    DiagnosticSnapshotKey, DiagnosticStage, DiagnosticsPreparation, Stages,
+    ContextCompleteness, DiagnosticInput, DiagnosticKeyStatus, DiagnosticProvenance,
+    DiagnosticReport, DiagnosticSnapshotKey, DiagnosticStage, DiagnosticsPreparation,
+    PreviewUnavailable, Stages,
 };
 use crate::semantic::{DiagnosticIo, Engine};
 use crate::workspace::{WorkspaceLoad, path_key};
@@ -41,6 +42,8 @@ const LARGE_DOCUMENT_BYTES: usize = 512 * 1024;
 const DIAGNOSTICS_CHANGED: &str = "the document or package changed during diagnostics";
 const CANCELLED: &str = "the client cancelled the request";
 const CONTEXT_UNAVAILABLE: &str = "Go package context is unavailable for complete diagnostics";
+const MAX_DEPENDENCY_REQUEUES: u8 = 16;
+const DEPENDENCY_RETRY_LIMIT: &str = "Go package inputs kept changing during diagnostics";
 
 pub(crate) enum Consumer {
     Pull {
@@ -201,6 +204,25 @@ enum PendingInput {
 struct Subscriber {
     consumer: Consumer,
     priority: Option<Priority>,
+    dependency_requeues: u8,
+}
+
+impl Subscriber {
+    fn takes_preview(&self, mode: Mode, partial: bool) -> bool {
+        self.dependency_requeues == 0 && self.consumer.takes_preview(mode, partial)
+    }
+}
+
+struct PullContinuation {
+    preview_key: DiagnosticSnapshotKey,
+    preview_id: String,
+    dependency_requeues: u8,
+}
+
+impl PullContinuation {
+    fn matches(&self, report: &DiagnosticReport) -> bool {
+        self.preview_key == report.snapshot && self.preview_id == report.result_id
+    }
 }
 
 struct Job {
@@ -210,22 +232,26 @@ struct Job {
     stage: DiagnosticStage,
     attempted_preview: bool,
     preview: Option<Preview>,
-    continue_pull: bool,
+    continue_pull: Option<PullContinuation>,
     waiting_for_graph: bool,
+    waiting_for_dependencies: bool,
     large: bool,
     order: u64,
     run: u64,
     queue: Option<QueueTimes>,
     last_attempt: Option<DiagnosticProvenance>,
+    preemption_protected: bool,
 }
 
 impl Job {
     fn runnable(&self) -> bool {
-        self.running.is_none() && (!self.waiting_for_graph || self.stage == DiagnosticStage::Stage1)
+        self.running.is_none()
+            && !self.waiting_for_dependencies
+            && (!self.waiting_for_graph || self.stage == DiagnosticStage::Stage1)
     }
 
     fn needs_work(&self) -> bool {
-        self.continue_pull || !self.subscribers.is_empty()
+        self.continue_pull.is_some() || !self.subscribers.is_empty()
     }
 
     fn foreground(&self) -> Option<Priority> {
@@ -237,6 +263,17 @@ impl Job {
             .iter()
             .filter(|sub| sub.consumer.id().is_some())
             .filter_map(|sub| sub.priority.map(|priority| priority.request_order))
+            .max()
+    }
+
+    fn active_stage2_pull(&self, key: &DiagnosticSnapshotKey) -> Option<Priority> {
+        if self.stage != DiagnosticStage::Stage2 || key.version.is_none() {
+            return None;
+        }
+        self.subscribers
+            .iter()
+            .filter(|sub| matches!(sub.consumer, Consumer::Pull { .. }))
+            .filter_map(|sub| sub.priority)
             .max()
     }
 
@@ -275,6 +312,12 @@ impl Preview {
     fn log_disposition(self, delivery: &'static str, reason: &'static str) {
         if let Some(fields) = self.fields {
             log_disposition(fields, delivery, reason);
+        }
+    }
+
+    fn log_unavailable(self, reason: PreviewUnavailable) {
+        if let Some(fields) = self.fields {
+            log_preview_disposition(fields, "preview_unavailable", reason);
         }
     }
 }
@@ -316,6 +359,7 @@ enum QueueRank {
     Background(Reverse<u64>),
     Interaction(u64, Reverse<u64>),
     BackgroundTurn(Reverse<u64>),
+    Handoff,
     Preview(Option<Priority>, Reverse<u64>),
 }
 
@@ -342,8 +386,11 @@ struct Running {
     cancel_requested_at: Option<Arc<Mutex<Option<Instant>>>>,
 }
 
-impl Drop for Running {
-    fn drop(&mut self) {
+impl Running {
+    fn request_cancel(&self) {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(requested) = &self.cancel_requested_at {
             let mut requested = requested.lock().unwrap();
             *requested = Some(Instant::now());
@@ -351,6 +398,12 @@ impl Drop for Running {
         } else {
             self.cancelled.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.request_cancel();
     }
 }
 
@@ -374,6 +427,7 @@ impl Lane {
         Self::Large,
     ];
     const STAGE2: [Self; 2] = [Self::Background, Self::Background2];
+    const STAGE2_WORKERS: [Self; 3] = [Self::Background, Self::Background2, Self::Large];
 
     fn index(self) -> usize {
         self as usize
@@ -439,8 +493,14 @@ impl WorkTrace {
 // The slot stays occupied until its own ticket returns, even after the job
 // drops its Running handle and requests cancellation.
 struct Slot {
+    key: DiagnosticSnapshotKey,
     ticket: u64,
     cancelled: Arc<AtomicBool>,
+}
+
+enum Dispatch {
+    Start(Lane),
+    Preempt(Lane),
 }
 
 struct Work {
@@ -457,6 +517,7 @@ pub(crate) struct Completed {
     ticket: u64,
     lane: Lane,
     report: Result<Option<DiagnosticReport>>,
+    preview_reason: Option<PreviewUnavailable>,
     ready_at: Instant,
     attempt: Option<DiagnosticProvenance>,
     published_at: Option<Instant>,
@@ -521,7 +582,9 @@ impl Pool {
                             .map(|_| DiagnosticIo::start(&work.key.path_key));
                         let mut stages = timing.as_ref().map(|_| Stages::default());
                         let mut shared_disk = telemetry::SharedDiskStats::default();
+                        let mut preview_reason = None;
                         let mut report = if work.cancelled.load(Ordering::Relaxed) {
+                            preview_reason = Some(PreviewUnavailable::Cancelled);
                             Ok(None)
                         } else {
                             let context = work
@@ -534,6 +597,7 @@ impl Pool {
                                         work.stage,
                                         &work.cancelled,
                                         &mut stages,
+                                        &mut preview_reason,
                                     )
                                 });
                                 if context.is_some() {
@@ -584,6 +648,7 @@ impl Pool {
                                 ticket: work.ticket,
                                 lane,
                                 report,
+                                preview_reason,
                                 ready_at,
                                 attempt,
                                 published_at: attempt.and_then(|_| telemetry::now()),
@@ -642,11 +707,16 @@ pub(super) struct Diagnostics {
     slots: [Option<Slot>; Lane::ALL.len()],
     sequence: u64,
     stage2_interactive_streak: usize,
+    // Cancellation and the request's next compatible dispatch have separate
+    // lifetimes because the other Stage 2 worker can return first.
+    stage2_preempting: Option<u64>,
+    stage2_handoff: Option<DiagnosticSnapshotKey>,
     edits: HashMap<PathBuf, EditWindow>,
     last_pull: Option<Instant>,
     focus: Option<PathBuf>,
     delivered: HashMap<PathBuf, Delivery>,
     refresh: HashMap<PathBuf, RefreshMark>,
+    dependency_workspace: Option<WorkspaceLoad>,
 }
 
 impl Diagnostics {
@@ -660,6 +730,10 @@ impl Diagnostics {
 
     pub(super) fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    pub(super) fn take_dependency_workspace(&mut self) -> Option<WorkspaceLoad> {
+        self.dependency_workspace.take()
     }
 
     pub(super) fn note_edit(&mut self, path: &Path, now: Instant) {
@@ -690,8 +764,12 @@ impl Diagnostics {
         self.jobs
             .iter()
             .filter_map(|(key, job)| {
-                let runnable = (job.runnable() && self.free_lane(job, stage2_available).is_some())
-                    .then(|| self.edit_deadline(key, job.stage).unwrap_or(now));
+                let runnable = (job.runnable()
+                    && (self.free_lane(job, stage2_available).is_some()
+                        || (!stage2_available
+                            && job.active_stage2_pull(key).is_some()
+                            && self.preemption_victim(job).is_some())))
+                .then(|| self.edit_deadline(key, job.stage).unwrap_or(now));
                 runnable.into_iter().chain(job.preview_at()).min()
             })
             .min()
@@ -741,7 +819,7 @@ impl Diagnostics {
         let subscriber = self.subscriber(&path, consumer, now);
         let requested = self.submit_subscriber(engine, connection, path, subscriber, fallback)?;
         self.start_ready(engine, connection, now)?;
-        Ok(requested)
+        Ok(requested.or(self.take_dependency_workspace()))
     }
 
     fn submit_subscriber(
@@ -799,7 +877,11 @@ impl Diagnostics {
                 let preview =
                     !fallback && allow_partial && consumer.takes_preview(self.mode, key.partial);
                 if preview
-                    && self.jobs.get(&key).is_some_and(|job| job.continue_pull)
+                    && self.jobs.get(&key).is_some_and(|job| {
+                        job.continue_pull
+                            .as_ref()
+                            .is_some_and(|continuation| continuation.preview_key == key)
+                    })
                     && matches!(consumer, Consumer::Pull { .. })
                     && engine.diagnostic_report_for_key(&key).is_some()
                 {
@@ -821,6 +903,7 @@ impl Diagnostics {
                 };
                 if let Some(job) = self.jobs.get_mut(&key) {
                     job.subscribe(subscriber);
+                    job.waiting_for_dependencies = false;
                     if preview && !job.attempted_preview {
                         // A QuickFix can arrive first. Keep its consumer attached
                         // while running the newly requested preview independently.
@@ -845,8 +928,9 @@ impl Diagnostics {
                             stage,
                             attempted_preview: preview,
                             preview: None,
-                            continue_pull: false,
+                            continue_pull: None,
                             waiting_for_graph,
+                            waiting_for_dependencies: false,
                             large,
                             order: self.sequence,
                             run: self.sequence,
@@ -854,6 +938,7 @@ impl Diagnostics {
                                 waiting_for_graph && stage == DiagnosticStage::Stage2,
                             ),
                             last_attempt: None,
+                            preemption_protected: false,
                         },
                     );
                 }
@@ -870,7 +955,11 @@ impl Diagnostics {
 
     fn subscriber(&mut self, path: &Path, consumer: Consumer, now: Instant) -> Subscriber {
         let priority = self.priority(&path_key(path), &consumer, now);
-        Subscriber { consumer, priority }
+        Subscriber {
+            consumer,
+            priority,
+            dependency_requeues: 0,
+        }
     }
 
     fn priority(&mut self, path: &Path, consumer: &Consumer, now: Instant) -> Option<Priority> {
@@ -908,9 +997,8 @@ impl Diagnostics {
     }
 
     fn has_stage2_capacity(&self) -> bool {
-        Lane::STAGE2
+        Lane::STAGE2_WORKERS
             .into_iter()
-            .chain([Lane::Large])
             .filter(|lane| self.slots[lane.index()].is_some())
             .count()
             < Lane::STAGE2.len()
@@ -941,6 +1029,51 @@ impl Diagnostics {
         }
     }
 
+    fn preemption_victim(&self, requester: &Job) -> Option<Lane> {
+        if self.stage2_preempting.is_some() {
+            return None;
+        }
+        let mut oldest = None;
+        for lane in Lane::STAGE2_WORKERS {
+            let Some(slot) = &self.slots[lane.index()] else {
+                continue;
+            };
+            let job = self.jobs.get(&slot.key)?;
+            if job.continue_pull.is_none()
+                || !job.subscribers.is_empty()
+                || job
+                    .running
+                    .as_ref()
+                    .is_none_or(|run| run.ticket != slot.ticket)
+            {
+                return None;
+            }
+            // If the large worker is busy, releasing another physical lane
+            // would leave a large requester unable to use the shared slot.
+            let compatible = !requester.large
+                || lane == Lane::Large
+                || self.slots[Lane::Large.index()].is_none();
+            if compatible
+                && !job.preemption_protected
+                && oldest.is_none_or(|(_, order)| job.order < order)
+            {
+                oldest = Some((lane, job.order));
+            }
+        }
+        oldest.map(|(lane, _)| lane)
+    }
+
+    fn preempt_stage2(&mut self, key: DiagnosticSnapshotKey, lane: Lane) {
+        let slot = self.slots[lane.index()].as_ref().unwrap();
+        let job = self.jobs.get_mut(&slot.key).unwrap();
+        // Keep the next attempt protected even if the job is rekeyed while
+        // the cancelled worker still owns its slot.
+        job.preemption_protected = true;
+        job.running.as_ref().unwrap().request_cancel();
+        self.stage2_preempting = Some(slot.ticket);
+        self.stage2_handoff = Some(key);
+    }
+
     pub(super) fn advance(
         &mut self,
         engine: &mut Engine,
@@ -957,23 +1090,53 @@ impl Diagnostics {
         connection: &Connection,
         now: Instant,
     ) -> Result<()> {
-        while let Some((key, lane)) = self.next_job(now) {
-            if is_current(engine, &self.jobs[&key].path, &key) {
-                self.start(engine, connection, key, lane)?;
+        while let Some((key, dispatch)) = self.next_dispatch(now) {
+            let status = engine.diagnostic_key_status(&self.jobs[&key].path, &key);
+            if matches!(status, DiagnosticKeyStatus::Current) {
+                match dispatch {
+                    Dispatch::Start(lane) => {
+                        if self.stage2_handoff.as_ref() == Some(&key) {
+                            self.stage2_handoff = None;
+                        }
+                        self.start(engine, connection, key, lane)?;
+                    }
+                    Dispatch::Preempt(lane) => self.preempt_stage2(key, lane),
+                }
             } else {
-                let mut job = self.jobs.remove(&key).unwrap();
-                job.discard_preview("superseded", "content_modified");
-                fail_attempt(
-                    connection,
-                    job.subscribers,
-                    ErrorCode::ContentModified,
-                    DIAGNOSTICS_CHANGED,
-                    &key,
-                    job.last_attempt,
-                )?;
+                self.reconcile_job(engine, connection, &key, status, now)?;
             }
         }
+        if self.stage2_preempting.is_none() {
+            self.stage2_handoff = None;
+        }
         Ok(())
+    }
+
+    fn next_dispatch(&self, now: Instant) -> Option<(DiagnosticSnapshotKey, Dispatch)> {
+        if let Some((key, lane)) = self.next_job(now) {
+            return Some((key, Dispatch::Start(lane)));
+        }
+        if self.has_stage2_capacity() || self.stage2_preempting.is_some() {
+            return None;
+        }
+        self.jobs
+            .iter()
+            .filter_map(|(key, job)| {
+                if !job.runnable()
+                    || self
+                        .edit_deadline(key, job.stage)
+                        .is_some_and(|at| now < at)
+                {
+                    return None;
+                }
+                Some((
+                    key,
+                    job.active_stage2_pull(key)?,
+                    self.preemption_victim(job)?,
+                ))
+            })
+            .max_by_key(|(_, priority, _)| *priority)
+            .map(|(key, _, lane)| (key.clone(), Dispatch::Preempt(lane)))
     }
 
     fn next_job(&self, now: Instant) -> Option<(DiagnosticSnapshotKey, Lane)> {
@@ -990,10 +1153,14 @@ impl Diagnostics {
                 self.free_lane(job, stage2_available)
                     .map(|lane| (key, job, lane))
             })
-            .max_by_key(|(_, job, _)| {
+            .max_by_key(|(key, job, _)| {
                 let order = Reverse(job.order);
                 if job.stage == DiagnosticStage::Stage1 {
                     QueueRank::Preview(job.foreground(), order)
+                } else if self.stage2_handoff.as_ref() == Some(*key)
+                    && job.active_stage2_pull(key).is_some()
+                {
+                    QueueRank::Handoff
                 } else if let Some(last) = job.last_interaction() {
                     QueueRank::Interaction(last, order)
                 } else if self.stage2_interactive_streak >= STAGE2_INTERACTIVE_BURST {
@@ -1071,6 +1238,7 @@ impl Diagnostics {
                     self.stage2_interactive_streak = 0;
                 }
                 self.slots[lane.index()] = Some(Slot {
+                    key: key.clone(),
                     ticket,
                     cancelled: cancelled.clone(),
                 });
@@ -1124,6 +1292,10 @@ impl Diagnostics {
             return Ok(());
         }
         *slot = None;
+        let preempted = self.stage2_preempting == Some(completed.ticket);
+        if preempted {
+            self.stage2_preempting = None;
+        }
         let key = &completed.key;
         let Some(job) = self.jobs.get(key).filter(|job| {
             job.running
@@ -1144,27 +1316,32 @@ impl Diagnostics {
             .is_some_and(|deadline| completed.ready_at > deadline)
         {
             self.deliver_preview(engine, connection, key)?;
+            if self.jobs.get(key).is_none_or(|job| {
+                job.running
+                    .as_ref()
+                    .is_none_or(|running| running.ticket != completed.ticket)
+            }) {
+                completed.log_disposition("discarded", "inactive_job");
+                return Ok(());
+            }
         }
-        let Some(mut job) = self.jobs.remove(key) else {
-            completed.log_disposition("discarded", "inactive_job");
-            return Ok(());
-        };
+        let status = engine.diagnostic_key_status(&self.jobs[key].path, key);
+        if !matches!(status, DiagnosticKeyStatus::Current) {
+            completed.log_disposition("superseded", supersession_reason(key, &status));
+            return self.reconcile_job(engine, connection, key, status, Instant::now());
+        }
+        let mut job = self.jobs.remove(key).unwrap();
         job.running = None;
-        if !is_current(engine, &job.path, key) {
-            job.discard_preview("superseded", "content_modified");
-            completed.log_disposition("superseded", "content_modified");
-            return fail_attempt(
-                connection,
-                job.subscribers,
-                ErrorCode::ContentModified,
-                DIAGNOSTICS_CHANGED,
-                key,
-                completed.attempt,
-            );
+        if preempted {
+            completed.log_disposition("discarded", "preview_preempted");
+            job.queue = QueueTimes::new(job.waiting_for_graph);
+            self.jobs.insert(key.clone(), job);
+            return Ok(());
         }
         let Completed {
             key,
             report,
+            preview_reason,
             ready_at,
             ticket,
             attempt,
@@ -1182,7 +1359,7 @@ impl Diagnostics {
                     if job
                         .subscribers
                         .iter()
-                        .any(|sub| sub.consumer.takes_preview(self.mode, key.partial))
+                        .any(|sub| sub.takes_preview(self.mode, key.partial))
                     {
                         let budget = if key.partial && matches!(self.mode, Mode::Push { .. }) {
                             Duration::ZERO
@@ -1196,9 +1373,35 @@ impl Diagnostics {
                     engine.install_diagnostic_report(report);
                 }
                 Ok(Some(report)) => {
-                    log_report_disposition(&report, "discarded", "preview_unverified")
+                    if telemetry::enabled() {
+                        let reason = if report.snapshot != key {
+                            PreviewUnavailable::ReportKeyMismatch
+                        } else if report.diagnostic_stage != DiagnosticStage::Stage1 {
+                            PreviewUnavailable::ReportStageMismatch
+                        } else {
+                            PreviewUnavailable::IncompleteContext
+                        };
+                        log_preview_disposition(
+                            report_fields(&report),
+                            "preview_unverified",
+                            reason,
+                        );
+                    }
                 }
-                _ => log_attempt_disposition(&key, attempt, "discarded", "preview_unavailable"),
+                result => {
+                    if telemetry::enabled() && attempt.is_some() {
+                        let reason = preview_reason.unwrap_or(if result.is_err() {
+                            PreviewUnavailable::AnalysisFailed
+                        } else {
+                            PreviewUnavailable::Cancelled
+                        });
+                        log_preview_disposition(
+                            error_fields(&key, attempt),
+                            "preview_unavailable",
+                            reason,
+                        );
+                    }
+                }
             }
             job.stage = DiagnosticStage::Stage2;
             self.sequence += 1;
@@ -1213,10 +1416,12 @@ impl Diagnostics {
                 job.discard_preview("superseded", "stage2_ready");
                 engine.install_diagnostic_report(report);
                 let mut attempted_delivery = false;
-                for Subscriber { consumer, .. } in job.subscribers {
+                for subscriber in job.subscribers {
+                    let takes_preview = subscriber.takes_preview(self.mode, key.partial);
+                    let consumer = subscriber.consumer;
                     if complete
                         || matches!(consumer, Consumer::Actions { .. })
-                        || (key.version.is_some() && consumer.takes_preview(self.mode, key.partial))
+                        || (key.version.is_some() && takes_preview)
                     {
                         attempted_delivery = true;
                         self.deliver_current(engine, connection, &job.path, &key, consumer, false)?;
@@ -1229,8 +1434,9 @@ impl Diagnostics {
                         )?;
                     }
                 }
-                let refresh_queued =
-                    job.continue_pull && self.queue_refresh(engine, &job.path, key.clone(), ticket);
+                let refresh_queued = job.continue_pull.as_ref().is_some_and(|continuation| {
+                    self.queue_refresh(engine, &job.path, key.clone(), ticket, continuation)
+                });
                 if !attempted_delivery
                     && !refresh_queued
                     && let Some(report) = engine.diagnostic_report_for_key(&key)
@@ -1289,30 +1495,29 @@ impl Diagnostics {
         connection: &Connection,
         key: &DiagnosticSnapshotKey,
     ) -> Result<()> {
-        let mut job = self.jobs.remove(key).unwrap();
-        if !is_current(engine, &job.path, key) {
-            job.discard_preview("superseded", "content_modified");
-            return fail_attempt(
-                connection,
-                job.subscribers,
-                ErrorCode::ContentModified,
-                DIAGNOSTICS_CHANGED,
-                key,
-                job.last_attempt,
-            );
+        let status = engine.diagnostic_key_status(&self.jobs[key].path, key);
+        if !matches!(status, DiagnosticKeyStatus::Current) {
+            return self.reconcile_job(engine, connection, key, status, Instant::now());
         }
+        let mut job = self.jobs.remove(key).unwrap();
         let mut attempted = false;
-        if engine
+        let report_stage = engine
             .diagnostic_report_for_key(key)
-            .is_some_and(|report| report.diagnostic_stage == DiagnosticStage::Stage1)
-        {
+            .map(|report| report.diagnostic_stage);
+        if report_stage == Some(DiagnosticStage::Stage1) {
             let mode = self.mode;
             for Subscriber { consumer, .. } in job.subscribers.extract_if(.., |sub| {
-                !sub.consumer.is_push() && sub.consumer.takes_preview(mode, key.partial)
+                !sub.consumer.is_push() && sub.takes_preview(mode, key.partial)
             }) {
                 attempted = true;
-                job.continue_pull |=
-                    self.deliver_current(engine, connection, &job.path, key, consumer, false)?;
+                if self.deliver_current(engine, connection, &job.path, key, consumer, false)? {
+                    let report = &self.delivered[&key.path_key].report;
+                    job.continue_pull = Some(PullContinuation {
+                        preview_key: report.snapshot.clone(),
+                        preview_id: report.result_id.clone(),
+                        dependency_requeues: 0,
+                    });
+                }
             }
             if let Some(Consumer::Push(uri)) = job
                 .subscribers
@@ -1331,10 +1536,15 @@ impl Diagnostics {
                 )?;
             }
         }
-        if attempted {
-            job.preview = None;
-        } else {
-            job.discard_preview("discarded", "preview_unavailable");
+        if let Some(preview) = job.preview.take()
+            && !attempted
+        {
+            let reason = match report_stage {
+                None => PreviewUnavailable::ReportEvicted,
+                Some(DiagnosticStage::Stage2) => PreviewUnavailable::ReportReplaced,
+                Some(DiagnosticStage::Stage1) => PreviewUnavailable::NoEligibleSubscriber,
+            };
+            preview.log_unavailable(reason);
         }
         if job.needs_work() {
             self.jobs.insert(key.clone(), job);
@@ -1423,6 +1633,7 @@ impl Diagnostics {
         path: &Path,
         key: DiagnosticSnapshotKey,
         ticket: u64,
+        continuation: &PullContinuation,
     ) -> bool {
         if !matches!(self.mode, Mode::Pull { refresh: true }) || !is_current(engine, path, &key) {
             return false;
@@ -1431,9 +1642,8 @@ impl Diagnostics {
             && report.diagnostic_stage == DiagnosticStage::Stage2
             && let Some(previous) = self.delivered.get_mut(&key.path_key)
             && previous.report.diagnostic_stage == DiagnosticStage::Stage1
-            && (previous.report.snapshot == key
-                || (previous.report.snapshot.partial
-                    && previous.report.snapshot.same_document(&key)))
+            && continuation.matches(&previous.report)
+            && continuation.preview_key.same_document(&key)
             && previous.report.result_id != report.result_id
             && !previous.report.same_visible_content(&report)
         {
@@ -1486,7 +1696,7 @@ impl Diagnostics {
                 .or(requested);
         }
         self.start_ready(engine, connection, Instant::now())?;
-        Ok(requested)
+        Ok(requested.or(self.take_dependency_workspace()))
     }
 
     pub(super) fn revalidate(
@@ -1502,7 +1712,8 @@ impl Diagnostics {
         engine: &mut Engine,
         connection: &Connection,
     ) -> Result<Option<WorkspaceLoad>> {
-        self.revalidate_jobs(engine, connection, Instant::now())
+        let requested = self.revalidate_jobs(engine, connection, Instant::now())?;
+        Ok(requested.or(self.take_dependency_workspace()))
     }
 
     fn revalidate_at(
@@ -1513,7 +1724,7 @@ impl Diagnostics {
     ) -> Result<Option<WorkspaceLoad>> {
         let requested = self.revalidate_jobs(engine, connection, now)?;
         self.start_ready(engine, connection, now)?;
-        Ok(requested)
+        Ok(requested.or(self.take_dependency_workspace()))
     }
 
     fn revalidate_jobs(
@@ -1528,13 +1739,9 @@ impl Diagnostics {
                 PendingInput::OpenParse(identity) => {
                     engine.open_document_identity(&pending.path) != *identity
                 }
-                PendingInput::Workspace(key) if key.version.is_some() => {
-                    engine.open_document_identity(&pending.path)
-                        != key.open_generation().zip(key.version)
+                PendingInput::Workspace(key) => {
+                    !engine.diagnostic_document_is_current(&pending.path, key)
                 }
-                PendingInput::Workspace(key) => !engine
-                    .diagnostic_key(&pending.path)
-                    .is_ok_and(|current| key.same_document(&current)),
             })
         {
             fail_pending(
@@ -1548,47 +1755,18 @@ impl Diagnostics {
             .jobs
             .iter()
             .filter_map(|(key, job)| {
-                let current = current_key(engine, &job.path);
-                (current.as_ref() != Some(key)).then(|| (key.clone(), current))
-            })
-            .collect();
-        let stale: Vec<_> = stale
-            .into_iter()
-            .map(|(key, current)| {
-                let mut job = self.jobs.remove(&key).unwrap();
-                job.running = None;
-                (key, current, job)
+                let status = engine.diagnostic_key_status(&job.path, key);
+                let changed = match status {
+                    DiagnosticKeyStatus::Current => job.waiting_for_dependencies,
+                    DiagnosticKeyStatus::DependencyPending => !job.waiting_for_dependencies,
+                    _ => true,
+                };
+                changed.then(|| (key.clone(), status))
             })
             .collect();
         let mut requested = None;
-        for (key, current, mut job) in stale {
-            if key.partial
-                && let Some(current) = current
-                && !current.partial
-                && key.same_document(&current)
-            {
-                // The loader supplied context for a request against the same
-                // synchronized text. The new snapshot can finish its report.
-                job.discard_preview("superseded", "context_ready");
-                self.resume_with_graph(engine, connection, current, job)?;
-                continue;
-            }
-            job.discard_preview("superseded", "content_modified");
-            for Subscriber { consumer, .. } in job.subscribers {
-                if consumer.is_push() && engine.is_open(&job.path) {
-                    let subscriber = self.subscriber(&job.path, consumer, now);
-                    requested = self
-                        .submit_subscriber(engine, connection, job.path.clone(), subscriber, false)?
-                        .or(requested);
-                } else {
-                    consumer.error_for(
-                        connection,
-                        (ErrorCode::ContentModified, DIAGNOSTICS_CHANGED.into()),
-                        &key,
-                        job.last_attempt,
-                    )?;
-                }
-            }
+        for (key, status) in stale {
+            self.reconcile_job(engine, connection, &key, status, now)?;
         }
         let ready: Vec<_> = self
             .pending
@@ -1639,12 +1817,121 @@ impl Diagnostics {
         Ok(requested)
     }
 
-    fn resume_with_graph(
+    fn reconcile_job(
+        &mut self,
+        engine: &mut Engine,
+        connection: &Connection,
+        key: &DiagnosticSnapshotKey,
+        status: DiagnosticKeyStatus,
+        now: Instant,
+    ) -> Result<()> {
+        let mut job = self.jobs.remove(key).unwrap();
+        if matches!(status, DiagnosticKeyStatus::Current) {
+            job.waiting_for_dependencies = false;
+            if job.runnable() {
+                resolve_queue_context(&mut job.queue);
+            }
+            self.jobs.insert(key.clone(), job);
+            return Ok(());
+        }
+
+        job.running = None;
+        let reason = supersession_reason(key, &status);
+        job.discard_preview("superseded", reason);
+        let graph_ready = matches!(
+            &status,
+            DiagnosticKeyStatus::DependencyChanged(current) if key.partial && !current.partial
+        );
+        if !graph_ready {
+            let can_retry =
+                key.version.is_some() && !matches!(status, DiagnosticKeyStatus::DocumentChanged);
+            let count_retry = !job.waiting_for_dependencies;
+            for subscriber in job.subscribers.extract_if(.., |sub| {
+                !can_retry
+                    || !matches!(sub.consumer, Consumer::Pull { .. })
+                    || (count_retry && sub.dependency_requeues >= MAX_DEPENDENCY_REQUEUES)
+            }) {
+                let consumer = subscriber.consumer;
+                if consumer.is_push() && engine.is_open(&job.path) {
+                    let subscriber = self.subscriber(&job.path, consumer, now);
+                    self.dependency_workspace = self
+                        .submit_subscriber(engine, connection, job.path.clone(), subscriber, false)?
+                        .or(self.dependency_workspace);
+                } else {
+                    let (code, message) = if can_retry && matches!(consumer, Consumer::Pull { .. })
+                    {
+                        (ErrorCode::RequestFailed, DEPENDENCY_RETRY_LIMIT)
+                    } else {
+                        (ErrorCode::ContentModified, DIAGNOSTICS_CHANGED)
+                    };
+                    consumer.error_for(
+                        connection,
+                        (code, message.into()),
+                        key,
+                        job.last_attempt,
+                    )?;
+                }
+            }
+            if !can_retry {
+                job.continue_pull = None;
+            } else if count_retry {
+                for subscriber in &mut job.subscribers {
+                    subscriber.dependency_requeues += 1;
+                }
+                job.continue_pull = job.continue_pull.filter(|continuation| {
+                    continuation.dependency_requeues < MAX_DEPENDENCY_REQUEUES
+                });
+                if let Some(continuation) = &mut job.continue_pull {
+                    continuation.dependency_requeues += 1;
+                }
+            }
+        }
+
+        if !job.needs_work() {
+            return Ok(());
+        }
+        let waiting_for_context = job.stage == DiagnosticStage::Stage2
+            && (job.waiting_for_graph || job.waiting_for_dependencies);
+        job.stage = DiagnosticStage::Stage2;
+        job.attempted_preview = true;
+        match status {
+            DiagnosticKeyStatus::DependencyPending => {
+                job.waiting_for_dependencies = true;
+                if !waiting_for_context {
+                    job.queue = QueueTimes::new(true);
+                }
+                self.jobs.insert(key.clone(), job);
+            }
+            DiagnosticKeyStatus::DependencyChanged(current) => {
+                if self.stage2_handoff.as_ref() == Some(key) {
+                    self.stage2_handoff = Some(current.clone());
+                }
+                job.waiting_for_dependencies = false;
+                job.waiting_for_graph = current.partial;
+                if job.waiting_for_graph {
+                    self.dependency_workspace = Some(engine.workspace_load());
+                }
+                if !waiting_for_context {
+                    job.queue = QueueTimes::new(job.waiting_for_graph);
+                }
+                if !job.waiting_for_graph {
+                    resolve_queue_context(&mut job.queue);
+                }
+                self.resume_with_snapshot(engine, connection, current, job)?;
+            }
+            DiagnosticKeyStatus::Current | DiagnosticKeyStatus::DocumentChanged => {
+                unreachable!("only dependency changes can leave work to resume")
+            }
+        }
+        Ok(())
+    }
+
+    fn resume_with_snapshot(
         &mut self,
         engine: &mut Engine,
         connection: &Connection,
         key: DiagnosticSnapshotKey,
-        mut job: Job,
+        job: Job,
     ) -> Result<()> {
         if engine
             .diagnostic_report_for_key(&key)
@@ -1653,22 +1940,29 @@ impl Diagnostics {
             for Subscriber { consumer, .. } in job.subscribers {
                 self.deliver_current(engine, connection, &job.path, &key, consumer, true)?;
             }
-            if job.continue_pull {
+            if let Some(continuation) = &job.continue_pull {
                 self.sequence += 1;
-                self.queue_refresh(engine, &job.path, key, self.sequence);
+                self.queue_refresh(engine, &job.path, key, self.sequence, continuation);
             }
         } else if let Some(existing) = self.jobs.get_mut(&key) {
-            existing.continue_pull |= job.continue_pull;
+            if let Some(continuation) = job.continue_pull
+                && self
+                    .delivered
+                    .get(&key.path_key)
+                    .is_some_and(|delivery| continuation.matches(&delivery.report))
+            {
+                existing.continue_pull = Some(continuation);
+            }
+            existing.order = existing.order.min(job.order);
+            existing.preemption_protected |= job.preemption_protected;
+            existing.waiting_for_dependencies = false;
+            if existing.runnable() {
+                resolve_queue_context(&mut existing.queue);
+            }
             for subscriber in job.subscribers {
                 existing.subscribe(subscriber);
             }
         } else {
-            if job.stage != DiagnosticStage::Stage2 {
-                job.queue = QueueTimes::new(false);
-            }
-            job.stage = DiagnosticStage::Stage2;
-            job.waiting_for_graph = false;
-            resolve_queue_context(&mut job.queue);
             self.jobs.insert(key, job);
         }
         Ok(())
@@ -1760,6 +2054,7 @@ impl Diagnostics {
             )?;
         }
         self.refresh.clear();
+        self.stage2_handoff = None;
         for delivery in self.delivered.values_mut() {
             delivery.replacement = None;
         }
@@ -1825,11 +2120,39 @@ fn error_fields(key: &DiagnosticSnapshotKey, attempt: Option<DiagnosticProvenanc
     fields
 }
 
-fn log_disposition(mut fields: Value, delivery: &'static str, reason: &'static str) {
+fn disposition_fields(mut fields: Value, delivery: &'static str, reason: &'static str) -> Value {
     fields["req_id"] = Value::Null;
     fields["delivery"] = json!(delivery);
     fields["reason"] = json!(reason);
-    telemetry::emit("diagnostic_delivery", fields);
+    fields
+}
+
+fn log_disposition(fields: Value, delivery: &'static str, reason: &'static str) {
+    telemetry::emit(
+        "diagnostic_delivery",
+        disposition_fields(fields, delivery, reason),
+    );
+}
+
+fn log_preview_disposition(
+    fields: Value,
+    reason: &'static str,
+    preview_reason: PreviewUnavailable,
+) {
+    telemetry::emit(
+        "diagnostic_delivery",
+        preview_fields(fields, reason, preview_reason),
+    );
+}
+
+fn preview_fields(
+    fields: Value,
+    reason: &'static str,
+    preview_reason: PreviewUnavailable,
+) -> Value {
+    let mut fields = disposition_fields(fields, "discarded", reason);
+    fields["preview_reason"] = json!(preview_reason.as_str());
+    fields
 }
 
 fn log_report_disposition(report: &DiagnosticReport, delivery: &'static str, reason: &'static str) {
@@ -1901,6 +2224,18 @@ fn is_current(engine: &mut Engine, path: &Path, key: &DiagnosticSnapshotKey) -> 
     current_key(engine, path).as_ref() == Some(key)
 }
 
+fn supersession_reason(key: &DiagnosticSnapshotKey, status: &DiagnosticKeyStatus) -> &'static str {
+    match status {
+        DiagnosticKeyStatus::DependencyChanged(current) if key.partial && !current.partial => {
+            "context_ready"
+        }
+        DiagnosticKeyStatus::DependencyChanged(_) => "dependency_changed",
+        DiagnosticKeyStatus::DependencyPending => "dependency_pending",
+        DiagnosticKeyStatus::DocumentChanged => "content_modified",
+        DiagnosticKeyStatus::Current => unreachable!("the diagnostic snapshot is current"),
+    }
+}
+
 fn current_key(engine: &mut Engine, path: &Path) -> Option<DiagnosticSnapshotKey> {
     (!engine.pending_document_affects(path))
         .then(|| engine.diagnostic_key(path).ok())
@@ -1935,6 +2270,9 @@ fn fail_attempt(
 
 #[cfg(test)]
 mod tests {
+    mod preemption;
+    mod requeue;
+
     use lsp_server::{Message, Response};
     use lsp_types::{Position, TextDocumentContentChangeEvent};
 
@@ -2078,6 +2416,7 @@ mod tests {
                 ticket: work.ticket,
                 lane,
                 report: Ok(report),
+                preview_reason: None,
                 ready_at: self.now,
                 attempt: None,
                 published_at: None,
@@ -2086,12 +2425,19 @@ mod tests {
         }
 
         fn run(&mut self, lane: Lane, work: Work) {
-            let report = work.input.analyze_at_stage(work.stage, &work.cancelled);
+            let mut preview_reason = None;
+            let report = work.input.analyze_with_stages(
+                work.stage,
+                &work.cancelled,
+                &mut None,
+                &mut preview_reason,
+            );
             self.complete(Completed {
                 key: work.key,
                 ticket: work.ticket,
                 lane,
                 report,
+                preview_reason,
                 ready_at: self.now,
                 attempt: None,
                 published_at: None,
@@ -2713,6 +3059,7 @@ mod tests {
             ticket: work.ticket,
             lane: Lane::Background,
             report: run_analysis(|| panic!("injected analysis panic")),
+            preview_reason: None,
             ready_at: fixture.now,
             attempt: None,
             published_at: None,
@@ -2780,6 +3127,44 @@ mod tests {
         let report = fixture.response(3).result.unwrap();
         assert_eq!(report["items"][0]["code"], "name.unresolved");
         drop(release);
+    }
+
+    #[test]
+    fn preview_telemetry_adds_the_branch_without_changing_the_legacy_reason() {
+        for (reason, branch, expected) in [
+            (
+                "preview_unavailable",
+                PreviewUnavailable::RetentionMergeFailed,
+                "retention_merge_failed",
+            ),
+            (
+                "preview_unavailable",
+                PreviewUnavailable::LargeFileRetentionBudget,
+                "large_file_retention_budget",
+            ),
+            (
+                "preview_unavailable",
+                PreviewUnavailable::ReportEvicted,
+                "report_evicted",
+            ),
+            (
+                "preview_unverified",
+                PreviewUnavailable::IncompleteContext,
+                "incomplete_context",
+            ),
+        ] {
+            let fields = preview_fields(json!({"doc_version": 22}), reason, branch);
+            assert_eq!(
+                fields,
+                json!({
+                    "doc_version": 22,
+                    "req_id": null,
+                    "delivery": "discarded",
+                    "reason": reason,
+                    "preview_reason": expected,
+                })
+            );
+        }
     }
 
     #[test]

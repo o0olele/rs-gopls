@@ -341,7 +341,7 @@ impl ImportCache {
                     overlay.declarations(),
                     entry,
                     cancelled,
-                    |name, symbol, kind| describe(overlay, symbol.range, name, kind, true),
+                    |name, symbol, kind| Ok(describe(overlay, symbol.range, name, kind, true)),
                 )?,
             ));
         }
@@ -370,8 +370,26 @@ impl ImportCache {
                 return Ok((None, Rc::from([])));
             }
         };
-        let exports = sdk_exports(&source.index, entry, cancelled, |_, symbol, kind| {
-            source.presentation[&symbol.range].description(kind, true)
+        let display = match indexes.presentation_source(file) {
+            Ok(Some(display)) => display,
+            Err(error) if error.is::<SharedLoadPending>() => return Err(error),
+            _ => {
+                check_optional_cancelled(cancelled)?;
+                return Ok((None, Rc::from([])));
+            }
+        };
+        let exports = sdk_exports(&source.index, entry, cancelled, |name, symbol, kind| {
+            if let Some(presentation) = display.presentation.get(&symbol.range) {
+                return Ok(presentation.description(kind, true));
+            }
+            if let Some(syntax) = indexes.declaration_syntax(file)? {
+                return Ok(describe(syntax.as_ref(), symbol.range, name, kind, true));
+            }
+            let mut description = Description::without_detail(kind);
+            if let SymbolKind::Function(signature) = &symbol.kind {
+                description.has_parameters = !signature.parameters.is_empty();
+            }
+            Ok(description)
         })?;
         if let Some(text) = indexes.verified_declaration_text(key) {
             let sdk_generation = watched_sdk_export(indexes, key, &text, sdk_generation);
@@ -1517,7 +1535,7 @@ fn sdk_exports(
     index: &FileIndex,
     entry: &Importable,
     cancelled: Option<&AtomicBool>,
-    mut describe: impl FnMut(&str, &Symbol, Kind) -> Description,
+    mut describe: impl FnMut(&str, &Symbol, Kind) -> Result<Description>,
 ) -> Result<Rc<[Export]>> {
     if index.package_name.as_deref() != Some(entry.name.as_str()) {
         return Ok(Rc::from([]));
@@ -1564,7 +1582,7 @@ fn sdk_exports(
             _ => Kind::VARIABLE,
         };
         check_optional_cancelled(cancelled)?;
-        let description = describe(name, symbol, kind);
+        let description = describe(name, symbol, kind)?;
         let parameters =
             matches!(symbol.kind, SymbolKind::Function(_)).then_some(description.has_parameters);
         exports.push(Export {

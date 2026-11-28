@@ -7,13 +7,15 @@ use sha2::{Digest as _, Sha256};
 
 use super::*;
 use crate::semantic::implementation::interface_probe::interface_spellings_cancellable;
+use crate::telemetry::{StubKind, StubOutcome, stub_event};
 pub(super) use codec::Digest;
 use codec::{RecordKind, sha256};
 pub(super) use stamp::SourceRevision;
 use stamp::{JournalStamp, SourceProbe, Verification};
-use store::PersistentStore;
+pub(super) use store::PersistentStore;
 
 static STORE: OnceLock<Option<PersistentStore>> = OnceLock::new();
+const STUB_MISS_TTL: Duration = Duration::from_secs(1);
 
 fn store() -> Option<&'static PersistentStore> {
     STORE
@@ -41,6 +43,7 @@ pub(crate) fn flush() {
 pub(super) struct FileStubs {
     toolchain: Option<Digest>,
     checked: Lru<PathBuf, Option<PreparedDeclarations>>,
+    hot_misses: Lru<PathBuf, ((FileObservation, u64), Instant)>,
     loading: HashMap<PathBuf, Arc<StubFlight>>,
     offered: Lru<PathBuf, u64>,
     disproved: Lru<PathBuf, u64>,
@@ -53,6 +56,7 @@ impl Default for FileStubs {
         Self {
             toolchain: None,
             checked: Lru::new(DECLARATION_ENTRIES, DECLARATION_BYTES),
+            hot_misses: Lru::new(DECLARATION_ENTRIES, 2 * 1024 * 1024),
             loading: HashMap::new(),
             offered: Lru::new(DECLARATION_ENTRIES, 2 * 1024 * 1024),
             disproved: Lru::new(DECLARATION_ENTRIES, 2 * 1024 * 1024),
@@ -63,6 +67,7 @@ impl Default for FileStubs {
 impl FileStubs {
     pub(super) fn invalidate(&mut self, key: &Path) {
         self.checked.remove(key);
+        self.hot_misses.remove(key);
         self.loading.remove(key);
         self.offered.remove(key);
     }
@@ -70,9 +75,21 @@ impl FileStubs {
     pub(super) fn ready(&self, key: &Path) -> Option<PreparedDeclarations> {
         self.checked.peek(key)?.clone()
     }
+
+    pub(super) fn has_ready(&self, key: &Path) -> bool {
+        self.checked.peek(key).is_some_and(Option::is_some)
+    }
 }
 
 impl SharedDiskCache {
+    fn file_store(&self) -> Option<&PersistentStore> {
+        #[cfg(test)]
+        if let Some(store) = &self.file_store {
+            return Some(store);
+        }
+        store()
+    }
+
     pub(in crate::semantic) fn set_stub_toolchain(&self, toolchain: Option<Digest>) {
         if toolchain.is_none() && !self.stub_active() {
             return;
@@ -132,7 +149,9 @@ impl SharedDiskCache {
             None,
             Box::new(move |_| {
                 let mut abort = abort;
-                let prepared = read_file_stub(&path, &key, toolchain, generation);
+                let prepared = cache.file_store().and_then(|store| {
+                    read_file_stub(store, &path, &key, toolchain, generation, None)
+                });
                 cache.finish_file_stub(key, &producing, generation, prepared);
                 abort.0.take();
             }),
@@ -162,6 +181,9 @@ impl SharedDiskCache {
                 {
                     prepared = None;
                 }
+                if prepared.is_some() {
+                    files.stubs.hot_misses.remove(&key);
+                }
                 let weight = key.capacity()
                     + prepared
                         .as_ref()
@@ -183,11 +205,25 @@ impl SharedDiskCache {
             return Ok(None);
         }
         let key = path_key(path);
+        let warm = {
+            let files = self.files.lock().unwrap();
+            files
+                .cached
+                .peek(&key)
+                .map(|text| (text.clone(), files.generation))
+        };
+        if let Some((warm, generation)) = warm {
+            let text = warm.navigation_text(&key, generation);
+            let content = ContentKey::new(&text);
+            let prepared =
+                self.hydrate_file_stub(path, &content, text.read_ticket.as_ref().unwrap());
+            if prepared.is_some() {
+                record(probe, |counts| counts.declaration_hits += 1);
+            }
+            return Ok(prepared);
+        }
         let (toolchain, generation) = {
             let files = self.files.lock().unwrap();
-            if files.cached.peek(&key).is_some() {
-                return Ok(None);
-            }
             if let Some(Some(entry)) = files.stubs.checked.peek(&key)
                 && entry
                     .ticket
@@ -195,15 +231,23 @@ impl SharedDiskCache {
                     .is_some_and(|ticket| ticket.generation == files.generation)
             {
                 let entry = entry.clone();
+                let generation = files.generation;
+                let toolchain = files.stubs.toolchain;
                 drop(files);
                 if let Some(saved) = entry
                     .ticket
                     .as_ref()
                     .and_then(|ticket| ticket.persistent_revision)
                     && let Ok(source) = SourceProbe::open(path, &key)
-                    && verified(&source, saved, "file", &key)
+                    && verified(&source, saved, StubKind::File, &key)
                 {
-                    return Ok(Some(entry));
+                    let files = self.files.lock().unwrap();
+                    if files.generation == generation
+                        && files.stubs.toolchain == toolchain
+                        && files.stubs.disproved.peek(&key) != Some(&entry.fingerprint)
+                    {
+                        return Ok(Some(entry));
+                    }
                 }
                 return Ok(None);
             }
@@ -212,7 +256,9 @@ impl SharedDiskCache {
             };
             (toolchain, files.generation)
         };
-        let prepared = read_file_stub(path, &key, toolchain, generation);
+        let prepared = self
+            .file_store()
+            .and_then(|store| read_file_stub(store, path, &key, toolchain, generation, None));
         let mut files = self.files.lock().unwrap();
         if files.generation != generation || files.stubs.toolchain != Some(toolchain) {
             return Ok(None);
@@ -222,10 +268,106 @@ impl SharedDiskCache {
                 return Ok(None);
             }
             let weight = key.capacity() + entry.stub_weight();
+            files.stubs.hot_misses.remove(&key);
             files.stubs.checked.insert(key, prepared.clone(), weight);
             record(probe, |counts| counts.declaration_hits += 1);
         }
         Ok(prepared)
+    }
+
+    // Called by the declaration flight owner with the exact bytes it would
+    // otherwise parse. Captured bytes can use a matching record after a path
+    // change, but cannot publish a path binding for that old revision.
+    pub(super) fn hydrate_file_stub(
+        &self,
+        path: &Path,
+        content: &ContentKey,
+        ticket: &FileReadTicket,
+    ) -> Option<PreparedDeclarations> {
+        if !self.stub_active() || ticket.key != path_key(path) {
+            return None;
+        }
+        let key = &ticket.key;
+        let revision = (ticket.observation, content.fingerprint);
+        let (toolchain, checked) = {
+            let mut files = self.files.lock().unwrap();
+            if files.stubs.disproved.peek(key) == Some(&content.fingerprint) {
+                return None;
+            }
+            let checked = files.stubs.ready(key).filter(|entry| {
+                entry
+                    .ticket
+                    .as_ref()
+                    .is_some_and(|saved| saved.same_revision(ticket))
+            });
+            if checked.is_none()
+                && files
+                    .stubs
+                    .hot_misses
+                    .get(key)
+                    .is_some_and(|(miss, at)| *miss == revision && at.elapsed() < STUB_MISS_TTL)
+            {
+                return None;
+            }
+            (files.stubs.toolchain?, checked)
+        };
+        let digest = sha256(content.text.as_bytes());
+        let checked = checked.filter(|entry| {
+            entry
+                .ticket
+                .as_ref()
+                .and_then(|saved| saved.persistent_revision)
+                .is_some_and(|saved| warm_stub_matches(path, ticket, saved, digest))
+        });
+        let prepared = if let Some(mut checked) = checked {
+            let persistent_revision = checked.ticket.and_then(|saved| saved.persistent_revision);
+            checked.ticket = Some(FileReadTicket {
+                persistent_revision,
+                ..ticket.clone()
+            });
+            Some(checked)
+        } else {
+            read_file_stub(
+                self.file_store()?,
+                path,
+                key,
+                toolchain,
+                ticket.generation,
+                Some((ticket, digest)),
+            )
+        };
+        let mut files = self.files.lock().unwrap();
+        if files.stubs.toolchain != Some(toolchain)
+            || files.stubs.disproved.peek(key) == Some(&content.fingerprint)
+        {
+            return None;
+        }
+        if ticket.captured {
+            return prepared;
+        }
+        if files.generation != ticket.generation {
+            return None;
+        }
+        if let Some(entry) = &prepared {
+            files.stubs.hot_misses.remove(key);
+            files.stubs.checked.insert(
+                key.clone(),
+                prepared.clone(),
+                key.capacity() + entry.stub_weight(),
+            );
+            files.stubs.offered.insert(
+                key.clone(),
+                content.fingerprint,
+                key.capacity() + size_of::<u64>(),
+            );
+        } else {
+            let miss = (revision, Instant::now());
+            files
+                .stubs
+                .hot_misses
+                .insert(key.clone(), miss, key.capacity() + size_of_val(&miss));
+        }
+        prepared
     }
 
     pub(super) fn enqueue_file_stub(&self, prepared: &PreparedDeclarations) {
@@ -286,7 +428,9 @@ impl SharedDiskCache {
         declarations: Arc<SharedDeclarations>,
         background: bool,
     ) {
-        let Some(store) = store() else { return };
+        let Some(store) = self.file_store() else {
+            return;
+        };
         let files = if background {
             self.files.lock().ok()
         } else {
@@ -331,12 +475,22 @@ impl SharedDiskCache {
         }
     }
 
-    pub(super) fn note_source_read(&self, key: &Path) {
-        if self.stub_active() && telemetry::enabled() {
-            if self.files.lock().unwrap().stubs.ready(key).is_some() {
-                telemetry::event!("stub_cache", { "outcome": "on_demand_text_read", "kind": "file", "document": telemetry::path_key(key) });
+    pub(super) fn note_source_read(&self, key: &Path, on_demand: bool) {
+        if self.stub_active() {
+            if on_demand {
+                stub_event(StubKind::File, StubOutcome::OnDemandTextRead, key, None);
             }
-            telemetry::event!("stub_cache", { "outcome": "source_read", "kind": "file", "document": telemetry::path_key(key) });
+            stub_event(StubKind::File, StubOutcome::SourceRead, key, None);
+        }
+    }
+
+    pub(super) fn note_stub_parse(&self, path: &Path) {
+        if self.stub_active() {
+            if let Some(summary) = telemetry::cache_summary() {
+                summary.stub(StubKind::File, StubOutcome::Parse);
+            } else if telemetry::verbose() {
+                stub_event(StubKind::File, StubOutcome::Parse, &path_key(path), None);
+            }
         }
     }
 
@@ -385,7 +539,8 @@ impl SharedDiskCache {
             return false;
         }
         let key = path_key(path);
-        let hydrated = self.files.lock().unwrap().stubs.ready(&key).filter(|item| {
+        let hydrated = self.files.lock().unwrap().stubs.ready(&key);
+        let hydrated = hydrated.filter(|item| {
             item.fingerprint == content.fingerprint
                 && item.ticket.as_ref().and_then(FileReadTicket::source_sha256)
                     == Some(sha256(content.text.as_bytes()))
@@ -437,7 +592,7 @@ impl SharedDiskCache {
             .insert(key.clone(), fingerprint, key.capacity() + 8);
         drop(files);
         self.revoke_persistent_package_content(fingerprint);
-        if let Some(store) = store() {
+        if let Some(store) = self.file_store() {
             let locator = file_locator(toolchain, &key);
             store.invalidate(RecordKind::File, locator, file_revision_tag(fingerprint));
             store.invalidate_packages(move |metadata| {
@@ -459,28 +614,58 @@ fn file_revision_tag(fingerprint: u64) -> Digest {
     sha256(&fingerprint.to_le_bytes())
 }
 
+fn warm_stub_matches(
+    path: &Path,
+    ticket: &FileReadTicket,
+    saved: SourceRevision,
+    digest: Digest,
+) -> bool {
+    digest == saved.source_sha256
+        && (ticket.captured
+            || SourceProbe::open_for_content(path, &ticket.key).is_ok_and(|source| {
+                source.metadata().ok().map(FileObservation::from_metadata)
+                    == Some(ticket.observation)
+                    && source.accepts_fingerprint(saved, digest)
+            }))
+}
+
 fn read_file_stub(
+    store: &PersistentStore,
     path: &Path,
     key: &Path,
     toolchain: Digest,
     generation: u64,
+    warm: Option<(&FileReadTicket, Digest)>,
 ) -> Option<PreparedDeclarations> {
-    let store = store()?;
     let (source, fingerprint, observation, declarations, persistent_spellings) = store.read(
         RecordKind::File,
         file_locator(toolchain, key),
         |metadata, body| {
             let mut metadata = metadata;
             let (saved, fingerprint) = decode_revision(&mut metadata)?;
-            let Some(source) = SourceProbe::open(path, key).ok() else {
-                return Some(None);
-            };
-            if !verified(&source, saved, "file", key) {
-                return Some(None);
-            }
-            let Some(observation) = source.metadata().ok().map(FileObservation::from_metadata)
-            else {
-                return Some(None);
+            let observation = match warm {
+                Some((ticket, digest)) => {
+                    if ticket.fingerprint != fingerprint
+                        || !warm_stub_matches(path, ticket, saved, digest)
+                    {
+                        return Some(None);
+                    }
+                    ticket.observation
+                }
+                None => {
+                    let Some(source) = SourceProbe::open(path, key).ok() else {
+                        return Some(None);
+                    };
+                    if !verified(&source, saved, StubKind::File, key) {
+                        return Some(None);
+                    }
+                    let Some(observation) =
+                        source.metadata().ok().map(FileObservation::from_metadata)
+                    else {
+                        return Some(None);
+                    };
+                    observation
+                }
             };
             Some(Some((
                 saved,
@@ -494,7 +679,7 @@ fn read_file_stub(
             )))
         },
     )??;
-    note_hit("file", key);
+    note_hit(StubKind::File, key);
     Some(PreparedDeclarations {
         declarations,
         text: None,
@@ -504,7 +689,7 @@ fn read_file_stub(
             key: key.to_owned(),
             fingerprint,
             generation,
-            captured: false,
+            captured: warm.is_some_and(|(ticket, _)| ticket.captured),
             persistent_revision: Some(source),
         }),
         fingerprint,
@@ -512,28 +697,23 @@ fn read_file_stub(
     })
 }
 
-fn note_hit(kind: &'static str, path: &Path) {
-    telemetry::event!("stub_cache", {
-        "outcome": "persistent_hit", "kind": kind, "document": telemetry::path_key(path),
-    });
+fn note_hit(kind: StubKind, path: &Path) {
+    stub_event(kind, StubOutcome::PersistentHit, path, None);
 }
 
-fn verified(
-    probe: &SourceProbe,
-    revision: SourceRevision,
-    kind: &'static str,
-    path: &Path,
-) -> bool {
+fn verified(probe: &SourceProbe, revision: SourceRevision, kind: StubKind, path: &Path) -> bool {
     let verification = probe.verify(revision, false);
     let (hit, read) = match verification {
         Ok(Verification::StrongHit) => (true, false),
         Ok(Verification::WeakHit) => (true, true),
         Ok(Verification::Changed { content_read }) => (false, content_read),
         Err(error) => {
-            telemetry::event!("stub_cache", {
-                "outcome": "stamp_access_error", "kind": kind,
-                "document": telemetry::path_key(path), "error_kind": format!("{:?}", error.error.kind()),
-            });
+            stub_event(
+                kind,
+                StubOutcome::StampAccessError,
+                path,
+                Some(error.error.kind()),
+            );
             (false, error.content_read)
         }
     };
@@ -543,13 +723,9 @@ fn verified(
     hit
 }
 
-fn note_weak_read(kind: &'static str, path: &Path) {
-    telemetry::event!("stub_cache", {
-        "outcome": "weak_stamp_verify", "kind": kind, "document": telemetry::path_key(path),
-    });
-    telemetry::event!("stub_cache", {
-        "outcome": "source_read", "kind": kind, "document": telemetry::path_key(path),
-    });
+fn note_weak_read(kind: StubKind, path: &Path) {
+    stub_event(kind, StubOutcome::WeakStampVerify, path, None);
+    stub_event(kind, StubOutcome::SourceRead, path, None);
 }
 
 fn encode_revision(out: &mut Vec<u8>, source: SourceRevision, fingerprint: u64) {

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -10,7 +10,6 @@ use anyhow::Result;
 use lsp_types::Range;
 
 use super::diagnostics::DiagnosticPackageNames;
-use super::index::DeclarationSummary;
 use super::shared_disk::SharedDeclarations;
 use super::source::check_cancelled;
 use crate::symbols::SymbolKind;
@@ -46,22 +45,10 @@ pub(super) struct PackageFileRevision {
     pub(super) content: DeclarationIdentity,
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Eq, Hash, PartialEq)]
 pub(super) enum DeclarationIdentity {
-    Summary(Arc<DeclarationSummary>),
-    Exact(u64, Arc<String>),
-    Persistent([u8; 32]),
-}
-
-impl Hash for DeclarationIdentity {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match self {
-            Self::Summary(summary) => summary.hash(state),
-            Self::Exact(fingerprint, _) => fingerprint.hash(state),
-            Self::Persistent(sha256) => sha256.hash(state),
-        }
-    }
+    Summary([u8; 32]),
+    Source([u8; 32]),
 }
 
 impl PackageDeclKey {
@@ -125,18 +112,7 @@ impl PackageDeclKey {
             + self
                 .files
                 .iter()
-                .map(|(path, revision)| {
-                    path.capacity()
-                        + match &revision.content {
-                            DeclarationIdentity::Persistent(_) => 0,
-                            DeclarationIdentity::Summary(summary) => {
-                                size_of::<DeclarationSummary>() + summary.heap_weight()
-                            }
-                            DeclarationIdentity::Exact(_, text) => {
-                                size_of::<String>() + text.capacity()
-                            }
-                        }
-                })
+                .map(|(path, _)| path.capacity())
                 .sum::<usize>()
     }
 }
@@ -152,7 +128,36 @@ pub(super) struct PackageDeclIndex {
     pub(super) diagnostics: DiagnosticPackageNames,
 }
 
-pub(super) type FileCandidates = HashMap<String, Vec<usize>>;
+pub(super) type FileCandidates = HashMap<Box<str>, FileOrdinals>;
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) enum FileOrdinals {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl FileOrdinals {
+    pub(super) fn push(&mut self, ordinal: u32) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, ordinal]),
+            Self::Many(ordinals) => ordinals.push(ordinal),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(ordinal) => std::slice::from_ref(ordinal),
+            Self::Many(ordinals) => ordinals,
+        }
+    }
+
+    fn heap_weight(&self) -> usize {
+        match self {
+            Self::One(_) => 0,
+            Self::Many(ordinals) => ordinals.capacity() * size_of::<u32>(),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum PackageLookup<Name> {
@@ -188,14 +193,14 @@ impl PackageLookupFiles<'_> {
         };
         candidates
             .iter()
-            .map(move |&ordinal| paths[ordinal].as_path())
+            .map(move |&ordinal| paths[ordinal as usize].as_path())
             .chain(fallback.iter().map(PathBuf::as_path))
     }
 }
 
 #[derive(Default)]
 pub(super) struct ReceiverCandidates {
-    pub(super) files: Vec<usize>,
+    pub(super) files: Vec<u32>,
     pub(super) names: FileCandidates,
 }
 
@@ -205,29 +210,35 @@ impl PackageDeclIndex {
         package_name: &str,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
-        let mut declarations = HashMap::<String, Vec<usize>>::new();
-        let mut types = HashMap::<String, Vec<usize>>::new();
+        let mut declarations = FileCandidates::new();
+        let mut types = FileCandidates::new();
         let mut type_sites = HashMap::new();
         let mut members = HashMap::<String, ReceiverCandidates>::new();
         let mut paths = Vec::with_capacity(files.len());
         for (ordinal, file) in files.iter().enumerate() {
             check_cancelled(cancelled)?;
+            let ordinal = u32::try_from(ordinal)?;
             paths.push(file.path.clone());
             let symbols = &file.declarations.index.symbols;
             for (name, symbol) in symbols.declarations() {
                 check_cancelled(cancelled)?;
-                let candidates = declarations.entry(name.to_owned()).or_default();
-                if candidates.is_empty()
-                    && matches!(symbol.kind, SymbolKind::Type)
-                    && symbols.type_details(name).is_some()
-                {
-                    type_sites.insert(name.to_owned(), symbol.range);
+                match declarations.entry(name.into()) {
+                    Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(ordinal);
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(FileOrdinals::One(ordinal));
+                        if matches!(symbol.kind, SymbolKind::Type)
+                            && symbols.type_details(name).is_some()
+                        {
+                            type_sites.insert(name.to_owned(), symbol.range);
+                        }
+                    }
                 }
-                candidates.push(ordinal);
             }
             for (name, _) in symbols.type_declarations() {
                 check_cancelled(cancelled)?;
-                types.entry(name.to_owned()).or_default().push(ordinal);
+                add_candidate(&mut types, name, ordinal);
             }
             for (owner, group) in symbols.member_groups() {
                 check_cancelled(cancelled)?;
@@ -235,11 +246,7 @@ impl PackageDeclIndex {
                 receiver.files.push(ordinal);
                 for name in group.keys() {
                     check_cancelled(cancelled)?;
-                    receiver
-                        .names
-                        .entry(name.clone())
-                        .or_default()
-                        .push(ordinal);
+                    add_candidate(&mut receiver.names, name, ordinal);
                 }
             }
         }
@@ -253,7 +260,7 @@ impl PackageDeclIndex {
         })
     }
 
-    pub(super) fn candidates(&self, lookup: PackageLookup<impl AsRef<str>>) -> &[usize] {
+    pub(super) fn candidates(&self, lookup: PackageLookup<impl AsRef<str>>) -> &[u32] {
         match lookup {
             PackageLookup::Symbol(name, None) | PackageLookup::TypeLocation(name) => {
                 self.declarations.get(name.as_ref())
@@ -264,16 +271,31 @@ impl PackageDeclIndex {
                 .and_then(|group| group.names.get(name.as_ref())),
             PackageLookup::Type(name) => self.types.get(name.as_ref()),
             PackageLookup::Receiver(owner) => {
-                self.members.get(owner.as_ref()).map(|group| &group.files)
+                return self
+                    .members
+                    .get(owner.as_ref())
+                    .map_or(&[], |group| group.files.as_slice());
             }
         }
-        .map_or(&[], Vec::as_slice)
+        .map_or(&[], FileOrdinals::as_slice)
     }
 
     pub(super) fn type_location(&self, name: &str) -> Option<(&Path, Range)> {
         let range = *self.type_sites.as_ref()?.get(name)?;
         let &ordinal = self.candidates(PackageLookup::TypeLocation(name)).first()?;
-        Some((&self.files[ordinal], range))
+        Some((&self.files[ordinal as usize], range))
+    }
+
+    pub(super) fn current_type_sites(&self, files: &[PackageDeclFile]) -> bool {
+        self.type_sites.as_ref().is_none_or(|sites| {
+            sites.iter().all(|(name, range)| {
+                self.candidates(PackageLookup::TypeLocation(name))
+                    .first()
+                    .and_then(|&ordinal| files.get(ordinal as usize))
+                    .and_then(|file| file.declarations.index.symbols.declaration(name))
+                    .is_some_and(|symbol| symbol.range == *range)
+            })
+        })
     }
 
     pub(super) fn cache_weight(&self) -> usize {
@@ -281,7 +303,7 @@ impl PackageDeclIndex {
             map_weight(candidates)
                 + candidates
                     .iter()
-                    .map(|(name, files)| name.capacity() + files.capacity() * size_of::<usize>())
+                    .map(|(name, files)| name.len() + files.heap_weight())
                     .sum::<usize>()
         }
 
@@ -299,12 +321,19 @@ impl PackageDeclIndex {
                 .iter()
                 .map(|(name, receiver)| {
                     name.capacity()
-                        + receiver.files.capacity() * size_of::<usize>()
+                        + receiver.files.capacity() * size_of::<u32>()
                         + candidates_weight(&receiver.names)
                 })
                 .sum::<usize>()
             + self.diagnostics.cache_weight()
     }
+}
+
+fn add_candidate(candidates: &mut FileCandidates, name: &str, ordinal: u32) {
+    candidates
+        .entry(name.into())
+        .and_modify(|files| files.push(ordinal))
+        .or_insert(FileOrdinals::One(ordinal));
 }
 
 fn map_weight<K, V>(map: &HashMap<K, V>) -> usize {
@@ -338,11 +367,37 @@ pub(super) fn without_index<T>(run: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(test)]
+thread_local! {
+    static CAPTURED_INDEX: std::cell::RefCell<Option<CapturedIndexProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct CapturedIndexProbe {
+    index: Option<Arc<PackageDeclIndex>>,
+    directories: usize,
+}
+
+#[cfg(test)]
+pub(super) fn observe_snapshot_index(index: &Arc<PackageDeclIndex>, directories: usize) {
+    CAPTURED_INDEX.with_borrow_mut(|probe| {
+        if let Some(probe) = probe {
+            probe.index = Some(index.clone());
+            probe.directories = directories;
+        }
+    });
+}
+
+#[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+
     use lsp_types::{Position, Range, TextDocumentContentChangeEvent};
     use serde_json::json;
 
     use super::*;
+    use crate::semantic::navigation_trace::NavigationProbe;
+    use crate::semantic::shared_disk::{DiagnosticIo, LivePackageKey};
     use crate::semantic::{DefinitionKind, Engine, QueryProgress, QueryReadMemo};
     use crate::test_support::TestProject;
 
@@ -755,5 +810,226 @@ mod tests {
             );
         }
         assert!(!Arc::ptr_eq(&disk, &index(&mut engine, &path)));
+    }
+
+    #[test]
+    fn large_package_replays_reuse_proven_candidates_in_navigation_and_captured_diagnostics() {
+        let project = TestProject::new();
+        let source = "package sample\nfunc use(){ F0671_00(); MissingName() }\n";
+        let origin = project.write("origin.go", source);
+        let mut names = vec!["origin.go".to_owned()];
+        for ordinal in 1..672 {
+            let mut source = format!("package sample\nfunc F{ordinal:04}_00() {{}}\n");
+            for name in 1..20 {
+                writeln!(source, "func GeneratedFixtureLongPackageDeclarationDistinctAcrossFiles_{ordinal:04}_{name:02}() {{}}")
+                    .unwrap();
+            }
+            let file = format!("file_{ordinal:04}.go");
+            project.write(&file, &source);
+            names.push(file);
+        }
+        let mut engine = Engine::new(project.root.clone());
+        let id = "example.test/sample";
+        let install = |engine: &mut Engine, names: &[String]| {
+            let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+            let workspace = project.workspace(&names, false);
+            assert!(engine.install_workspace(engine.workspace_load(), workspace));
+        };
+        install(&mut engine, &names);
+        engine.open(origin.clone(), source.into(), 1).unwrap();
+
+        let diagnose = |engine: &mut Engine, document: &Path| {
+            let run = |engine: &mut Engine| {
+                let key = engine.diagnostic_key(document).unwrap();
+                engine
+                    .capture_diagnostics(document, key)
+                    .analyze(&AtomicBool::new(false))
+                    .unwrap()
+                    .unwrap()
+            };
+            CAPTURED_INDEX.set(Some(CapturedIndexProbe::default()));
+            let io = DiagnosticIo::start(&crate::workspace::path_key(document));
+            let quick = run(engine);
+            let probe = CAPTURED_INDEX.take().unwrap();
+            let cold = io.counts();
+            drop(io);
+            let linear = without_index(|| run(engine));
+            assert_eq!(quick.items, linear.items);
+            assert_eq!(quick.context_completeness, linear.context_completeness);
+            (quick, probe, cold)
+        };
+
+        let navigate = |engine: &mut Engine, name: &str, indexed: bool| {
+            let run = |engine: &mut Engine| {
+                let memo = QueryReadMemo::default();
+                let mut snapshot = engine.snapshot();
+                if indexed {
+                    snapshot = snapshot.with_foreground(&memo);
+                }
+                let workspace = snapshot.workspace().unwrap();
+                let package = workspace.package(id).unwrap();
+                let mut resolver = snapshot.resolver(workspace);
+                let probe = NavigationProbe::default();
+                resolver.indexes.navigation = Some(&probe);
+                let result = resolver
+                    .find_symbol(package, name, None)
+                    .unwrap()
+                    .map(|found| found.location());
+                (result, probe.into_counts())
+            };
+            if indexed {
+                run(engine)
+            } else {
+                without_index(|| run(engine))
+            }
+        };
+
+        let mut current = None;
+        for size in [672, 594, 238, 672] {
+            install(&mut engine, &names[..size]);
+            let name = format!("F{:04}_00", size - 1);
+            let live = index(&mut engine, &origin);
+            assert_eq!(live.files.len(), size);
+            assert!(Arc::ptr_eq(
+                &live,
+                &lookup(&mut engine, id, &QueryReadMemo::default()).unwrap()
+            ));
+            for _ in 0..2 {
+                let (absent, misses) = navigate(&mut engine, "MissingName", true);
+                assert_eq!(absent, navigate(&mut engine, "MissingName", false).0);
+                assert!(absent.is_none());
+                assert_eq!(misses.package_index_hits, 1);
+                assert_eq!(misses.package_index_negative_names, 1);
+                assert_eq!(misses.declaration_hits + misses.declaration_misses, 0);
+                let (found, hits) = navigate(&mut engine, &name, true);
+                assert_eq!(found, navigate(&mut engine, &name, false).0);
+                assert_eq!(
+                    found,
+                    Some((
+                        project.root.join(&names[size - 1]),
+                        Range::new(Position::new(1, 5), Position::new(1, 13))
+                    ))
+                );
+                assert_eq!(hits.package_index_hits, 1);
+                assert_eq!(hits.declaration_hits + hits.declaration_misses, 1);
+                assert_eq!(misses.disk_reads + hits.disk_reads, 0);
+                assert_eq!(misses.ast_parses + hits.ast_parses, 0);
+                let (_, diagnostic, cold) = diagnose(&mut engine, &origin);
+                assert!(Arc::ptr_eq(&live, diagnostic.index.as_ref().unwrap()));
+                assert_eq!(diagnostic.directories, usize::from(cfg!(windows)));
+                assert_eq!((cold.reads, cold.parses), (0, 0));
+            }
+            let (exact, proof) = engine.state.shared_disk.package_index_weights(
+                &LivePackageKey {
+                    graph: engine.state.completion_graph_generation,
+                    id: id.to_owned(),
+                },
+                &live,
+            );
+            let (exact, proof) = (exact.unwrap(), proof.unwrap());
+            eprintln!(
+                "selected_files={size} index_bytes={} exact_admitted_bytes={exact} live_admitted_bytes={proof} navigation_candidates=0/1 diagnostics_directory_enumerations={} hot_source_reads=0 hot_parses=0 hot_fallbacks=0",
+                live.cache_weight(),
+                usize::from(cfg!(windows))
+            );
+            current = Some(live);
+        }
+
+        let candidate = project.root.join(names.last().unwrap());
+        engine
+            .open(
+                candidate.clone(),
+                "package sample\n\n/*😀*/ func F0671_00() {}\n".into(),
+                1,
+            )
+            .unwrap();
+        let overlay = index(&mut engine, &origin);
+        assert!(!Arc::ptr_eq(current.as_ref().unwrap(), &overlay));
+        assert_eq!(
+            navigate(&mut engine, "F0671_00", true).0,
+            navigate(&mut engine, "F0671_00", false).0
+        );
+        assert_eq!(
+            navigate(&mut engine, "F0671_00", true).0.unwrap().1.start,
+            Position::new(2, 12)
+        );
+        assert!(Arc::ptr_eq(
+            &overlay,
+            diagnose(&mut engine, &origin).1.index.as_ref().unwrap()
+        ));
+        engine.close(&candidate);
+        index(&mut engine, &origin);
+        project.write(names.last().unwrap(), "package sample\nfunc Changed() {}\n");
+        let (report, stale, _) = diagnose(&mut engine, &origin);
+        assert!(stale.index.is_none());
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|item| item.message.contains("F0671_00"))
+        );
+
+        let tagged = "tagged.go".to_owned();
+        let tagged_path = project.write(
+            &tagged,
+            "//go:build wave2\n\npackage sample\nfunc F0671_00() {}\n",
+        );
+        names.pop();
+        names.push(tagged);
+        install(&mut engine, &names);
+        let tagged = index(&mut engine, &origin);
+        let target = navigate(&mut engine, "F0671_00", true).0;
+        assert_eq!(target, navigate(&mut engine, "F0671_00", false).0);
+        assert_eq!(target.unwrap().0, tagged_path);
+        assert!(Arc::ptr_eq(
+            &tagged,
+            diagnose(&mut engine, &origin).1.index.as_ref().unwrap()
+        ));
+
+        let test_name = "selected_test.go";
+        let test_source = "package sample\nfunc TestOnly() { F0671_00(); VariantMissing() }\n";
+        let test_path = project.write(test_name, test_source);
+        let test_id = "example.test/sample [example.test/sample.test]";
+        let test_names = names
+            .iter()
+            .map(String::as_str)
+            .chain([test_name])
+            .collect::<Vec<_>>();
+        let listing = [
+            json!({"Dir": project.root, "ImportPath": id, "Name": "sample", "GoFiles": names}),
+            json!({"Dir": project.root, "ImportPath": test_id, "Name": "sample", "ForTest": id, "GoFiles": test_names}),
+        ].map(|package| package.to_string()).join("\n");
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, true)
+        ));
+        engine
+            .open(test_path.clone(), test_source.into(), 1)
+            .unwrap();
+        index(&mut engine, &origin);
+        let tests = index(&mut engine, &test_path);
+        let symbol = PackageLookup::Symbol("TestOnly", None);
+        assert!(
+            lookup(&mut engine, id, &QueryReadMemo::default())
+                .unwrap()
+                .candidates(symbol)
+                .is_empty()
+        );
+        assert_eq!(tests.files.len(), 673);
+        assert_eq!(
+            PackageLookupFiles::Indexed(tests.clone())
+                .iter(symbol)
+                .collect::<Vec<_>>(),
+            [test_path.as_path()]
+        );
+        assert!(Arc::ptr_eq(
+            &tests,
+            &lookup(&mut engine, test_id, &QueryReadMemo::default()).unwrap()
+        ));
+        let (report, diagnostic, cold) = diagnose(&mut engine, &test_path);
+        assert!(Arc::ptr_eq(&tests, diagnostic.index.as_ref().unwrap()));
+        assert_eq!(report.items.len(), 1);
+        assert!(report.items[0].message.contains("VariantMissing"));
+        assert_eq!((cold.reads, cold.parses), (0, 0));
     }
 }

@@ -146,6 +146,12 @@ impl<'a> SourceProbe<'a> {
         })
     }
 
+    pub(super) fn accepts_fingerprint(&self, saved: SourceRevision, fingerprint: [u8; 32]) -> bool {
+        self.stamp == saved.stamp
+            && saved.source_sha256 == fingerprint
+            && self.check_unchanged().is_ok()
+    }
+
     #[cfg(test)]
     pub fn read(&self) -> io::Result<(Vec<u8>, SourceRevision)> {
         let mut bytes = Vec::new();

@@ -30,7 +30,6 @@ use super::SemanticTask;
 use super::{
     Engine, QueryProgress, QueryReadMemo,
     index::CompletionRead,
-    shared_disk::NeedsFullDeclarations,
     snapshot::{DocumentSnapshot, EngineSnapshot},
     source::{check_optional_cancelled, is_test_source},
 };
@@ -403,15 +402,21 @@ impl EngineSnapshot<'_> {
             return Ok(None);
         }
         let _detail_doc = rpc_telemetry::phase("detail_doc");
-        let source = optional_target(disk.load_documentation_foreground(&target.file, memo, None))?;
-        Ok(source.and_then(|source| declaration_markup(&source.declarations, target.range, caps)))
+        let Some(display) =
+            optional_target(disk.presentation_foreground(&target.file, &text, memo))?
+        else {
+            return Ok(None);
+        };
+        if !disk.can_document_presentation(&text, &display, true)? {
+            return Ok(None);
+        }
+        Ok(declaration_markup(&display, target.range, caps))
     }
 }
 
 fn optional_target<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(error) if error.is::<NeedsFullDeclarations>() => Ok(None),
         Err(error) => match error.downcast_ref::<io::Error>().map(io::Error::kind) {
             Some(io::ErrorKind::NotFound | io::ErrorKind::Interrupted) => {
                 Err(StaleCompletion.into())

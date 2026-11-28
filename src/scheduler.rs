@@ -343,7 +343,11 @@ impl Scheduler {
         connection: &Connection,
         now: Instant,
     ) -> Result<()> {
-        self.diagnostics.advance(engine, connection, now)
+        self.diagnostics.advance(engine, connection, now)?;
+        if let Some(load) = self.diagnostics.take_dependency_workspace() {
+            self.request_workspace_from(load, "pending_diagnostics");
+        }
+        Ok(())
     }
 
     pub(super) fn drain_diagnostic_refresh(&mut self) -> Vec<DiagnosticRefreshMark> {
@@ -815,7 +819,11 @@ impl Scheduler {
         connection: &Connection,
         completed: DiagnosticCompletion,
     ) -> Result<()> {
-        self.diagnostics.complete(engine, connection, completed)
+        self.diagnostics.complete(engine, connection, completed)?;
+        if let Some(load) = self.diagnostics.take_dependency_workspace() {
+            self.request_workspace_from(load, "pending_diagnostics");
+        }
+        Ok(())
     }
 
     pub(super) fn revalidate_diagnostics(

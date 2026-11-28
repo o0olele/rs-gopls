@@ -12,17 +12,62 @@ use super::{
     snapshot_key_for_path,
 };
 use crate::go_environment::GoEnvironment;
-use crate::semantic::Engine;
+use crate::semantic::disk_selection::DiskPackageSelection;
 use crate::semantic::index::IndexedSourceRevision;
 use crate::semantic::shared_disk::SharedDiskCache;
 use crate::semantic::snapshot::DocumentSnapshot;
 use crate::semantic::source::{check_cancelled, is_test_source};
+use crate::semantic::{Engine, GraphChanges};
 use crate::workspace::{DiagnosticFileObservation, Workspace, WorkspaceLoad, path_key};
 
 pub(crate) enum DiagnosticsPreparation<'a> {
     Pending(WorkspaceLoad),
     Ready(&'a DiagnosticReport),
     Cold(DiagnosticSnapshotKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewUnavailable {
+    Cancelled,
+    DiskRevisionChanged,
+    LargeFileRetentionBudget,
+    RetainedPackageContextUnavailable,
+    RetainedRangeUnmappable,
+    RetainedDependenciesChanged,
+    RetentionMergeFailed,
+    AnalysisFailed,
+    ReportKeyMismatch,
+    ReportStageMismatch,
+    IncompleteContext,
+    ReportEvicted,
+    ReportReplaced,
+    NoEligibleSubscriber,
+}
+
+impl PreviewUnavailable {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::DiskRevisionChanged => "disk_revision_changed",
+            Self::LargeFileRetentionBudget => "large_file_retention_budget",
+            Self::RetainedPackageContextUnavailable => "retained_package_context_unavailable",
+            Self::RetainedRangeUnmappable => "retained_range_unmappable",
+            Self::RetainedDependenciesChanged => "retained_dependencies_changed",
+            Self::RetentionMergeFailed => "retention_merge_failed",
+            Self::AnalysisFailed => "analysis_failed",
+            Self::ReportKeyMismatch => "report_key_mismatch",
+            Self::ReportStageMismatch => "report_stage_mismatch",
+            Self::IncompleteContext => "incomplete_context",
+            Self::ReportEvicted => "report_evicted",
+            Self::ReportReplaced => "report_replaced",
+            Self::NoEligibleSubscriber => "no_eligible_subscriber",
+        }
+    }
+}
+
+pub(super) enum DiagnosticAnalysis {
+    Report(DiagnosticReport),
+    Unavailable(PreviewUnavailable),
 }
 
 pub(crate) struct DiagnosticInput {
@@ -35,7 +80,16 @@ pub(crate) struct DiagnosticInput {
     overlays: HashMap<PathBuf, IndexedSourceRevision>,
     new_documents: HashSet<PathBuf>,
     file_changes: Arc<HashMap<PathBuf, DiagnosticFileObservation>>,
+    package_views: Option<CapturedPackageViews>,
     delivered: Option<DeliveredReport>,
+}
+
+struct CapturedPackageViews {
+    graph: u64,
+    epoch: u64,
+    graph_changes: GraphChanges,
+    overlay_selections: HashMap<PathBuf, DiskPackageSelection>,
+    blocked_paths: HashSet<PathBuf>,
 }
 
 impl Engine {
@@ -101,6 +155,36 @@ impl Engine {
             (overlays, self.state.new_documents.clone())
         };
         let delivered = self.diagnostics_cache.delivered(&key.path_key).cloned();
+        let package_views = if key.partial {
+            None
+        } else {
+            self.state
+                .shared_disk
+                .package_view_epoch()
+                .map(|epoch| CapturedPackageViews {
+                    graph: self.state.completion_graph_generation,
+                    epoch,
+                    graph_changes: self.state.graph_changes.clone(),
+                    overlay_selections: self
+                        .state
+                        .documents
+                        .keys()
+                        .filter_map(|path| {
+                            self.state
+                                .disk_package_selections
+                                .get(path)
+                                .map(|selection| (path.clone(), selection.clone()))
+                        })
+                        .collect(),
+                    blocked_paths: self
+                        .state
+                        .pending_package_watches
+                        .iter()
+                        .chain(self.state.pending_documents.keys())
+                        .cloned()
+                        .collect(),
+                })
+        };
         DiagnosticInput {
             workspace: if key.partial {
                 None
@@ -115,6 +199,7 @@ impl Engine {
             overlays,
             new_documents,
             file_changes: self.state.diagnostic_file_changes.clone(),
+            package_views,
             delivered,
         }
     }
@@ -161,7 +246,7 @@ impl DiagnosticInput {
         stage: DiagnosticStage,
         cancelled: &AtomicBool,
     ) -> Result<Option<DiagnosticReport>> {
-        self.analyze_with_stages(stage, cancelled, &mut None)
+        self.analyze_with_stages(stage, cancelled, &mut None, &mut None)
     }
 
     pub(crate) fn analyze_with_stages(
@@ -169,12 +254,20 @@ impl DiagnosticInput {
         stage: DiagnosticStage,
         cancelled: &AtomicBool,
         stages: &mut Option<Stages>,
+        preview_reason: &mut Option<PreviewUnavailable>,
     ) -> Result<Option<DiagnosticReport>> {
         let result = self.compute(stage, cancelled, stages);
         if check_cancelled(cancelled).is_err() {
+            *preview_reason = Some(PreviewUnavailable::Cancelled);
             return Ok(None);
         }
-        result
+        match result? {
+            DiagnosticAnalysis::Report(report) => Ok(Some(report)),
+            DiagnosticAnalysis::Unavailable(reason) => {
+                *preview_reason = Some(reason);
+                Ok(None)
+            }
+        }
     }
 
     fn compute(
@@ -182,12 +275,19 @@ impl DiagnosticInput {
         stage: DiagnosticStage,
         cancelled: &AtomicBool,
         stages: &mut Option<Stages>,
-    ) -> Result<Option<DiagnosticReport>> {
+    ) -> Result<DiagnosticAnalysis> {
         check_cancelled(cancelled)?;
         let mut engine = Engine::with_shared_disk(self.roots, self.environment, self.shared_disk);
         engine.state.workspace = self.workspace;
         engine.state.new_documents = self.new_documents;
         engine.state.diagnostic_file_changes = self.file_changes;
+        let package_view_epoch = self.package_views.map(|views| {
+            engine.state.completion_graph_generation = views.graph;
+            engine.state.graph_changes = views.graph_changes;
+            engine.state.disk_package_selections = views.overlay_selections;
+            engine.state.pending_package_watches = views.blocked_paths;
+            views.epoch
+        });
         engine.state.documents = self
             .overlays
             .into_iter()
@@ -203,17 +303,22 @@ impl DiagnosticInput {
             if let DiagnosticDocumentRevision::Disk { stamp, .. } = self.key.revision
                 && source.text.stamp != Some(stamp)
             {
-                return Ok(None);
+                return Ok(DiagnosticAnalysis::Unavailable(
+                    PreviewUnavailable::DiskRevisionChanged,
+                ));
             }
             engine
                 .state
                 .documents
                 .insert(self.key.path_key.clone(), source.into_indexed());
         }
-        let mut snapshot = engine.snapshot();
+        let mut snapshot = engine
+            .snapshot()
+            .with_package_view_epoch(package_view_epoch);
         let document = DocumentSnapshot::borrowed(&self.path, &snapshot.docs()[&self.key.path_key]);
         if stage == DiagnosticStage::Stage2 {
-            return analyze(&mut snapshot, &document, self.key, Some(cancelled), stages).map(Some);
+            return analyze(&mut snapshot, &document, self.key, Some(cancelled), stages)
+                .map(DiagnosticAnalysis::Report);
         }
 
         let delivered = self.delivered.filter(|_| !self.key.partial);
@@ -221,7 +326,9 @@ impl DiagnosticInput {
             .as_ref()
             .and_then(|previous| previous.retention(&self.key, document.indexed()));
         if delivered.is_some() && retention.is_none() {
-            return Ok(None);
+            return Ok(DiagnosticAnalysis::Unavailable(
+                PreviewUnavailable::LargeFileRetentionBudget,
+            ));
         }
         let dirty = retention
             .as_ref()
@@ -242,7 +349,7 @@ impl DiagnosticInput {
         )?;
         match retention {
             Some(previous) => previous.merge(report, verify, cancelled),
-            None => Ok(Some(report)),
+            None => Ok(DiagnosticAnalysis::Report(report)),
         }
     }
 }
@@ -273,6 +380,22 @@ mod tests {
             .capture_diagnostics(path, key)
             .analyze_at_stage(stage, &AtomicBool::new(false))
             .unwrap()
+    }
+
+    fn unavailable_preview(engine: &mut Engine, path: &Path) -> PreviewUnavailable {
+        let key = engine.diagnostic_key(path).unwrap();
+        let mut reason = None;
+        let report = engine
+            .capture_diagnostics(path, key)
+            .analyze_with_stages(
+                DiagnosticStage::Stage1,
+                &AtomicBool::new(false),
+                &mut None,
+                &mut reason,
+            )
+            .unwrap();
+        assert!(report.is_none());
+        reason.unwrap()
     }
 
     fn edit(engine: &mut Engine, path: &Path, version: i32, text: &str) {
@@ -543,10 +666,24 @@ mod tests {
         let path = project.write("main.go", "package sample\nvar old int\n");
         let mut engine = Engine::new(project.root.clone());
         let key = engine.diagnostic_key(&path).unwrap();
+        let preview = engine.capture_diagnostics(&path, key.clone());
         let input = engine.capture_diagnostics(&path, key);
 
         project.write("main.go", "package sample\nvar successor string\n");
         assert!(input.analyze(&AtomicBool::new(false)).unwrap().is_none());
+        let mut reason = None;
+        assert!(
+            preview
+                .analyze_with_stages(
+                    DiagnosticStage::Stage1,
+                    &AtomicBool::new(false),
+                    &mut None,
+                    &mut reason,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reason, Some(PreviewUnavailable::DiskRevisionChanged));
     }
 
     #[test]
@@ -679,7 +816,10 @@ mod tests {
         );
         edit(&mut engine, &path, 2, &after);
 
-        assert!(run(&mut engine, &path, DiagnosticStage::Stage1).is_none());
+        assert_eq!(
+            unavailable_preview(&mut engine, &path),
+            PreviewUnavailable::RetentionMergeFailed
+        );
         let second = run(&mut engine, &path, DiagnosticStage::Stage2).unwrap();
         assert!(
             second
@@ -726,7 +866,46 @@ mod tests {
         let current = engine.diagnostic_key(&path).unwrap();
         assert!(previous.snapshot.same_document(&current));
         assert_ne!(previous.snapshot, current);
-        assert!(run(&mut engine, &path, DiagnosticStage::Stage1).is_none());
+        assert_eq!(
+            unavailable_preview(&mut engine, &path),
+            PreviewUnavailable::RetainedDependenciesChanged
+        );
+        assert!(
+            run(&mut engine, &path, DiagnosticStage::Stage2)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn large_visible_report_exceeds_the_preview_source_budget() {
+        let project = TestProject::new();
+        let text = format!(
+            "package sample\nvar n int = \"bad\"\n// {}\n",
+            "x".repeat(1024 * 1024),
+        );
+        let path = project.write("sample.go", &text);
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["sample.go"], false)
+        ));
+        file(&mut engine, &path, &text);
+        let parsed = engine
+            .open_parse_wake()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            engine.complete_open_parse(parsed).unwrap(),
+            Some(path.clone())
+        );
+        assert!(!deliver(&mut engine, &path).items.is_empty());
+        edit(&mut engine, &path, 2, &text.replace("\"bad\"", "1"));
+        assert_eq!(
+            unavailable_preview(&mut engine, &path),
+            PreviewUnavailable::LargeFileRetentionBudget
+        );
         assert!(
             run(&mut engine, &path, DiagnosticStage::Stage2)
                 .unwrap()

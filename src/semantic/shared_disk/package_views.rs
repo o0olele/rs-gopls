@@ -3,6 +3,7 @@ use super::*;
 use crate::semantic::package_index::PackageLookup;
 use crate::semantic::resolver::is_predeclared_type;
 use crate::symbols::{SymbolKind, TypeRef, TypeRefKind};
+use telemetry::PackageOutcome;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(in crate::semantic) struct LivePackageKey {
@@ -25,7 +26,7 @@ pub(in crate::semantic) struct LivePackageView {
     pub(super) valid: AtomicBool,
     pub(super) persistent: OnceLock<(Digest, Digest)>,
     loaded_from_record: bool,
-    load_timing: Option<(Instant, AtomicBool)>,
+    load_timing: Option<(Option<Instant>, AtomicBool)>,
 }
 
 impl LivePackageView {
@@ -59,10 +60,14 @@ impl LivePackageView {
                     if let Some((loaded, reported)) = &self.load_timing
                         && !reported.swap(true, Ordering::Relaxed)
                     {
-                        telemetry::event!("stub_cache_package_consumed", {
-                            "document": telemetry::path_key(&self.directory),
-                            "ready_to_consume_ms": telemetry::elapsed(*loaded),
-                        });
+                        if let Some(summary) = telemetry::cache_summary() {
+                            summary.package(PackageOutcome::Consumed);
+                        } else if let Some(loaded) = loaded {
+                            telemetry::event!("stub_cache_package_consumed", {
+                                "document": telemetry::path_key(&self.directory),
+                                "ready_to_consume_ms": telemetry::elapsed(*loaded),
+                            });
+                        }
                     }
                     self.clone()
                 });
@@ -108,7 +113,7 @@ impl Default for PackageViews {
     fn default() -> Self {
         Self {
             epoch: 0,
-            cached: Lru::new(256, 16 * 1024 * 1024),
+            cached: Lru::new(256, PACKAGE_INDEX_BYTES),
             building: HashMap::new(),
             unavailable: Lru::new(256, 512 * 1024),
             persistent_checked: Lru::new(256, 512 * 1024),
@@ -182,11 +187,51 @@ impl PackageViews {
         for view in &retired.values {
             self.prune(view);
         }
-        retired.report("live_package_indexes");
+        retired.report(CacheKind::LivePackageIndexes);
     }
 }
 
 impl SharedDiskCache {
+    #[cfg(test)]
+    pub(in crate::semantic) fn package_index_weights(
+        &self,
+        key: &LivePackageKey,
+        index: &Arc<PackageDeclIndex>,
+    ) -> (Option<usize>, Option<usize>) {
+        let exact = self
+            .package_indexes
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .find_map(|(_, bytes, entry)| Arc::ptr_eq(entry, index).then_some(*bytes));
+        let live = self
+            .package_views
+            .lock()
+            .unwrap()
+            .cached
+            .entries
+            .get(key)
+            .and_then(|(_, bytes, view)| Arc::ptr_eq(&view.index, index).then_some(*bytes));
+        (exact, live)
+    }
+
+    pub(in crate::semantic) fn package_view_epoch(&self) -> Option<u64> {
+        Some(self.package_views.try_lock().ok()?.epoch)
+    }
+
+    pub(in crate::semantic) fn validated_package_index(
+        &self,
+        key: &LivePackageKey,
+        validate: impl FnOnce(&[PathBuf], &[PackageViewFile]) -> bool,
+    ) -> Option<Arc<PackageDeclIndex>> {
+        let view = self.package_views.lock().ok()?.cached.get(key)?.clone();
+        if view.current(key.graph) && validate(&view.index.files, &view.files) {
+            return view.index(None);
+        }
+        None
+    }
+
     pub(in crate::semantic) fn has_fresh_package_type_locations(
         &self,
         key: &LivePackageKey,
@@ -252,8 +297,9 @@ impl SharedDiskCache {
         epoch: u64,
         view: LivePackageView,
     ) -> Option<Arc<LivePackageView>> {
-        let weight = view.index.cache_weight()
-            + view.key.id.capacity()
+        let index_bytes = view.index.cache_weight();
+        let proof_bytes = size_of::<LivePackageView>()
+            + 2 * view.key.id.capacity()
             + view.directory.capacity()
             + view.files.len() * size_of::<PackageViewFile>()
             + view
@@ -265,9 +311,18 @@ impl SharedDiskCache {
         if views.epoch != epoch || views.cached.peek(&view.key).is_some() {
             return None;
         }
-        if weight > 4 * 1024 * 1024 {
-            views.reject(view.key, epoch);
-            Removal::OversizedReject.report("live_package_indexes", 1);
+        let weight = index_bytes + proof_bytes;
+        if weight > PACKAGE_INDEX_ITEM_BYTES {
+            let file_count = view.files.len();
+            views.reject(view.key.clone(), epoch);
+            drop(views);
+            trace::oversized_package(
+                CacheKind::LivePackageIndexes,
+                &view.key.id,
+                file_count,
+                index_bytes,
+                proof_bytes,
+            );
             return None;
         }
         let view = Arc::new(view);
@@ -329,6 +384,7 @@ impl SharedDiskCache {
                         })
                     })
                 {
+                    let stub_key = stub_key.filter(|_| index.current_type_sites(&files));
                     cache.publish_package_view(
                         epoch,
                         key.clone(),
@@ -397,7 +453,7 @@ impl SharedDiskCache {
         }
         let lookup = lookup.map(PackageLookup::into_owned);
         let context = telemetry::context();
-        let enqueued = telemetry::now();
+        let enqueued = trace::verbose_now();
         let abort = AbortOnDrop(Some({
             let cache = cache.clone();
             let key = key.clone();
@@ -409,20 +465,21 @@ impl SharedDiskCache {
             Box::new(move |_| {
                 telemetry::with_context(context, || {
                     let mut abort = abort;
-                    let started = telemetry::now();
+                    let started = trace::verbose_now();
                     let record = read_package_stub(&cache, locator, &directory, &paths);
-                    let prefetch = telemetry::now();
+                    let prefetch = trace::verbose_now();
                     if let Some((_, index, _)) = &record
                         && let Some(lookup) = lookup
                     {
                         cache.prefetch_package_candidate(index, lookup, builtin.as_deref());
                     }
-                    let publish = telemetry::now();
+                    let publish = trace::verbose_now();
                     if let Some((files, index, revision)) = record {
                         let mut view = LivePackageView::new(key.clone(), directory, files, index);
                         view.persistent = OnceLock::from((locator, revision));
                         view.loaded_from_record = true;
-                        view.load_timing = publish.map(|started| (started, AtomicBool::new(false)));
+                        view.load_timing =
+                            telemetry::enabled().then(|| (publish, AtomicBool::new(false)));
                         cache.install_package_view(epoch, view);
                     }
                     {
@@ -433,7 +490,9 @@ impl SharedDiskCache {
                                 .insert(key.clone(), epoch, key.id.capacity());
                         }
                     }
-                    if let Some((((enqueued, started), prefetch), publish)) =
+                    if let Some(summary) = telemetry::cache_summary() {
+                        summary.package(PackageOutcome::Ready);
+                    } else if let Some((((enqueued, started), prefetch), publish)) =
                         enqueued.zip(started).zip(prefetch).zip(publish)
                     {
                         telemetry::event!("stub_cache_package_ready", {
@@ -471,7 +530,7 @@ impl SharedDiskCache {
         };
         let candidate = index.candidates(lookup).first().copied();
         let loaded = candidate.and_then(|ordinal| {
-            self.load_file_stub(&index.files[ordinal], None)
+            self.load_file_stub(&index.files[ordinal as usize], None)
                 .ok()
                 .flatten()
         });

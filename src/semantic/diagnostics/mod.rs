@@ -28,7 +28,7 @@ use super::snapshot::{DocumentSnapshot, EngineSnapshot};
 use super::source::{is_test_source, node_text};
 use crate::workspace::{Package, Workspace};
 
-pub(crate) use worker::{DiagnosticInput, DiagnosticsPreparation};
+pub(crate) use worker::{DiagnosticInput, DiagnosticsPreparation, PreviewUnavailable};
 
 pub(super) use declarations::DiagnosticPackageNames;
 pub(super) use syntax::{has_reliable_declarations, has_reliable_package_scope};
@@ -36,7 +36,7 @@ pub(super) use syntax::{has_reliable_declarations, has_reliable_package_scope};
 pub(crate) use cache::{DiagnosticKeys, DiagnosticsCache};
 pub(super) use imports::local_imports;
 use inputs::diagnostics_view;
-pub(crate) use inputs::snapshot_key_for_path;
+pub(crate) use inputs::{DiagnosticKeyStatus, snapshot_key_for_path};
 pub(super) use local_fixes::local_variable_fixes;
 pub(crate) use model::{
     ContextCompleteness, DiagnosticCode, DiagnosticFixData, DiagnosticItem, DiagnosticProvenance,

@@ -14,6 +14,14 @@ pub(in crate::semantic) struct DirectoryObservations {
 type DirectoryEntries = std::collections::HashMap<std::ffi::OsString, FileObservation>;
 
 impl DirectoryObservations {
+    #[cfg(test)]
+    pub(in crate::semantic) fn enumerated_directories(&self) -> usize {
+        #[cfg(windows)]
+        return self.directories.values().flatten().count();
+        #[cfg(not(windows))]
+        0
+    }
+
     pub(in crate::semantic) fn observe(&mut self, path: &Path) -> Option<FileObservation> {
         self.listed(path)
             .or_else(|| FileObservation::read(path).ok())

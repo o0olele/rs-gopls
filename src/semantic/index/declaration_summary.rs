@@ -1,4 +1,4 @@
-use std::hash::{DefaultHasher, Hash, Hasher};
+use sha2::{Digest, Sha256};
 
 use tree_sitter::Node;
 
@@ -12,17 +12,15 @@ const DEPTH_LIMIT: usize = 128;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(in crate::semantic) struct DeclarationSummary {
-    fingerprint: u64,
+    digest: [u8; 32],
     records: Box<[u8]>,
 }
 
-impl Hash for DeclarationSummary {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.fingerprint.hash(state);
-    }
-}
-
 impl DeclarationSummary {
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
     pub(in crate::semantic) fn records(&self) -> &[u8] {
         &self.records
     }
@@ -31,10 +29,8 @@ impl DeclarationSummary {
         if records.len() > BYTE_LIMIT {
             return None;
         }
-        let mut hasher = DefaultHasher::new();
-        records.hash(&mut hasher);
         Some(Self {
-            fingerprint: hasher.finish(),
+            digest: Sha256::digest(&records).into(),
             records,
         })
     }

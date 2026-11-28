@@ -3,17 +3,6 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug)]
-pub(in crate::semantic) struct NeedsFullDeclarations;
-
-impl std::fmt::Display for NeedsFullDeclarations {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("source requires full Go declaration recovery")
-    }
-}
-
-impl std::error::Error for NeedsFullDeclarations {}
-
 impl SharedDiskCache {
     pub(in crate::semantic) fn declarations_snapshot(
         &self,
@@ -23,29 +12,15 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
-        self.projected_snapshot(
-            parser,
-            path,
-            text,
-            cancelled,
-            probe,
-            DeclarationProducer::Stub,
-        )
-    }
-
-    pub(super) fn projected_snapshot(
-        &self,
-        parser: &mut Parser,
-        path: &Path,
-        text: NavigationText,
-        cancelled: Option<&AtomicBool>,
-        probe: Option<&NavigationProbe>,
-        producer: DeclarationProducer,
-    ) -> Result<PreparedDeclarations> {
         let key = ContentKey::new(&text);
         let declarations =
-            self.project_declarations(path, &key, cancelled, probe, producer, |slot, trace| {
-                let produce = self.declaration_job(path.to_owned(), key.clone(), producer, trace);
+            self.project_declarations(path, &key, cancelled, probe, |slot, trace| {
+                let produce = self.declaration_job(
+                    path.to_owned(),
+                    key.clone(),
+                    text.read_ticket.clone(),
+                    trace,
+                );
                 Self::dispatch_parse(parser, slot, trace, produce)
             })?;
         Ok(PreparedDeclarations::from_text(
@@ -66,38 +41,37 @@ impl SharedDiskCache {
             text: source.text.clone(),
             overlay_syntax: None,
         };
-        self.project_declarations(
-            &source.path,
-            &key,
-            cancelled,
-            None,
-            DeclarationProducer::Stub,
-            |slot, trace| {
-                let abort = self.abort_parse(&key, DeclarationProducer::Stub);
-                let produce = move |source: &IndexedSource, cache: &Self, key: &ContentKey| {
-                    let mut abort = abort;
-                    let result = trace::measure(trace, "index", None, || {
-                        cache.collect_declarations(&source.path, source)
-                    });
-                    cache.publish_declarations(key, DeclarationProducer::Stub, result);
-                    abort.0.take();
-                };
-                // The full snapshot already verifies the syntax and byte positions.
-                // Refill the bounded declaration cache without parsing it again.
-                if let Some(slot) = slot {
-                    let revision = source.revision();
-                    let cache = self.clone();
-                    let key = key.clone();
-                    slot.submit_traced(
-                        trace,
-                        Box::new(move |_| produce(&revision.into_indexed(), &cache, &key)),
-                    )
-                } else {
-                    produce(source, self, &key);
-                    Ok(())
-                }
-            },
-        )
+        self.project_declarations(&source.path, &key, cancelled, None, |slot, trace| {
+            let abort = self.abort_parse(&key, DeclarationProducer::Stub);
+            let produce = move |source: &IndexedSource, cache: &Self, key: &ContentKey| {
+                let mut abort = abort;
+                let result = trace::measure(trace, FlightPhase::Index, None, || {
+                    cache.collect_declarations(&source.path, source)
+                });
+                cache.publish_declarations(
+                    &source.path,
+                    key,
+                    DeclarationProducer::Stub,
+                    result,
+                    trace,
+                );
+                abort.0.take();
+            };
+            // The full snapshot already verifies the syntax and byte positions.
+            // Refill the bounded declaration cache without parsing it again.
+            if let Some(slot) = slot {
+                let revision = source.revision();
+                let cache = self.clone();
+                let key = key.clone();
+                slot.submit_traced(
+                    trace,
+                    Box::new(move |_| produce(&revision.into_indexed(), &cache, &key)),
+                )
+            } else {
+                produce(source, self, &key);
+                Ok(())
+            }
+        })
     }
 
     fn project_declarations(
@@ -106,7 +80,6 @@ impl SharedDiskCache {
         key: &ContentKey,
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
-        producer: DeclarationProducer,
         produce: impl FnOnce(Option<LoadSlot>, Option<FlightTrace>) -> Result<()>,
     ) -> Result<Arc<SharedDeclarations>> {
         loop {
@@ -114,7 +87,7 @@ impl SharedDiskCache {
             let mut slot = None;
             let request = {
                 let mut parsed = self.parsed.lock().unwrap();
-                parsed.request_declarations(key, &self.wake.0, producer, || {
+                parsed.request_declarations(key, &self.wake.0, DeclarationProducer::Stub, || {
                     self.reserve_for(cancelled, &mut slot)
                 })
             };
@@ -125,15 +98,7 @@ impl SharedDiskCache {
                     diagnostic_cold_parse(path);
                     #[cfg(test)]
                     self.test_event(&path_key(path), CacheEvent::WaitDeclarations);
-                    match flight.wait(cancelled) {
-                        Err(error)
-                            if error.is::<NeedsFullDeclarations>()
-                                && producer == DeclarationProducer::Stub =>
-                        {
-                            continue;
-                        }
-                        result => return result,
-                    }
+                    return flight.wait(cancelled);
                 }
                 SourceRequest::Produce(flight) => {
                     let _parse = sample(probe, |counts| &mut counts.parse);
@@ -210,14 +175,14 @@ impl SharedDiskCache {
         &self,
         path: PathBuf,
         key: ContentKey,
-        producer: DeclarationProducer,
+        ticket: Option<FileReadTicket>,
         trace: Option<FlightTrace>,
     ) -> impl FnOnce(&mut Parser) + Send + 'static {
         let cache = self.clone();
-        let abort = self.abort_parse(&key, producer);
+        let abort = self.abort_parse(&key, DeclarationProducer::Stub);
         move |parser| {
             let mut abort = abort;
-            cache.produce_declarations(parser, &path, &key, producer, trace);
+            cache.produce_declarations(parser, &path, &key, ticket.as_ref(), trace);
             abort.0.take();
         }
     }
@@ -274,16 +239,24 @@ impl SharedDiskCache {
         parser: &mut Parser,
         path: &Path,
         key: &ContentKey,
-        producer: DeclarationProducer,
+        ticket: Option<&FileReadTicket>,
         trace: Option<FlightTrace>,
     ) {
+        let producer = DeclarationProducer::Stub;
         let full = self.parsed.lock().unwrap().cached.get(key).cloned();
         if let Some(revision) = full {
             let source = revision.as_ref().clone().into_indexed();
-            let result = trace::measure(trace, "index", None, || {
+            let result = trace::measure(trace, FlightPhase::Index, None, || {
                 self.collect_declarations(path, &source)
             });
-            self.publish_declarations(key, producer, result);
+            self.publish_declarations(path, key, producer, result, trace);
+            return;
+        }
+
+        if let Some(ticket) = ticket
+            && let Some(prepared) = self.hydrate_file_stub(path, key, ticket)
+        {
+            self.publish_declarations(path, key, producer, Ok(prepared.declarations), trace);
             return;
         }
 
@@ -291,17 +264,13 @@ impl SharedDiskCache {
         self.test_event(&path_key(path), CacheEvent::Declarations);
         let projected = scan_function_bodies(&key.text)
             .map(|bodies| {
-                if self.stub_active() {
-                    telemetry::event!("stub_cache", {
-                        "outcome": "parse", "kind": "file", "document": telemetry::path_key(&path_key(path)),
-                    });
-                }
+                self.note_stub_parse(path);
                 let mode = if bodies.is_empty() {
                     "full"
                 } else {
                     "body_elided"
                 };
-                trace::measure(trace, "parse", Some(mode), || {
+                trace::measure(trace, FlightPhase::Parse, Some(mode), || {
                     Source::try_parse_dependency_declarations(
                         parser,
                         path,
@@ -317,7 +286,7 @@ impl SharedDiskCache {
                 Some(source)
                     if has_reliable_package_scope(source.tree.root_node(), Some(&SHARED_LOAD))? =>
                 {
-                    trace::measure(trace, "index", None, || {
+                    trace::measure(trace, FlightPhase::Index, None, || {
                         self.collect_declarations(path, &IndexedSource::new(source, None))
                     })
                     .map(Some)
@@ -325,14 +294,13 @@ impl SharedDiskCache {
                 _ => Ok(None),
             });
         match projected {
-            Ok(None) if producer == DeclarationProducer::Stub => {
-                self.fallback_to_full(parser, path, key, trace)
-            }
-            Ok(None) => self.publish_declarations(key, producer, Err(NeedsFullDeclarations.into())),
+            Ok(None) => self.fallback_to_full(parser, path, key, trace),
             result => self.publish_declarations(
+                path,
                 key,
                 producer,
                 result.map(|declarations| declarations.expect("successful projection")),
+                trace,
             ),
         }
     }
@@ -374,10 +342,10 @@ impl SharedDiskCache {
         };
         if let Some(revision) = full {
             let source = revision.as_ref().clone().into_indexed();
-            let result = trace::measure(trace, "index", None, || {
+            let result = trace::measure(trace, FlightPhase::Index, None, || {
                 self.collect_declarations(path, &source)
             });
-            self.publish_declarations(key, DeclarationProducer::Stub, result);
+            self.publish_declarations(path, key, DeclarationProducer::Stub, result, trace);
         } else {
             self.full_job(
                 path.to_owned(),
@@ -408,18 +376,14 @@ impl SharedDiskCache {
         trace: Option<FlightTrace>,
         parse_mode: &'static str,
     ) {
-        if self.stub_active() {
-            telemetry::event!("stub_cache", {
-                "outcome": "parse", "kind": "file", "document": telemetry::path_key(&path_key(path)),
-            });
-        }
+        self.note_stub_parse(path);
         #[cfg(test)]
         self.test_event(&path_key(path), CacheEvent::Parse);
-        let result = trace::measure(trace, "parse", Some(parse_mode), || {
+        let result = trace::measure(trace, FlightPhase::Parse, Some(parse_mode), || {
             Source::parse_cancellable(parser, path, key.text.clone(), &SHARED_LOAD)
         })
         .and_then(|source| {
-            trace::measure(trace, "index", None, || {
+            trace::measure(trace, FlightPhase::Index, None, || {
                 IndexedSourceRevision::from_disk_source(source, &SHARED_LOAD)
             })
             .map(|(revision, nodes)| (Arc::new(revision), nodes))
@@ -468,15 +432,18 @@ impl SharedDiskCache {
                 declarations.handoff(full);
             }
             let declarations = match source {
-                Some(source) => trace::measure(declarations_trace, "index", None, || {
-                    self.collect_declarations(path, &source)
-                }),
+                Some(source) => {
+                    trace::measure(declarations_trace, FlightPhase::Index, None, || {
+                        self.collect_declarations(path, &source)
+                    })
+                }
                 None => Err(anyhow::anyhow!(
                     "full Go parse failed: {:#}",
                     result.as_ref().err().unwrap()
                 )),
             };
-            let declarations = Self::weigh_declarations(key, declarations);
+            let declarations =
+                Self::weigh_declarations(path, key, declarations, declarations_trace);
             parsed = self.parsed.lock().unwrap();
             Some(declarations)
         } else {
@@ -500,36 +467,77 @@ impl SharedDiskCache {
         full.finish(result);
         parsed.retire_flights(key);
         drop(parsed);
-        retired_full.report("full_ast");
-        if let Some(retired) = retired_declarations {
-            retired.report("declarations");
+        retired_full.report(CacheKind::FullAst);
+        if let Some((retired, pool)) = retired_declarations {
+            retired.report(pool);
         }
-        Removal::Recovery.report("declarations", usize::from(superseded.is_some()));
+        Removal::Recovery.report(CacheKind::Declarations, usize::from(superseded.is_some()));
     }
 
     pub(super) fn publish_declarations(
         &self,
+        path: &Path,
         key: &ContentKey,
         producer: DeclarationProducer,
         result: Result<Arc<SharedDeclarations>>,
+        trace: Option<FlightTrace>,
     ) {
-        let result = Self::weigh_declarations(key, result);
-        let retired = self
+        let result = Self::weigh_declarations(path, key, result, trace);
+        let (retired, pool) = self
             .parsed
             .lock()
             .unwrap()
             .publish_declarations(key, producer, result);
-        retired.report("declarations");
+        retired.report(pool);
     }
 
     fn weigh_declarations(
+        path: &Path,
         key: &ContentKey,
         result: Result<Arc<SharedDeclarations>>,
+        trace: Option<FlightTrace>,
     ) -> Result<(Arc<SharedDeclarations>, usize)> {
         result.map(|declarations| {
-            let weight = declarations
-                .cache_weight()
-                .saturating_add(key.text.capacity());
+            let source = key.text.capacity();
+            let weight = declarations.cache_weight().saturating_add(source);
+            if weight > LARGE_DECLARATION_ITEM_BYTES && telemetry::enabled() {
+                let core = declarations.weights();
+                if let Some(summary) = telemetry::cache_summary() {
+                    let largest = [
+                        ("source_capacity", source),
+                        ("file_index", core.index),
+                        ("diagnostic_outline", core.outline),
+                        ("other_declarations", core.remaining),
+                    ]
+                    .into_iter()
+                    .max_by_key(|(_, bytes)| *bytes)
+                    .unwrap();
+                    summary.reject(telemetry::Rejection {
+                        cache: CacheKind::LargeDeclarations,
+                        object: telemetry::object_key(&path_key(path)),
+                        weight,
+                        limit: LARGE_DECLARATION_ITEM_BYTES,
+                        size: telemetry::RejectionSize::SourceCapacity(source),
+                        largest,
+                        flight_id: trace.map(FlightTrace::id),
+                    });
+                } else if telemetry::verbose() {
+                    telemetry::event!("shared_disk_lru", {
+                        "cache": "large_declarations",
+                        "reason": "oversized_reject",
+                        "count": 1,
+                        "document": telemetry::path_key(&path_key(path)),
+                        "weight_bytes": weight,
+                        "limit_bytes": LARGE_DECLARATION_ITEM_BYTES,
+                        "weight_parts": {
+                            "source_capacity": source,
+                            "file_index": core.index,
+                            "diagnostic_outline": core.outline,
+                            "other_declarations": core.remaining,
+                        },
+                    });
+                }
+            }
             (declarations, weight)
         })
     }
@@ -595,38 +603,49 @@ impl Parsed {
         key: &ContentKey,
         producer: DeclarationProducer,
         result: Result<(Arc<SharedDeclarations>, usize)>,
-    ) -> Retired<DeclarationProjection> {
+    ) -> (Retired<DeclarationProjection>, CacheKind) {
         let Some(loads) = self.loading.get_mut(key) else {
-            return Retired::empty();
+            return (Retired::empty(), CacheKind::Declarations);
         };
         if loads
             .declarations
             .as_ref()
             .is_none_or(|(owner, _)| *owner != producer)
         {
-            return Retired::empty();
+            return (Retired::empty(), CacheKind::Declarations);
         }
         let (_, flight) = loads.declarations.take().unwrap();
         let mut retired = Retired::empty();
+        let mut pool = CacheKind::Declarations;
         let result = result.map(|(declarations, weight)| {
-            if weight <= DECLARATION_ITEM_BYTES {
+            if weight <= LARGE_DECLARATION_ITEM_BYTES {
                 let projection = if declarations.reliable_package_scope {
                     DeclarationProjection::Reliable(declarations.clone())
                 } else {
                     DeclarationProjection::FullRecovery(declarations.clone())
                 };
-                retired = self.declarations.insert(key.clone(), projection, weight);
+                let (destination, other) = if weight <= DECLARATION_ITEM_BYTES {
+                    (
+                        &mut self.declarations.ordinary,
+                        &mut self.declarations.large,
+                    )
+                } else {
+                    pool = CacheKind::LargeDeclarations;
+                    (
+                        &mut self.declarations.large,
+                        &mut self.declarations.ordinary,
+                    )
+                };
+                retired = destination.insert(key.clone(), projection, weight);
+                retired.values.extend(other.remove(key));
             } else {
                 retired.values.extend(self.declarations.remove(key));
-                if telemetry::enabled() {
-                    retired.record(Removal::OversizedReject, 1);
-                    retired.record(Removal::Replacement, retired.values.len());
-                }
+                pool = CacheKind::LargeDeclarations;
             }
             declarations
         });
         flight.finish(result);
         self.retire_flights(key);
-        retired
+        (retired, pool)
     }
 }

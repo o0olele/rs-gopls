@@ -304,8 +304,8 @@ impl<'w> Resolver<'w, '_> {
                 if path_key(&path) == path_key(&source.path) {
                     return self.present_at(source, range, from);
                 }
-                if let Some(declarations) = self.indexes.declaration_source(&path)?
-                    && let Some(declaration) = declarations.presentation.get(&range)
+                if let Some(display) = self.indexes.presentation_source(&path)?
+                    && let Some(declaration) = display.presentation.get(&range)
                     && let Some((signature, documentation)) = declaration.hover()
                 {
                     return Ok(Some(Presentation {
@@ -402,7 +402,8 @@ impl<'w> Resolver<'w, '_> {
         let Some(symbol) = lookup(&declarations.index.symbols) else {
             return Ok(None);
         };
-        if let Some(declaration) = declarations.presentation.get(&symbol.range)
+        if let Some(display) = optional_sdk_read(self.indexes.presentation_source(&path))?.flatten()
+            && let Some(declaration) = display.presentation.get(&symbol.range)
             && let Some((signature, documentation)) = declaration.hover()
         {
             return Ok(Some(Presentation {
