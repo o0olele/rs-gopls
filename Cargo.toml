@@ -1,6 +1,4 @@
 [workspace]
-members = ["zed-extension"]
-default-members = ["."]
 resolver = "3"
 
 [package]
