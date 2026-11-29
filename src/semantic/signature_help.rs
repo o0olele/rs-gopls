@@ -811,6 +811,41 @@ func run(box helper.IntBox, value Embedded) {
     }
 
     #[test]
+    fn method_expressions_show_the_explicit_type_parameter_receiver() {
+        for (declaration, parameters, active) in [
+            (
+                "func call[T Contract](t T) { T.Run(|t, 0) }\n",
+                &["T", "value int"][..],
+                0,
+            ),
+            (
+                "func (Box[U]) call(t U) { (U).Run(t, |0) }\n",
+                &["U", "value int"][..],
+                1,
+            ),
+            (
+                "func call[T Contract](t T) { method := T.Run; method(|t, 0) }\n",
+                &["T", "value int"][..],
+                0,
+            ),
+            (
+                "func call[T Contract](t T) { t.Run(|0) }\n",
+                &["value int"][..],
+                0,
+            ),
+        ] {
+            let (text, position) = marked(&format!(
+                "package main\ntype Contract interface {{ Run(value int) }}\n\
+                 type Box[T Contract] struct {{}}\n{declaration}"
+            ));
+            let (mut engine, path) = open(&text);
+            let help = lookup(&mut engine, &path, position)
+                .unwrap_or_else(|| panic!("missing signature for {declaration}"));
+            assert_call(&help, parameters, Some(active));
+        }
+    }
+
+    #[test]
     fn infers_partial_and_variadic_generic_arguments() {
         let header = "package main\nfunc Pair[A, B any](first A, second B, more ...B) {}\n";
         for (tail, expected, active) in [

@@ -9,6 +9,7 @@ use anyhow::Result;
 use lsp_types::{Position, Range};
 use tree_sitter::Node;
 
+use super::implementation::method_sets::MethodReceiver;
 use super::index::{IndexReader, SourceRev};
 use super::inference_memo::{InferenceKey, InferenceMemo, InferenceMode, Lookup};
 use super::navigation_trace::record;
@@ -18,8 +19,8 @@ use super::source::{
     is_type_declaration, node_text,
 };
 use crate::scope::{
-    declaration_binding, lexical_binding, lexical_binding_cancellable, receiver_type_parameters,
-    reference_binding,
+    declaration_binding, is_interface_method_name, lexical_binding, lexical_binding_cancellable,
+    receiver_type_parameters, reference_binding,
 };
 use crate::symbols::{
     self, Container, FunctionSignature, GenericParameter, InlineType, Symbol, SymbolKind,
@@ -36,6 +37,9 @@ pub(crate) struct TypeIdentity<'w> {
     pub(super) pointers: u8,
     pub(super) addressable: bool,
     pub(super) type_expression: bool,
+    // A type parameter is resolved through its constraint for member lookup.
+    // Method expressions still present the explicitly named receiver type.
+    pub(super) type_parameter_name: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -59,7 +63,7 @@ pub(super) enum TypeKind<'w> {
     },
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 pub(super) enum TypeKey {
     Named(*const Package, String),
     Inline(PathBuf, Position),
@@ -73,6 +77,7 @@ impl<'w> TypeIdentity<'w> {
             pointers,
             addressable: false,
             type_expression: false,
+            type_parameter_name: None,
         }
     }
 
@@ -147,6 +152,12 @@ struct MemberPath<'w> {
     fields_only: bool,
 }
 
+enum InterfaceSelection<'w> {
+    Missing,
+    Found(ResolvedSymbol<'w>),
+    Conflict,
+}
+
 // Unexported names of different packages are independent selector names.
 type MemberKey<'w> = (String, Option<&'w str>);
 
@@ -197,8 +208,11 @@ pub(super) struct Resolver<'w, 'idx> {
     pub(super) indexes: IndexReader<'idx>,
     pub(super) inference_memo: InferenceMemo<'w>,
     symbols: Option<SymbolMemo<'w>>,
+    pub(super) implementation_methods: Option<super::implementation::method_sets::MethodMemo>,
     #[cfg(test)]
     symbol_memo_hits: usize,
+    #[cfg(test)]
+    embedded_interface_visits: usize,
 }
 
 type SymbolMemo<'w> = HashMap<&'w str, PackageSymbols<'w>>;
@@ -222,9 +236,18 @@ impl<'w, 'idx> Resolver<'w, 'idx> {
             indexes,
             inference_memo: InferenceMemo::new(),
             symbols: memoize_symbols.then(HashMap::new),
+            implementation_methods: None,
             #[cfg(test)]
             symbol_memo_hits: 0,
+            #[cfg(test)]
+            embedded_interface_visits: 0,
         }
+    }
+
+    pub(super) fn memoize_implementation(&mut self) {
+        self.symbols.get_or_insert_with(HashMap::new);
+        self.implementation_methods
+            .get_or_insert_with(Default::default);
     }
 }
 
@@ -572,6 +595,12 @@ impl<'w> Resolver<'w, '_> {
         source: &Source,
         name: Node<'_>,
     ) -> Result<Option<(PathBuf, Range)>> {
+        if is_interface_method_name(name) {
+            record(self.indexes.navigation, |counts| {
+                counts.definition_route = "member"
+            });
+            return Ok(Some((source.path.clone(), source.range(name))));
+        }
         let identifier = node_text(name, &source.text);
         if let Some(binding) = lexical_binding(name, identifier, &source.text) {
             record(self.indexes.navigation, |counts| {
@@ -706,8 +735,8 @@ impl<'w> Resolver<'w, '_> {
         }
         let mut frontier: Vec<(TypeIdentity<'w>, Vec<TypeKey>)> = vec![(ty.clone(), Vec::new())];
 
-        // A unique match at the shallowest embedding depth wins. Distinct
-        // paths to the same declaration are still ambiguous for struct fields.
+        // A unique match at the shallowest struct field depth wins. Each
+        // embedded interface contributes its entire method set at that depth.
         for _ in 0..MAX_TYPE_DEPTH {
             let mut next = Vec::new();
             let mut found = None;
@@ -745,6 +774,21 @@ impl<'w> Resolver<'w, '_> {
                     let Some((file, details, substitutions)) = self.type_context(&owner)? else {
                         break;
                     };
+                    if details.interface && promote {
+                        if details.embedded.is_empty() {
+                            break;
+                        }
+                        match self.embedded_interface_method(from, owner, name)? {
+                            InterfaceSelection::Found(method) if found.is_none() && !blocked => {
+                                found = Some(method);
+                            }
+                            InterfaceSelection::Found(_) | InterfaceSelection::Conflict => {
+                                return Ok(None);
+                            }
+                            InterfaceSelection::Missing => {}
+                        }
+                        break;
+                    }
                     let index = self.indexes.file_index(&file)?;
                     if let Some(base) = details.alias.or_else(|| {
                         inherited = true;
@@ -792,6 +836,91 @@ impl<'w> Resolver<'w, '_> {
         }
         self.inference_memo.transient();
         Ok(None)
+    }
+
+    fn embedded_interface_method(
+        &mut self,
+        from: &Package,
+        mut ty: TypeIdentity<'w>,
+        name: &str,
+    ) -> Result<InterfaceSelection<'w>> {
+        // The outer walk has already accounted for an indirect struct receiver.
+        ty.pointers = 0;
+        let mut frontier = vec![(ty, Vec::new())];
+        let mut seen = HashSet::new();
+        while !frontier.is_empty() {
+            let mut found = None;
+            let mut descend = Vec::new();
+            for (ty, mut ancestors) in frontier {
+                self.check_cancelled()?;
+                let original = ty.key();
+                if !seen.insert(MethodReceiver::of(&ty)) {
+                    continue;
+                }
+                let Some((owner, file, details, substitutions)) = self.constraint_interface(ty)?
+                else {
+                    continue;
+                };
+                let Some(key) = owner.key() else {
+                    continue;
+                };
+                if ancestors.len() >= MAX_TYPE_DEPTH || ancestors.contains(&key) {
+                    self.inference_memo.transient();
+                    continue;
+                }
+                if original.as_ref() != Some(&key) && !seen.insert(MethodReceiver::of(&owner)) {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    self.embedded_interface_visits += 1;
+                }
+                if (is_exported(name) || std::ptr::eq(from, owner.package))
+                    && let Some(mut method) = self.direct_member(&owner, name, false)?
+                {
+                    method.receiver = Some(owner);
+                    if let Some(previous) = &found {
+                        if !self.identical_interface_methods(previous, &method)? {
+                            return Ok(InterfaceSelection::Conflict);
+                        }
+                    } else {
+                        found = Some(method);
+                    }
+                } else if found.is_none() && !details.embedded.is_empty() {
+                    ancestors.push(key);
+                    descend.push((
+                        owner.package,
+                        file,
+                        details.embedded,
+                        substitutions,
+                        ancestors,
+                    ));
+                }
+            }
+            if let Some(method) = found {
+                // Compare all direct declarations at the winning depth, but
+                // leave deeper embedding paths untouched.
+                return Ok(InterfaceSelection::Found(method));
+            }
+
+            frontier = Vec::new();
+            for (package, file, embedded, substitutions, ancestors) in descend {
+                let imports = &self.indexes.file_index(&file)?.imports;
+                for reference in embedded {
+                    if let Some(embedded) = materialize_type(
+                        self.workspace,
+                        package,
+                        &file,
+                        imports,
+                        reference,
+                        &substitutions,
+                    ) {
+                        frontier.push((embedded, ancestors.clone()));
+                    }
+                }
+            }
+        }
+        Ok(InterfaceSelection::Missing)
     }
 
     /// Enumerates declarations in the supplied package view. An imported
@@ -1392,14 +1521,17 @@ impl<'w> Resolver<'w, '_> {
         name: &str,
         receiver: Option<&str>,
     ) -> Result<Option<ResolvedSymbol<'w>>> {
+        let lookup = PackageLookup::Symbol(name, receiver);
         if self.indexes.reference_dependencies.is_some() {
-            let match_ = self.indexes.find_reference_index(package, name, |index| {
-                match receiver {
-                    Some(ty) => index.symbols.member(ty, name),
-                    None => index.symbols.declaration(name),
-                }
-                .cloned()
-            })?;
+            let match_ = self
+                .indexes
+                .find_reference_index(package, lookup, |index| {
+                    match receiver {
+                        Some(ty) => index.symbols.member(ty, name),
+                        None => index.symbols.declaration(name),
+                    }
+                    .cloned()
+                })?;
             return Ok(match_.map(|(file, symbol)| ResolvedSymbol {
                 package,
                 file,
@@ -1409,7 +1541,6 @@ impl<'w> Resolver<'w, '_> {
                 completion_revision: None,
             }));
         }
-        let lookup = PackageLookup::Symbol(name, receiver);
         let files = self.indexes.lookup_files(package, Some(lookup))?;
         let candidates = files.iter(lookup);
         if self.indexes.navigation.is_some()
@@ -1431,7 +1562,8 @@ impl<'w> Resolver<'w, '_> {
                         |names| names.may_declare(name),
                     )?
                 } else {
-                    Some(self.indexes.lookup_file_index(&files, ordinal, file)?)
+                    self.indexes
+                        .lookup_readable_file_index(&files, ordinal, file)?
                 };
             let Some(index) = index.map(|index| &index.symbols) else {
                 continue;
@@ -1722,7 +1854,11 @@ impl<'w> Resolver<'w, '_> {
         depth: usize,
     ) -> Result<Option<TypeIdentity<'w>>> {
         let owner = binding.name.parent();
-        let result = if let Some(ty) = binding.explicit_type {
+        let result = if owner
+            .is_some_and(|node| matches!(node.kind(), "type_parameter_declaration" | "type_elem"))
+        {
+            self.source_type_checked(from, source, binding.name)?
+        } else if let Some(ty) = binding.explicit_type {
             self.source_type_checked(from, source, ty)?
         } else if let Some(initializer) = binding.initializer {
             self.infer_type(from, source, initializer, depth + 1, binding.result_index)?
@@ -1730,8 +1866,13 @@ impl<'w> Resolver<'w, '_> {
             None
         };
         Ok(result.map(|mut ty| {
-            ty.type_expression = owner.is_some_and(is_type_declaration);
+            ty.type_expression = owner.is_some_and(is_lexical_type_owner);
             ty.addressable = !ty.type_expression && owner.is_none_or(|n| n.kind() != "const_spec");
+            if owner.is_some_and(|node| {
+                matches!(node.kind(), "type_parameter_declaration" | "type_elem")
+            }) {
+                ty.type_parameter_name = Some(node_text(binding.name, &source.text).into());
+            }
             ty
         }))
     }
@@ -3480,6 +3621,266 @@ mod enumeration_tests {
                     ["BaseOnly", "Extra", "OtherOnly", "Shared"]
                 );
                 assert!(members.iter().all(|member| member.embedded_path.is_empty()));
+            },
+        );
+    }
+
+    #[test]
+    fn resolves_interface_diamonds_without_collapsing_struct_selectors() {
+        with_resolver(
+            concat!(
+                "package sample\n",
+                "type Base interface { Run() }\n",
+                "type Left interface { Base }\ntype Right interface { Base }\n",
+                "type Combined interface { Left; Right }\n",
+                "type Ambiguous struct { Combined; Base }\n",
+                "type A struct { Base }\ntype B struct { Base }\n",
+                "type DistinctPaths struct { A; B }\n",
+                "func use(c Combined) { c.Run() }\n",
+                "type One interface { Match(byte) }\n",
+                "type Two interface { Match(uint8) }\n",
+                "type SameSignature interface { One; Two }\n",
+                "type Generic[T any] interface { Pick(T) }\n",
+                "type Conflicting interface { Generic[int]; Generic[string] }\n",
+            ),
+            |resolver, package, document| {
+                let source = document.indexed();
+                let selector = document.text().find("c.Run()").unwrap() + 2;
+                let name = document
+                    .root_node()
+                    .named_descendant_for_byte_range(selector, selector + "Run".len())
+                    .unwrap();
+                let query = source.reference_at(source.range(name).start).unwrap();
+                let base = resolver
+                    .direct_member(&TypeIdentity::named(package, "Base"), "Run", false)
+                    .unwrap()
+                    .unwrap()
+                    .location();
+                assert_eq!(
+                    resolver
+                        .reference_location(package, source, query, package.directory_and_name().0)
+                        .unwrap(),
+                    Some(base)
+                );
+                let one = resolver
+                    .direct_member(&TypeIdentity::named(package, "One"), "Match", false)
+                    .unwrap()
+                    .unwrap()
+                    .location();
+                assert_eq!(
+                    resolver
+                        .member(
+                            package,
+                            &TypeIdentity::named(package, "SameSignature"),
+                            "Match",
+                            true
+                        )
+                        .unwrap()
+                        .map(ResolvedSymbol::location),
+                    Some(one)
+                );
+                for (owner, name) in [
+                    ("Ambiguous", "Run"),
+                    ("DistinctPaths", "Run"),
+                    ("Conflicting", "Pick"),
+                ] {
+                    assert!(
+                        resolver
+                            .member(package, &TypeIdentity::named(package, owner), name, true)
+                            .unwrap()
+                            .is_none(),
+                        "{owner}.{name}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn resolves_embedded_methods_with_deep_slice_arguments() {
+        let argument = format!("{}int", "[]".repeat(33));
+        let text = format!(
+            "package sample\n\
+             type Base[T any] interface {{ M(T) }}\n\
+             type Alias = Base[{argument}]\n\
+             type Direct interface {{ Base[{argument}] }}\n\
+             type Aliased interface {{ Alias }}\n"
+        );
+        with_resolver(&text, |resolver, package, document| {
+            assert!(!document.root_node().has_error());
+            let expected = resolver
+                .direct_member(&TypeIdentity::named(package, "Base"), "M", false)
+                .unwrap()
+                .unwrap()
+                .location();
+            for owner in ["Direct", "Aliased"] {
+                let actual = resolver
+                    .member(package, &TypeIdentity::named(package, owner), "M", true)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(actual.location(), expected, "{owner}");
+            }
+        });
+    }
+
+    #[test]
+    fn resolves_deep_generic_diamonds_with_one_visit_per_interface_instance() {
+        use std::fmt::Write;
+
+        const LAYERS: usize = 29;
+        let mut text = String::from(concat!(
+            "package sample\n",
+            "type Left0[T any] interface { Run(T) }\n",
+            "type Right0[T any] interface { Left0[T] }\n",
+        ));
+        for layer in 1..=LAYERS {
+            let previous = layer - 1;
+            for arm in ["Left", "Right"] {
+                writeln!(
+                    text,
+                    "type {arm}{layer}[T any] interface {{ Left{previous}[T]; Right{previous}[T] }}"
+                )
+                .unwrap();
+            }
+        }
+        let instances = [
+            ("Slice", "[]int"),
+            ("Array", "[2]int"),
+            ("Map", "map[string]*int"),
+            ("Channel", "chan<- []string"),
+            ("Function", "func(int) string"),
+            ("Struct", "struct{ Number int }"),
+        ];
+        for (name, argument) in instances {
+            writeln!(text, "type {name} = Left{LAYERS}[{argument}]").unwrap();
+        }
+        writeln!(text, "type Direct interface {{ Run([]int) }}").unwrap();
+        writeln!(
+            text,
+            "type Shallow interface {{ Left{LAYERS}[[]int]; Direct }}"
+        )
+        .unwrap();
+        writeln!(
+            text,
+            "type ConflictingSlices interface {{ Left0[[]int]; Left0[[]string] }}"
+        )
+        .unwrap();
+
+        with_resolver(&text, |resolver, package, document| {
+            assert!(!document.root_node().has_error());
+            let base = resolver
+                .direct_member(&TypeIdentity::named(package, "Left0"), "Run", false)
+                .unwrap()
+                .unwrap()
+                .location();
+            for (owner, _) in instances {
+                resolver.embedded_interface_visits = 0;
+                let resolved = resolver
+                    .member(package, &TypeIdentity::named(package, owner), "Run", true)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(resolved.location(), base, "{owner}");
+                assert_eq!(
+                    resolver.embedded_interface_visits,
+                    1 + 2 * LAYERS,
+                    "{owner}"
+                );
+            }
+
+            let direct = resolver
+                .direct_member(&TypeIdentity::named(package, "Direct"), "Run", false)
+                .unwrap()
+                .unwrap()
+                .location();
+            resolver.embedded_interface_visits = 0;
+            assert_eq!(
+                resolver
+                    .member(
+                        package,
+                        &TypeIdentity::named(package, "Shallow"),
+                        "Run",
+                        true
+                    )
+                    .unwrap()
+                    .map(ResolvedSymbol::location),
+                Some(direct)
+            );
+            assert_eq!(resolver.embedded_interface_visits, 3);
+            assert!(
+                resolver
+                    .member(
+                        package,
+                        &TypeIdentity::named(package, "ConflictingSlices"),
+                        "Run",
+                        true
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn type_parameter_method_expressions_retain_their_explicit_receiver() {
+        with_resolver(
+            concat!(
+                "package sample\n",
+                "type Contract interface { Run(n int) string }\n",
+                "type Box[T Contract] struct{}\n",
+                "func use[T Contract](t T) { _ = T.Run(t, 0); _ = t.Run(0) }\n",
+                "func (Box[U]) use(t U) { _ = U.Run(t, 0) }\n",
+                "func unsupported[S ~int](s S) { _ = S.Run(s, 0) }\n",
+                "func shadow[T Contract](t T) { { T := struct{}{}; _ = T.Run(t, 1) } }\n",
+            ),
+            |resolver, package, document| {
+                let source = document.indexed();
+                let contract = resolver
+                    .direct_member(&TypeIdentity::named(package, "Contract"), "Run", false)
+                    .unwrap()
+                    .unwrap()
+                    .location();
+                for (spelling, expected) in [
+                    ("T.Run(t, 0)", Some(true)),
+                    ("t.Run(0)", Some(false)),
+                    ("U.Run(t, 0)", Some(true)),
+                    ("S.Run(s, 0)", None),
+                    ("T.Run(t, 1)", None),
+                ] {
+                    let start = document.text().find(spelling).unwrap();
+                    let receiver = document
+                        .root_node()
+                        .named_descendant_for_byte_range(start, start + 1)
+                        .unwrap();
+                    let resolved = resolver
+                        .selector(package, source, receiver, "Run", 0)
+                        .unwrap();
+                    let Some(method_expression) = expected else {
+                        assert!(resolved.is_none(), "{spelling}");
+                        continue;
+                    };
+                    let resolved = resolved.expect(spelling);
+                    assert_eq!(resolved.clone().location(), contract);
+                    let callable = resolver
+                        .symbol_type(source, &resolved, "Run", 0)
+                        .unwrap()
+                        .unwrap();
+                    let TypeKind::Function {
+                        method_receiver, ..
+                    } = callable.kind
+                    else {
+                        panic!("expected a callable for {spelling}");
+                    };
+                    assert_eq!(method_receiver.is_some(), method_expression);
+                    if let Some(receiver) = method_receiver {
+                        assert_eq!(
+                            receiver.type_parameter_name.as_deref(),
+                            Some(&spelling[..1])
+                        );
+                        assert!(
+                            matches!(&receiver.kind, TypeKind::Named { name, .. } if name == "Contract")
+                        );
+                    }
+                }
             },
         );
     }

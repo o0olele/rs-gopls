@@ -14,7 +14,10 @@ use lsp_types::{FileChangeType, Position};
 
 use crate::dispatch::OpenRequestScope;
 use crate::protocol::{RequestResult, internal_error, send_response};
-use crate::semantic::{Engine, LoadedWorkspace, QueryProgress, QueryReadMemo, SharedLoadPending};
+use crate::semantic::{
+    Engine, ImplementationRevision, LoadedWorkspace, QueryProgress, QueryReadMemo,
+    SharedLoadPending,
+};
 use crate::workspace::{CancelToken, LoadTrace, Workspace, WorkspaceLoad, path_key};
 use crate::{rpc_telemetry, telemetry};
 
@@ -58,6 +61,10 @@ pub(super) trait DeferredQuery {
         None
     }
 
+    fn implementation_position(&self) -> Option<Position> {
+        None
+    }
+
     fn requires_stable_workspace(&self) -> bool {
         false
     }
@@ -79,8 +86,55 @@ pub(super) trait DeferredQuery {
 
 pub(super) struct Pending {
     id: RequestId,
+    followers: VecDeque<RequestId>,
     document_key: Option<PathBuf>,
+    implementation: Option<(Position, ImplementationRevision)>,
     query: Box<dyn DeferredQuery>,
+}
+
+impl Pending {
+    fn implementation_current(&self, engine: &Engine) -> bool {
+        self.implementation
+            .is_none_or(|(_, revision)| revision == engine.implementation_revision())
+    }
+
+    fn respond(self, connection: &Connection, result: RequestResult) -> Result<()> {
+        let mut ids = std::iter::once(self.id).chain(self.followers).peekable();
+        while let Some(id) = ids.next() {
+            if ids.peek().is_none() {
+                return send_response(connection, id, result);
+            }
+            send_response(connection, id, result.clone())?;
+        }
+        Ok(())
+    }
+
+    // Return true when the remaining leader was cancelled and the owning work
+    // should be discarded before its cancellation response is sent.
+    fn cancel_members(
+        &mut self,
+        connection: &Connection,
+        matches: &mut impl FnMut(&Self, &RequestId) -> bool,
+        code: ErrorCode,
+        message: &str,
+    ) -> Result<bool> {
+        for id in std::mem::take(&mut self.followers) {
+            if matches(self, &id) {
+                send_response(connection, id, Err((code, message.to_owned())))?;
+            } else {
+                self.followers.push_back(id);
+            }
+        }
+        if !matches(self, &self.id) {
+            return Ok(false);
+        }
+        let Some(follower) = self.followers.pop_front() else {
+            return Ok(true);
+        };
+        let id = std::mem::replace(&mut self.id, follower);
+        send_response(connection, id, Err((code, message.to_owned())))?;
+        Ok(false)
+    }
 }
 
 pub(super) struct Searching {
@@ -127,6 +181,7 @@ impl SearchWork {
 impl Searching {
     fn current(&self, engine: &Engine) -> bool {
         self.generation == engine.workspace_load().generation
+            && self.request.implementation_current(engine)
             && self
                 .source_generations
                 .is_none_or(|generations| generations == engine.query_generations())
@@ -591,6 +646,7 @@ impl Scheduler {
         match update.result {
             Ok(loaded) => {
                 let failure = loaded.workspace.total_load_failure().map(str::to_owned);
+                let implementation_revision = engine.implementation_revision();
                 let can_install = (failure.is_none()
                     || !background_only && update.load == engine.workspace_load())
                     && (!background_only
@@ -623,22 +679,28 @@ impl Scheduler {
                         if let Some(load) = self.diagnostics.replay(engine, connection, false)? {
                             self.request_workspace_from(load, "pending_diagnostics");
                         }
-                        for pending in std::mem::take(&mut self.pending) {
-                            let Pending {
-                                id,
-                                document_key,
-                                query,
-                            } = pending;
-                            let _trace = rpc_telemetry::step(&id, true);
+                        for mut pending in std::mem::take(&mut self.pending) {
+                            let _trace = rpc_telemetry::step(&pending.id, true);
+                            if let Some((_, revision)) = &mut pending.implementation {
+                                if *revision != implementation_revision {
+                                    pending.respond(
+                                        connection,
+                                        Err((
+                                            ErrorCode::ContentModified,
+                                            WORKSPACE_CHANGED.to_owned(),
+                                        )),
+                                    )?;
+                                    continue;
+                                }
+                                // Loading the first usable test graph is part of
+                                // this request. Capture its installed revision.
+                                *revision = engine.implementation_revision();
+                            }
                             let progress = {
                                 let _navigation = rpc_telemetry::navigation_step();
-                                run_query(query.as_ref(), engine)
+                                run_query(pending.query.as_ref(), engine)
                             };
-                            self.resolve(engine, connection, id, progress, |id| Pending {
-                                id,
-                                document_key,
-                                query,
-                            })?;
+                            self.resolve(engine, connection, pending, progress)?;
                         }
                         if let Some(start) = replay_start {
                             telemetry::emit(
@@ -686,19 +748,10 @@ impl Scheduler {
         for pending in std::mem::take(&mut self.pending) {
             let _trace = rpc_telemetry::step(&pending.id, false);
             rpc_telemetry::wait(|| "graph_load_failed");
-            let Pending {
-                id,
-                document_key,
-                query,
-            } = pending;
-            let progress = run_query_step(query.as_ref(), engine, |query, engine| {
+            let progress = run_query_step(pending.query.as_ref(), engine, |query, engine| {
                 query.load_failed_progress(engine, message)
             });
-            self.resolve(engine, connection, id, progress, |id| Pending {
-                id,
-                document_key,
-                query,
-            })?;
+            self.resolve(engine, connection, pending, progress)?;
         }
         Ok(())
     }
@@ -844,35 +897,68 @@ impl Scheduler {
         id: RequestId,
         query: impl DeferredQuery + 'static,
     ) -> Result<()> {
+        let implementation = query
+            .implementation_position()
+            .map(|position| (position, engine.implementation_revision()));
+        if let Some(key) = implementation
+            && let Some(path) = query.document_path().map(path_key)
+        {
+            let matches = |request: &Pending| {
+                request.implementation == Some(key)
+                    && request.document_key.as_deref() == Some(path.as_path())
+            };
+            let existing = self
+                .pending
+                .iter_mut()
+                .find(|pending| matches(pending))
+                .or_else(|| {
+                    self.searches
+                        .iter_mut()
+                        .find(|search| matches(&search.request) && search.current(engine))
+                        .map(|search| &mut search.request)
+                });
+            if let Some(existing) = existing {
+                telemetry::event!("implementation_in_flight_join", {
+                    "leader_id": rpc_telemetry::request_id(&existing.id),
+                });
+                existing.followers.push_back(id);
+                return Ok(());
+            }
+        }
         let progress = {
             let _navigation = rpc_telemetry::navigation_step();
             run_query(&query, engine)
         };
-        self.resolve(engine, connection, id, progress, |id| Pending {
+        if let Ok(QueryProgress::Ready(result)) = progress {
+            return send_response(connection, id, result);
+        }
+        let request = Pending {
             id,
+            followers: VecDeque::new(),
             document_key: query.document_path().map(path_key),
+            implementation,
             query: Box::new(query),
-        })
+        };
+        self.resolve(engine, connection, request, progress)
     }
 
     fn resolve(
         &mut self,
         engine: &Engine,
         connection: &Connection,
-        id: RequestId,
+        request: Pending,
         progress: Result<RequestProgress>,
-        defer: impl FnOnce(RequestId) -> Pending,
     ) -> Result<()> {
         let result = match progress {
             Ok(QueryProgress::Pending(load)) => {
                 let trigger = rpc_telemetry::wait_workspace(|| engine.workspace_wait_reason(load));
-                self.pending.push(defer(id));
+                self.pending.push(request);
                 self.request_workspace_from(load, trigger);
                 return Ok(());
             }
             Ok(QueryProgress::Searching(task)) => {
                 self.searches.push_back(Searching {
-                    request: defer(id),
+                    request,
                     generation: engine.workspace_load().generation,
                     source_generations: task
                         .requires_current_graph()
@@ -885,7 +971,6 @@ impl Scheduler {
             Err(error) => match error.downcast::<SharedLoadPending>() {
                 Ok(pending) => {
                     rpc_telemetry::wait_shared_source();
-                    let request = defer(id);
                     self.searches.push_back(Searching {
                         source_generations: request
                             .query
@@ -900,7 +985,7 @@ impl Scheduler {
                 Err(error) => Err(internal_error(error)),
             },
         };
-        send_response(connection, id, result)
+        request.respond(connection, result)
     }
 
     pub(super) fn advance_search(
@@ -936,28 +1021,21 @@ impl Scheduler {
         } else {
             match search.task {
                 SearchWork::SharedSource(_) | SearchWork::SharedBatch(_) => {
-                    let Pending {
-                        id,
-                        document_key,
-                        query,
-                    } = search.request;
                     let progress = {
                         let _navigation = rpc_telemetry::navigation_step();
                         rpc_telemetry::record_shared_source_replay();
-                        run_query(query.as_ref(), engine)
+                        run_query(search.request.query.as_ref(), engine)
                     };
-                    return self.resolve(engine, connection, id, progress, |id| Pending {
-                        id,
-                        document_key,
-                        query,
-                    });
+                    return self.resolve(engine, connection, search.request, progress);
                 }
                 SearchWork::Semantic(mut task) => {
                     let progress = {
                         let _navigation = rpc_telemetry::navigation_step();
                         task.advance(engine)
                     };
-                    if engine.workspace_load().generation != search.generation {
+                    if engine.workspace_load().generation != search.generation
+                        || !search.request.implementation_current(engine)
+                    {
                         task.discard(ErrorCode::ContentModified);
                         Err((ErrorCode::ContentModified, WORKSPACE_CHANGED.to_owned()))
                     } else {
@@ -985,7 +1063,7 @@ impl Scheduler {
                 }
             }
         };
-        send_response(connection, search.request.id, result)
+        search.request.respond(connection, result)
     }
 
     pub(super) fn ready_search(&self, engine: &Engine) -> Option<usize> {
@@ -1015,12 +1093,15 @@ impl Scheduler {
     fn cancel_searches(
         &mut self,
         connection: &Connection,
-        mut matches: impl FnMut(&Pending) -> bool,
+        mut matches: impl FnMut(&Pending, &RequestId) -> bool,
         code: ErrorCode,
         message: &str,
     ) -> Result<()> {
         for mut search in std::mem::take(&mut self.searches) {
-            if matches(&search.request) {
+            if search
+                .request
+                .cancel_members(connection, &mut matches, code, message)?
+            {
                 search.discard(code);
                 drop(search.task);
                 send_response(
@@ -1038,14 +1119,18 @@ impl Scheduler {
     fn cancel_pending(
         &mut self,
         connection: &Connection,
-        matches: impl FnMut(&mut Pending) -> bool,
+        mut matches: impl FnMut(&Pending, &RequestId) -> bool,
         code: ErrorCode,
         message: &str,
     ) -> Result<()> {
-        for mut request in self.pending.extract_if(.., matches) {
-            request.query.discard(code);
-            drop(request.query);
-            send_response(connection, request.id, Err((code, message.to_owned())))?;
+        for mut request in std::mem::take(&mut self.pending) {
+            if request.cancel_members(connection, &mut matches, code, message)? {
+                request.query.discard(code);
+                drop(request.query);
+                send_response(connection, request.id, Err((code, message.to_owned())))?;
+            } else {
+                self.pending.push(request);
+            }
         }
         Ok(())
     }
@@ -1068,13 +1153,13 @@ impl Scheduler {
         self.diagnostics.cancel(connection, id)?;
         self.cancel_pending(
             connection,
-            |request| &request.id == id,
+            |_, member| member == id,
             ErrorCode::RequestCanceled,
             "the client cancelled the request",
         )?;
         self.cancel_searches(
             connection,
-            |active| &active.id == id,
+            |_, member| member == id,
             ErrorCode::RequestCanceled,
             "the client cancelled the search",
         )
@@ -1104,7 +1189,7 @@ impl Scheduler {
         if !self.pending.is_empty() {
             self.cancel_pending(
                 connection,
-                |request| {
+                |request, _| {
                     request.query.requires_stable_workspace()
                         || request.document_key.as_ref() == Some(&key)
                 },
@@ -1114,7 +1199,7 @@ impl Scheduler {
         }
         self.cancel_searches(
             connection,
-            |request| {
+            |request, _| {
                 request.query.read_memo().is_none_or(|memo| {
                     request.document_key.as_ref() == Some(&key) || memo.touched_overlay(&key)
                 })
@@ -1139,13 +1224,13 @@ impl Scheduler {
             .workspace_invalidated(connection, WORKSPACE_CHANGED)?;
         self.cancel_pending(
             connection,
-            |request| request.query.requires_stable_workspace(),
+            |request, _| request.query.requires_stable_workspace(),
             ErrorCode::ContentModified,
             WORKSPACE_CHANGED,
         )?;
         self.cancel_searches(
             connection,
-            |_| true,
+            |_, _| true,
             ErrorCode::ContentModified,
             WORKSPACE_CHANGED,
         )?;
@@ -1186,8 +1271,8 @@ impl Scheduler {
         self.completion
             .cancel(connection, |_| true, code, message)?;
         self.cancel_open_requests(connection, |_, _| true, code, message)?;
-        self.cancel_pending(connection, |_| true, code, message)?;
-        self.cancel_searches(connection, |_| true, code, message)?;
+        self.cancel_pending(connection, |_, _| true, code, message)?;
+        self.cancel_searches(connection, |_, _| true, code, message)?;
         self.highlights.cancel_all(connection, code, message)?;
         self.diagnostics.cancel_all(connection, code, message)
     }
@@ -1569,7 +1654,9 @@ mod tests {
 
         Pending {
             id: id.into(),
+            followers: VecDeque::new(),
             document_key: None,
+            implementation: None,
             query: Box::new(NoReplay),
         }
     }

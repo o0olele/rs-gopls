@@ -351,6 +351,7 @@ pub(super) struct NavigationText {
     pub(super) read_ticket: Option<FileReadTicket>,
 }
 
+#[derive(Clone)]
 pub(super) struct CachedNavigationText {
     pub(super) text: Weak<String>,
     pub(super) stamp: Option<Stamp>,
@@ -358,6 +359,14 @@ pub(super) struct CachedNavigationText {
 }
 
 impl CachedNavigationText {
+    pub(super) fn from_ticket(ticket: FileReadTicket) -> Self {
+        Self {
+            text: Weak::new(),
+            stamp: Some(ticket.observation().stamp),
+            ticket: Some(ticket),
+        }
+    }
+
     pub(super) fn read_ticket(&self) -> Option<&FileReadTicket> {
         self.ticket.as_ref()
     }
@@ -369,10 +378,13 @@ impl CachedNavigationText {
             .is_some_and(|(previous, next)| previous.same_revision(next))
     }
 
-    pub(super) fn matches_disk(&self, path: &Path) -> bool {
-        self.ticket
-            .as_ref()
-            .is_some_and(|ticket| ticket.matches_disk(path))
+    pub(super) fn matches_disk(&self, path: &Path, observed: Option<FileObservation>) -> bool {
+        self.ticket.as_ref().is_some_and(|ticket| {
+            observed.map_or_else(
+                || ticket.matches_disk(path),
+                |disk| disk == ticket.observation(),
+            )
+        })
     }
 
     pub(super) fn is_current(&self, path: &Path, cache: &SharedDiskCache) -> bool {
@@ -675,21 +687,170 @@ pub(super) struct RequestDeclarations {
     // The immediate caller may need to borrow from a result above the byte
     // limit. Keep it through that lookup without evicting the warm entries.
     oversized: Option<(PathBuf, Rc<PreparedDeclarations>)>,
+    captured: Option<CapturedDeclarations>,
 }
 
 const REQUEST_DECLARATION_ENTRIES: usize = 256;
 const REQUEST_DECLARATION_BYTES: usize = 16 * 1024 * 1024;
+const CAPTURED_LARGE_DECLARATIONS: usize = 64;
+const CAPTURED_LARGE_DECLARATION_BYTES: usize = 32 * 1024 * 1024;
 
 impl Default for RequestDeclarations {
     fn default() -> Self {
         Self {
             entries: Lru::new(REQUEST_DECLARATION_ENTRIES, REQUEST_DECLARATION_BYTES),
             oversized: None,
+            captured: None,
         }
     }
 }
 
-/// Cache the directory listing once a diagnostic actually scans siblings.
+pub(super) struct ImplementationRead {
+    declarations: RequestDeclarations,
+    packages: HashMap<String, Option<Arc<PackageDeclIndex>>>,
+    types: HashMap<String, TypeDetailsMemo>,
+}
+
+impl Default for ImplementationRead {
+    fn default() -> Self {
+        Self {
+            declarations: RequestDeclarations {
+                captured: Some(CapturedDeclarations::default()),
+                ..RequestDeclarations::default()
+            },
+            packages: HashMap::new(),
+            types: HashMap::new(),
+        }
+    }
+}
+
+impl ImplementationRead {
+    pub(super) fn track_disk_observations(&mut self) {
+        self.declarations
+            .captured
+            .as_mut()
+            .expect("implementation read detached")
+            .track_reused_indexes = true;
+    }
+
+    pub(super) fn disk_observations(&self) -> HashMap<PathBuf, CachedNavigationText> {
+        self.declarations
+            .captured
+            .as_ref()
+            .expect("implementation read detached")
+            .files
+            .iter()
+            .filter_map(|(key, source)| {
+                let ticket = source.ticket.as_ref()?;
+                Some((
+                    key.clone(),
+                    source
+                        .text
+                        .clone()
+                        .unwrap_or_else(|| CachedNavigationText::from_ticket(ticket.clone())),
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) fn is_complete(&self) -> bool {
+        !self
+            .declarations
+            .captured
+            .as_ref()
+            .expect("implementation read detached")
+            .skipped_source
+    }
+
+    pub(super) fn stats(&self) -> ImplementationReadStats {
+        self.declarations
+            .captured
+            .as_ref()
+            .expect("implementation read detached")
+            .stats
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ImplementationReadStats {
+    pub(super) indexed_package_lookups: usize,
+    pub(super) package_index_builds: usize,
+    pub(super) package_index_reuses: usize,
+    pub(super) package_index_files: usize,
+    pub(super) package_linear_fallbacks: usize,
+    pub(super) declaration_workset_hits: usize,
+    pub(super) captured_declaration_hits: usize,
+    pub(super) large_declaration_productions: usize,
+    pub(super) shared_large_declaration_reuses: usize,
+    pub(super) declaration_metadata_validations: usize,
+}
+
+struct CapturedDeclarations {
+    files: HashMap<PathBuf, CapturedDeclaration>,
+    probe_sources: Arc<HashMap<PathBuf, CachedNavigationText>>,
+    track_reused_indexes: bool,
+    skipped_source: bool,
+    large: Lru<PathBuf, Rc<PreparedDeclarations>>,
+    stats: ImplementationReadStats,
+}
+
+impl Default for CapturedDeclarations {
+    fn default() -> Self {
+        Self {
+            files: HashMap::new(),
+            probe_sources: Arc::default(),
+            track_reused_indexes: false,
+            skipped_source: false,
+            large: Lru::new(
+                CAPTURED_LARGE_DECLARATIONS,
+                CAPTURED_LARGE_DECLARATION_BYTES,
+            ),
+            stats: ImplementationReadStats::default(),
+        }
+    }
+}
+
+struct CapturedDeclaration {
+    declarations: Weak<SharedDeclarations>,
+    text: Option<CachedNavigationText>,
+    ticket: Option<FileReadTicket>,
+    fingerprint: u64,
+}
+
+impl CapturedDeclaration {
+    fn source_only(text: &NavigationText) -> Option<Self> {
+        let ticket = text.read_ticket.as_ref()?;
+        Some(Self {
+            declarations: Weak::new(),
+            text: Some(text.downgrade()),
+            ticket: Some(ticket.clone()),
+            fingerprint: ticket.fingerprint(),
+        })
+    }
+
+    fn prepared(&self, path: &Path) -> Option<PreparedDeclarations> {
+        Some(PreparedDeclarations {
+            declarations: self.declarations.upgrade()?,
+            text: self.text.as_ref().and_then(CachedNavigationText::upgrade),
+            ticket: self.ticket.clone(),
+            persistent_spellings: None,
+            fingerprint: self.fingerprint,
+            path: path.to_owned(),
+            produced: false,
+        })
+    }
+
+    fn same_revision(&self, fingerprint: u64, ticket: Option<&FileReadTicket>) -> bool {
+        self.fingerprint == fingerprint
+            && self
+                .ticket
+                .as_ref()
+                .zip(ticket)
+                .is_none_or(|(old, new)| old.same_revision(new))
+    }
+}
+
+/// Cache the directory listing once a request actually scans siblings.
 #[derive(Default)]
 pub(super) struct DiagnosticObservations {
     generation: u64,
@@ -698,7 +859,7 @@ pub(super) struct DiagnosticObservations {
 }
 
 impl DiagnosticObservations {
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         file: &Path,
         generation: u64,
@@ -743,6 +904,7 @@ impl RequestDeclarations {
             .as_ref()
             .filter(|(path, _)| path == key)
             .map(|(_, source)| source)
+            .or_else(|| self.captured.as_ref()?.large.peek(key))
             .or_else(|| self.entries.peek(key))
     }
 
@@ -751,6 +913,7 @@ impl RequestDeclarations {
             .as_ref()
             .filter(|(path, _)| path == key)
             .map(|(_, source)| source)
+            .or_else(|| self.captured.as_mut()?.large.get(key))
             .or_else(|| self.entries.get(key))
     }
 
@@ -760,6 +923,45 @@ impl RequestDeclarations {
 
     fn insert(&mut self, key: PathBuf, source: Rc<PreparedDeclarations>) {
         let weight = declaration_weight(&source);
+        if let Some(captured) = &mut self.captured {
+            let text = source
+                .text
+                .as_ref()
+                .map(NavigationText::downgrade)
+                .or_else(|| captured.files.get(&key)?.text.clone());
+            captured.files.insert(
+                key.clone(),
+                CapturedDeclaration {
+                    declarations: Arc::downgrade(&source.declarations),
+                    text,
+                    ticket: source.ticket.clone(),
+                    fingerprint: source.fingerprint,
+                },
+            );
+            if weight > super::shared_disk::LARGE_DECLARATION_ITEM_BYTES {
+                captured.stats.large_declaration_productions += usize::from(source.produced);
+                let projection_weight = source
+                    .declarations
+                    .cache_weight()
+                    .saturating_add(size_of::<PreparedDeclarations>())
+                    .saturating_add(key.capacity());
+                if projection_weight <= CAPTURED_LARGE_DECLARATION_BYTES {
+                    // A large body or comment can account for nearly all of
+                    // the rejected weight. Retain the exact declarations and
+                    // read ticket, with only a weak reference to source bytes.
+                    let projection = PreparedDeclarations {
+                        text: None,
+                        persistent_spellings: None,
+                        produced: false,
+                        ..source.as_ref().clone()
+                    };
+                    captured
+                        .large
+                        .insert_untracked(key, Rc::new(projection), projection_weight);
+                    return;
+                }
+            }
+        }
         self.oversized = None;
         if weight > REQUEST_DECLARATION_BYTES {
             self.entries.remove(&key);
@@ -779,6 +981,7 @@ fn declaration_weight(source: &PreparedDeclarations) -> usize {
 
 enum ReferenceInput {
     Indexed,
+    Declarations(Arc<SharedDeclarations>),
     Absent,
     Cold(Option<NavigationText>),
 }
@@ -1023,6 +1226,106 @@ impl AsRef<IndexedSource> for ReferenceSource<'_> {
 }
 
 impl<'a> IndexReader<'a> {
+    pub(super) fn attach_implementation_read(&mut self, read: &mut ImplementationRead) {
+        self.use_captured_disk = true;
+        std::mem::swap(&mut self.package_indexes, &mut read.packages);
+        std::mem::swap(&mut self.request_declarations, &mut read.declarations);
+        self.diagnostic_types = Some(std::mem::take(&mut read.types));
+    }
+
+    pub(super) fn detach_implementation_read(&mut self, read: &mut ImplementationRead) {
+        self.use_captured_disk = false;
+        std::mem::swap(&mut self.package_indexes, &mut read.packages);
+        std::mem::swap(&mut self.request_declarations, &mut read.declarations);
+        read.types = self
+            .diagnostic_types
+            .take()
+            .expect("implementation read attached");
+    }
+
+    pub(super) fn skip_implementation_source(&mut self) {
+        if let Some(captured) = &mut self.request_declarations.captured {
+            captured.skipped_source = true;
+        }
+    }
+
+    pub(super) fn implementation_read_is_complete(&self) -> bool {
+        self.request_declarations
+            .captured
+            .as_ref()
+            .is_none_or(|captured| !captured.skipped_source)
+    }
+
+    pub(super) fn set_implementation_probe_sources(
+        &mut self,
+        sources: Arc<HashMap<PathBuf, CachedNavigationText>>,
+    ) -> Result<()> {
+        let captured = self
+            .request_declarations
+            .captured
+            .as_mut()
+            .expect("implementation read attached");
+        for (key, observed) in &captured.files {
+            if let Some(ticket) = sources.get(key).and_then(CachedNavigationText::read_ticket)
+                && !observed.same_revision(ticket.fingerprint(), Some(ticket))
+            {
+                return Err(super::StaleImplementation::at_file(key));
+            }
+        }
+        captured.probe_sources = sources;
+        Ok(())
+    }
+
+    fn record_implementation(&mut self, counter: impl FnOnce(&mut ImplementationReadStats)) {
+        if let Some(captured) = &mut self.request_declarations.captured {
+            counter(&mut captured.stats);
+        }
+    }
+
+    fn check_captured_revision(
+        &self,
+        key: &Path,
+        fingerprint: u64,
+        ticket: Option<&FileReadTicket>,
+    ) -> Result<()> {
+        if let Some(captured) = &self.request_declarations.captured {
+            let captured_mismatch = captured
+                .files
+                .get(key)
+                .is_some_and(|observed| !observed.same_revision(fingerprint, ticket));
+            let probe_mismatch = captured
+                .probe_sources
+                .get(key)
+                .and_then(CachedNavigationText::read_ticket)
+                .is_some_and(|observed| {
+                    observed.fingerprint() != fingerprint
+                        || ticket.is_some_and(|ticket| !observed.same_revision(ticket))
+                });
+            if captured_mismatch || probe_mismatch {
+                return Err(super::StaleImplementation::at_file(key));
+            }
+        }
+        Ok(())
+    }
+
+    fn observed_implementation_ticket(&self, key: &Path) -> Option<&FileReadTicket> {
+        let captured = self.request_declarations.captured.as_ref()?;
+        captured
+            .files
+            .get(key)
+            .and_then(|source| source.ticket.as_ref())
+            .or_else(|| captured.probe_sources.get(key)?.read_ticket())
+    }
+
+    fn require_captured_source<T>(&self, key: &Path, result: Result<T>) -> Result<T> {
+        if result.as_ref().is_err_and(missing_source)
+            && self.observed_implementation_ticket(key).is_some()
+        {
+            return Err(super::StaleImplementation::at_file(key));
+        }
+        result
+    }
+
     pub(super) fn has_overlay(&self, key: &Path) -> bool {
         self.documents.contains_key(key) || self.pending_overlay(key).is_some()
     }
@@ -1048,6 +1351,9 @@ impl<'a> IndexReader<'a> {
         key: &Path,
     ) -> Result<(Arc<String>, bool)> {
         self.check_pending_overlay(key)?;
+        if let Some(text) = self.captured_implementation_text(key) {
+            return Ok((text.text, false));
+        }
         if let Some(memo) = self.foreground {
             let text = self
                 .shared_disk
@@ -1057,15 +1363,20 @@ impl<'a> IndexReader<'a> {
         let (text, loaded) = if let Some(text) = self.cached_navigation_text(key) {
             (text, false)
         } else {
-            (
-                self.shared_disk
-                    .read(path, self.cancelled, self.navigation)?,
-                true,
-            )
+            let read = self.shared_disk.read(path, self.cancelled, self.navigation);
+            (self.require_captured_source(key, read)?, true)
         };
         if let Some(ticket) = self.declaration_ticket(key) {
             self.shared_disk
                 .validate_stub_ticket_text(path, ticket, &text.text)?;
+        }
+        if let Some(ticket) = &text.read_ticket {
+            self.check_captured_revision(key, ticket.fingerprint(), Some(ticket))?;
+        }
+        if let Some(captured) = &mut self.request_declarations.captured
+            && let Some(source) = CapturedDeclaration::source_only(&text)
+        {
+            captured.files.entry(key.to_owned()).or_insert(source);
         }
         if loaded {
             self.navigation_texts
@@ -1085,11 +1396,22 @@ impl<'a> IndexReader<'a> {
         }
         record(probe, |counts| counts.ast_access(false));
         let started = self.implementation_parse_time.map(|_| Instant::now());
-        let prepared = match self.load_navigation_source(path, &key) {
+        let loaded = self.load_navigation_source(path, &key);
+        let prepared = match self.require_captured_source(&key, loaded) {
             Ok(prepared) => prepared,
             Err(error) if missing_source(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
+        self.check_captured_revision(
+            &key,
+            prepared.fingerprint,
+            prepared.text.read_ticket.as_ref(),
+        )?;
+        if let Some(captured) = &mut self.request_declarations.captured
+            && let Some(source) = CapturedDeclaration::source_only(&prepared.text)
+        {
+            captured.files.entry(key.clone()).or_insert(source);
+        }
         let source = self.store_disk_source(key, prepared);
         if let Some(started) = started {
             *self.implementation_parse_time.as_mut().unwrap() += started.elapsed();
@@ -1115,9 +1437,16 @@ impl<'a> IndexReader<'a> {
         }
         let cached = self.disk_index.get(key)?.reference_source.as_ref()?;
         let source = cached.revision.upgrade()?;
-        let usable = match self.captured_implementation_text(key) {
-            Some(text) => cached.text.matches(Some(&text.text)),
-            None => cached.text.is_current(key, self.shared_disk),
+        let usable = if let Some(observed) = self.observed_implementation_ticket(key) {
+            cached
+                .text
+                .read_ticket()
+                .is_some_and(|ticket| observed.same_revision(ticket))
+        } else {
+            match self.captured_implementation_text(key) {
+                Some(text) => cached.text.matches(Some(&text.text)),
+                None => cached.text.is_current(key, self.shared_disk),
+            }
         };
         if !usable {
             return None;
@@ -1227,10 +1556,14 @@ impl<'a> IndexReader<'a> {
     }
 
     pub(super) fn verified_declaration_text(&self, key: &Path) -> Option<CachedNavigationText> {
-        let prepared = self.request_declarations.peek(key)?;
-        let text = prepared.text.as_ref()?;
+        let text = self
+            .request_declarations
+            .peek(key)?
+            .text
+            .clone()
+            .or_else(|| self.captured_implementation_text(key))?;
         self.shared_disk
-            .validates_read(key, text)
+            .validates_read(key, &text)
             .then(|| text.downgrade())
     }
 
@@ -1369,7 +1702,10 @@ impl<'a> IndexReader<'a> {
         key: PathBuf,
         prepared: PreparedReferenceSource,
     ) -> Rc<IndexedSource> {
-        if self.foreground.is_none() && self.shared_disk.validates_read(&key, &prepared.text) {
+        if self.foreground.is_none()
+            && (self.request_declarations.captured.is_none() || self.cancelled.is_none())
+            && self.shared_disk.validates_read(&key, &prepared.text)
+        {
             self.store_reference_index(key, &prepared);
         }
         Rc::new(prepared.into_indexed())
@@ -1526,6 +1862,14 @@ impl<'a> IndexReader<'a> {
         package: &'p Package,
         lookup: Option<PackageLookup<&str>>,
     ) -> Result<PackageLookupFiles<'p>> {
+        if self.use_captured_disk && package_index::enabled() {
+            if let Some(index) = self.captured_package_index(package)? {
+                self.record_implementation(|stats| stats.indexed_package_lookups += 1);
+                return Ok(PackageLookupFiles::Indexed(index));
+            }
+            self.record_implementation(|stats| stats.package_linear_fallbacks += 1);
+            return Ok(PackageLookupFiles::All(self.files(package)));
+        }
         if self.package_index_allowed() {
             if let Some(memo) = self.foreground.filter(|_| self.completion.is_none()) {
                 let Some(key) = self.live_package_key(package) else {
@@ -1568,6 +1912,164 @@ impl<'a> IndexReader<'a> {
             }
         }
         Ok(PackageLookupFiles::All(self.files(package)))
+    }
+
+    fn captured_package_index(
+        &mut self,
+        package: &Package,
+    ) -> Result<Option<Arc<PackageDeclIndex>>> {
+        if let Some(index) = self.package_indexes.get(&package.id) {
+            return Ok(index.clone());
+        }
+        let index = self.build_captured_package_index(package)?;
+        self.package_indexes
+            .insert(package.id.clone(), index.clone());
+        Ok(index)
+    }
+
+    fn build_captured_package_index(
+        &mut self,
+        package: &Package,
+    ) -> Result<Option<Arc<PackageDeclIndex>>> {
+        if package.load_error {
+            return Ok(None);
+        }
+        let paths = self.files(package).into_owned();
+        let key = self.live_package_key(package);
+        if let Some(index) = key
+            .as_ref()
+            .and_then(|key| self.reuse_captured_package_index(key, &paths))
+        {
+            self.record_implementation(|stats| stats.package_index_reuses += 1);
+            return Ok(Some(index));
+        }
+
+        let mut proof = key
+            .as_ref()
+            .and_then(|_| self.shared_disk.package_view_epoch())
+            .map(|epoch| (epoch, Vec::with_capacity(paths.len())));
+        let mut index = PackageDeclIndex::captured(paths.len());
+        let cancelled = self.cancelled.unwrap_or(&UNCANCELLED);
+        self.record_implementation(|stats| stats.package_index_builds += 1);
+        for file in paths {
+            let file_key = path_key(&file);
+            self.record_implementation(|stats| stats.package_index_files += 1);
+            let declarations = match self.file_index_at(&file, &file_key) {
+                Ok(index) if index.package_name.as_deref() == Some(&package.name) => index,
+                Ok(_) => return Ok(None),
+                Err(error) if unreadable_candidate_source(&error) => {
+                    // Keep readable declarations available in this query.
+                    // An incomplete index cannot prove a shared negative lookup.
+                    proof = None;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            index.push_file(file, &declarations.symbols, cancelled)?;
+            if let Some((_, files)) = &mut proof {
+                if let Some(file) = self.captured_package_file(file_key) {
+                    files.push(file);
+                } else {
+                    proof = None;
+                }
+            }
+        }
+        let index = Arc::new(index);
+        if let Some((key, (epoch, files))) = key.zip(proof) {
+            self.shared_disk
+                .remember_captured_package_index(epoch, key, files, index.clone());
+        }
+        Ok(Some(index))
+    }
+
+    fn captured_package_file(&self, key: PathBuf) -> Option<PackageViewFile> {
+        if let Some(source) = self.documents.get(&key) {
+            return Some(PackageViewFile {
+                key,
+                overlay: Some((source.open_generation, source.declaration_revision)),
+                disk: None,
+                fingerprint: source.fingerprint(),
+            });
+        }
+        let ticket = self.observed_implementation_ticket(&key)?;
+        Some(PackageViewFile {
+            key,
+            overlay: None,
+            disk: Some((ticket.observation(), ticket.fingerprint())),
+            fingerprint: ticket.fingerprint(),
+        })
+    }
+
+    fn reuse_captured_package_index(
+        &mut self,
+        key: &LivePackageKey,
+        paths: &[PathBuf],
+    ) -> Option<Arc<PackageDeclIndex>> {
+        let mut captured_files = Vec::new();
+        let mut validate = |previous: &[PathBuf], proof: &[PackageViewFile]| {
+            captured_files.clear();
+            previous == paths
+                && proof.len() == paths.len()
+                && proof.iter().all(|file| {
+                    if check_optional_cancelled(self.cancelled).is_err()
+                        || self.pending_overlay(&file.key).is_some()
+                    {
+                        return false;
+                    }
+                    if let Some(source) = self.documents.get(&file.key) {
+                        return file.overlay
+                            == Some((source.open_generation, source.declaration_revision));
+                    }
+                    if let Some(ticket) = self.observed_implementation_ticket(&file.key) {
+                        if file.disk != Some((ticket.observation(), ticket.fingerprint())) {
+                            return false;
+                        }
+                        if self
+                            .request_declarations
+                            .captured
+                            .as_ref()
+                            .is_some_and(|captured| {
+                                captured.track_reused_indexes
+                                    && !captured.files.contains_key(&file.key)
+                            })
+                        {
+                            captured_files.push((
+                                file.key.clone(),
+                                CapturedDeclaration {
+                                    declarations: Weak::new(),
+                                    text: None,
+                                    ticket: Some(ticket.clone()),
+                                    fingerprint: ticket.fingerprint(),
+                                },
+                            ));
+                        }
+                        return true;
+                    }
+                    let Some(source) = self
+                        .captured_implementation_text(&file.key)
+                        .as_ref()
+                        .and_then(CapturedDeclaration::source_only)
+                    else {
+                        return false;
+                    };
+                    let ticket = source.ticket.as_ref().expect("captured source ticket");
+                    if file.disk == Some((ticket.observation(), ticket.fingerprint())) {
+                        captured_files.push((file.key.clone(), source));
+                        return true;
+                    }
+                    false
+                })
+        };
+        let index = self
+            .shared_disk
+            .validated_captured_package_index(key, &mut validate)
+            .or_else(|| self.shared_disk.validated_package_index(key, validate))?;
+        if let Some(captured) = &mut self.request_declarations.captured {
+            for (key, source) in captured_files {
+                captured.files.entry(key).or_insert(source);
+            }
+        }
+        Some(index)
     }
 
     pub(super) fn indexed_type_location(
@@ -1962,6 +2464,20 @@ impl<'a> IndexReader<'a> {
         self.file_index_at(file, &key)
     }
 
+    pub(super) fn lookup_readable_file_index(
+        &mut self,
+        files: &PackageLookupFiles<'_>,
+        ordinal: usize,
+        file: &Path,
+    ) -> Result<Option<&FileIndex>> {
+        let captured = self.use_captured_disk;
+        match self.lookup_file_index(files, ordinal, file) {
+            Ok(index) => Ok(Some(index)),
+            Err(error) if captured && unreadable_candidate_source(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn file_index_at(&mut self, file: &Path, key: &Path) -> Result<&FileIndex> {
         self.check_pending_overlay(key)?;
         if let Some(source) = self.documents.get(key) {
@@ -2098,7 +2614,7 @@ impl<'a> IndexReader<'a> {
             return Ok(cached.clone());
         }
         if self.reference_dependencies.is_some() {
-            return self.find_reference_index(package, name, |index| {
+            return self.find_reference_index(package, PackageLookup::Type(name), |index| {
                 index.symbols.type_details(name).cloned()
             });
         }
@@ -2109,7 +2625,7 @@ impl<'a> IndexReader<'a> {
             let index = if self.completion.is_some() && !package.load_error {
                 self.filtered_index(file, project, |names| names.may_declare_type(name))?
             } else {
-                Some(self.lookup_file_index(&files, ordinal, file)?)
+                self.lookup_readable_file_index(&files, ordinal, file)?
             };
             if let Some(details) = index.and_then(|index| index.symbols.type_details(name)) {
                 result = Some((file.to_owned(), details.clone()));
@@ -2173,6 +2689,64 @@ impl<'a> IndexReader<'a> {
     pub(super) fn find_reference_index<T>(
         &mut self,
         package: &Package,
+        kind: PackageLookup<&str>,
+        lookup: impl Fn(&FileIndex) -> Option<T>,
+    ) -> Result<Option<(PathBuf, T)>> {
+        use super::references::ReferencePackageMatch;
+
+        let observations = self
+            .reference_dependencies
+            .expect("reference resolver")
+            .observations;
+        // Recovery declarations in a worker's own malformed file may differ from
+        // the disk declaration projection used by workers resolving other files.
+        if package.load_error
+            || self
+                .owned_reference
+                .as_ref()
+                .is_some_and(|(_, source)| source.tree.root_node().has_error())
+        {
+            return self.scan_reference_index(package, kind.spelling(), lookup);
+        }
+        let entry = observations.package_lookup(package, kind);
+        let mut cached = entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        check_optional_cancelled(self.cancelled)?;
+        match &*cached {
+            ReferencePackageMatch::Pending => {
+                let result = self.scan_reference_index(package, kind.spelling(), lookup)?;
+                *cached = match &result {
+                    Some((file, _)) => ReferencePackageMatch::Found(file.clone()),
+                    None => ReferencePackageMatch::Missing,
+                };
+                Ok(result)
+            }
+            ReferencePackageMatch::Missing => {
+                record(self.navigation, |counts| {
+                    counts.reference_package_lookup_hits += 1
+                });
+                Ok(None)
+            }
+            ReferencePackageMatch::Found(file) => {
+                record(self.navigation, |counts| {
+                    counts.reference_package_lookup_hits += 1
+                });
+                let file = file.clone();
+                drop(cached);
+                let key = path_key(&file);
+                let value = lookup(self.file_index_at(&file, &key)?);
+                if value.is_none() {
+                    observations.mark_changed(&key);
+                }
+                Ok(value.map(|value| (file, value)))
+            }
+        }
+    }
+
+    fn scan_reference_index<T>(
+        &mut self,
+        package: &Package,
         spelling: &str,
         lookup: impl Fn(&FileIndex) -> Option<T>,
     ) -> Result<Option<(PathBuf, T)>> {
@@ -2185,6 +2759,11 @@ impl<'a> IndexReader<'a> {
             match self.reference_input(file, &key, spelling, dependencies)? {
                 ReferenceInput::Indexed => {
                     if let Some(value) = lookup(self.file_index_at(file, &key)?) {
+                        return Ok(Some((file.clone(), value)));
+                    }
+                }
+                ReferenceInput::Declarations(declarations) => {
+                    if let Some(value) = lookup(&declarations.index) {
                         return Ok(Some((file.clone(), value)));
                     }
                 }
@@ -2210,9 +2789,21 @@ impl<'a> IndexReader<'a> {
                     for (file, key, input) in batch {
                         match input {
                             ReferenceInput::Absent => continue,
+                            ReferenceInput::Declarations(declarations) => {
+                                if let Some(value) = lookup(&declarations.index) {
+                                    return Ok(Some((file.clone(), value)));
+                                }
+                                continue;
+                            }
                             ReferenceInput::Indexed => {}
                             ReferenceInput::Cold(_) => {
-                                match loaded.next().expect("cold reference dependency")? {
+                                let result = match loaded.next().expect("cold reference dependency")
+                                {
+                                    Ok(result) => result,
+                                    Err(error) if unreadable_candidate_source(&error) => continue,
+                                    Err(error) => return Err(error),
+                                };
+                                match result {
                                     DependencySource::Ready(source) => {
                                         dependencies
                                             .observations
@@ -2243,6 +2834,10 @@ impl<'a> IndexReader<'a> {
         spelling: &str,
         dependencies: &ReferenceDependencies<'_>,
     ) -> Result<ReferenceInput> {
+        check_cancelled(dependencies.cancelled)?;
+        record(self.navigation, |counts| {
+            counts.reference_package_file_visits += 1
+        });
         if self.overlay_or_owned(key).is_some() || self.request_declarations.peek(key).is_some() {
             return Ok(ReferenceInput::Indexed);
         }
@@ -2252,14 +2847,15 @@ impl<'a> IndexReader<'a> {
         else {
             return Ok(ReferenceInput::Cold(None));
         };
+        if text.read_ticket.is_none() {
+            record(self.navigation, |counts| {
+                counts.reference_fingerprint_recomputes += 1
+            });
+        }
         if let Some(declarations) = self.shared_disk.cached_declarations(&text) {
             record(self.navigation, |counts| counts.text_hits += 1);
-            let fingerprint = text_fingerprint(&text.text);
-            self.remember_declarations(
-                key.to_owned(),
-                PreparedDeclarations::from_text(file, declarations, text, fingerprint),
-            );
-            return Ok(ReferenceInput::Indexed);
+            record(self.navigation, |counts| counts.declaration_access(true));
+            return Ok(ReferenceInput::Declarations(declarations));
         }
         if self
             .shared_disk
@@ -2280,13 +2876,16 @@ impl<'a> IndexReader<'a> {
         spelling: &str,
         lookup: impl Fn(&FileIndex) -> Option<Range>,
     ) -> Result<Option<(PathBuf, Range)>> {
-        if self.reference_dependencies.is_some() {
-            return self.find_reference_index(package, spelling, lookup);
-        }
         let candidates = PackageLookup::Symbol(spelling, None);
+        if self.reference_dependencies.is_some() {
+            return self.find_reference_index(package, candidates, lookup);
+        }
         let files = self.lookup_files(package, Some(candidates))?;
         for (ordinal, file) in files.iter(candidates).enumerate() {
-            if let Some(range) = lookup(self.lookup_file_index(&files, ordinal, file)?) {
+            if let Some(range) = self
+                .lookup_readable_file_index(&files, ordinal, file)?
+                .and_then(&lookup)
+            {
                 return Ok(Some((file.to_owned(), range)));
             }
         }
@@ -2333,6 +2932,20 @@ pub(super) fn missing_source(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
+pub(super) fn unreadable_candidate_source(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::PermissionDenied
+                | io::ErrorKind::InvalidData
+                | io::ErrorKind::IsADirectory
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::WouldBlock
+        ) || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
+    })
+}
+
 impl IndexReader<'_> {
     pub(super) fn presentation_source(
         &mut self,
@@ -2362,7 +2975,11 @@ impl IndexReader<'_> {
             Err(error) => return Err(error),
         }
         let prepared = self.request_declarations.loaded(&key);
-        let text = match (prepared.text.clone(), self.foreground) {
+        let captured = prepared
+            .text
+            .clone()
+            .or_else(|| self.captured_implementation_text(&key));
+        let text = match (captured, self.foreground) {
             (Some(text), _) => text,
             (None, Some(memo)) => self
                 .shared_disk
@@ -2402,19 +3019,39 @@ impl IndexReader<'_> {
         if !self.use_captured_disk {
             return None;
         }
+        let captured = self.request_declarations.captured.as_ref();
+        let exact = |text: NavigationText| {
+            let ticket = text.read_ticket.as_ref()?;
+            self.check_captured_revision(key, ticket.fingerprint(), Some(ticket))
+                .ok()?;
+            Some(text.capture())
+        };
         self.request_declarations
             .peek(key)
             .and_then(|source| source.text.clone())
+            .and_then(exact)
             .or_else(|| {
-                self.navigation_texts
-                    .get(key)
-                    .and_then(CachedNavigationText::upgrade)
+                [
+                    captured.and_then(|read| read.files.get(key)?.text.as_ref()),
+                    captured.and_then(|read| read.probe_sources.get(key)),
+                    self.navigation_texts.get(key),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(CachedNavigationText::upgrade)
+                .find_map(exact)
             })
     }
 
-    fn cached_declaration_source(&self, path: &Path, key: &Path) -> Option<PreparedDeclarations> {
+    fn cached_declaration_source(
+        &mut self,
+        path: &Path,
+        key: &Path,
+    ) -> Option<PreparedDeclarations> {
         let index = self.disk_index.get(key)?;
         let text = index.text.as_ref()?.upgrade()?;
+        let fingerprint = index.fingerprint;
+        self.record_implementation(|stats| stats.declaration_metadata_validations += 1);
         if !self.shared_disk.validates_read(path, &text) {
             return None;
         }
@@ -2423,7 +3060,7 @@ impl IndexReader<'_> {
             path,
             declarations,
             text,
-            index.fingerprint,
+            fingerprint,
         ))
     }
 
@@ -2464,6 +3101,15 @@ impl IndexReader<'_> {
         let cached = self.request_declarations.get(key).is_some();
         record(self.navigation, |counts| counts.declaration_access(cached));
         if cached {
+            self.record_implementation(|stats| stats.declaration_workset_hits += 1);
+            return Ok(());
+        }
+        if let Some(captured) = &mut self.request_declarations.captured
+            && let Some(source) = captured.files.get(key).and_then(|read| read.prepared(file))
+        {
+            captured.stats.captured_declaration_hits += 1;
+            self.request_declarations
+                .insert(key.to_owned(), Rc::new(source));
             return Ok(());
         }
         if let Some(observations) = &mut self.diagnostic_observations {
@@ -2477,7 +3123,11 @@ impl IndexReader<'_> {
                 return Ok(());
             }
         }
-        self.index_navigation_file(file, key)
+        let loaded = self.index_navigation_file(file, key);
+        if loaded.as_ref().is_err_and(unreadable_candidate_source) {
+            self.skip_implementation_source();
+        }
+        loaded
     }
 
     fn index_navigation_file(&mut self, file: &Path, key: &Path) -> Result<()> {
@@ -2517,28 +3167,46 @@ impl IndexReader<'_> {
         });
         let prepared = if let Some(text) = captured {
             // Candidate discovery and exact matching use the same bytes.
-            self.shared_disk.declarations_snapshot(
-                self.parser,
-                file,
-                text,
-                self.cancelled,
-                probe,
-            )?
+            if let Some(ticket) = text
+                .read_ticket
+                .as_ref()
+                .filter(|ticket| ticket.is_captured())
+                && let Some(declarations) = self.shared_disk.captured_large_declarations(ticket)
+            {
+                let fingerprint = ticket.fingerprint();
+                self.record_implementation(|stats| stats.shared_large_declaration_reuses += 1);
+                Ok(PreparedDeclarations::from_text(
+                    file,
+                    declarations,
+                    text,
+                    fingerprint,
+                ))
+            } else {
+                self.shared_disk.declarations_snapshot(
+                    self.parser,
+                    file,
+                    text,
+                    self.cancelled,
+                    probe,
+                )
+            }
         } else if let Some(cached) = self.cached_declaration_source(file, key) {
-            cached
+            Ok(cached)
         } else {
             let text = if self.completion.is_some() {
                 Some(self.completion_text(file, key, false, false)?)
             } else {
                 self.cached_navigation_text(key)
             };
-            self.load_declarations_for(file, text)?
+            self.load_declarations_for(file, text)
         };
+        let prepared = self.require_captured_source(key, prepared)?;
         if let Some(dependencies) = self.reference_dependencies {
             dependencies
                 .observations
                 .remember(key, prepared.text.as_ref());
         }
+        self.check_captured_revision(key, prepared.fingerprint, prepared.ticket.as_ref())?;
         self.remember_declarations(key.to_owned(), prepared);
         if let Some(started) = started {
             *self.implementation_parse_time.as_mut().unwrap() += started.elapsed();
@@ -2547,13 +3215,34 @@ impl IndexReader<'_> {
     }
 
     fn remember_declarations(&mut self, key: PathBuf, prepared: PreparedDeclarations) {
-        if prepared.ticket.as_ref().is_some_and(|ticket| {
-            self.shared_disk.validates_ticket(
-                &prepared.path,
-                ticket,
-                prepared.text.as_ref().map(|text| &text.text),
-            )
-        }) {
+        if self.use_captured_disk
+            && prepared.produced
+            && declaration_weight(&prepared) > super::shared_disk::LARGE_DECLARATION_ITEM_BYTES
+            && let Some(ticket) = &prepared.ticket
+        {
+            self.shared_disk
+                .remember_captured_large_declarations(ticket, &prepared.declarations);
+        }
+        // The implementation worker has a private path index. The direct
+        // engine path still publishes verified baselines for file watches.
+        let publish = self.reference_dependencies.is_none()
+            && self.request_declarations.captured.is_none()
+            || (self.cancelled.is_none()
+                && !self.disk_index.get(&key).is_some_and(|index| {
+                    prepared
+                        .text
+                        .as_ref()
+                        .is_some_and(|text| index.matches_revision(text))
+                }));
+        if publish
+            && prepared.ticket.as_ref().is_some_and(|ticket| {
+                self.shared_disk.validates_ticket(
+                    &prepared.path,
+                    ticket,
+                    prepared.text.as_ref().map(|text| &text.text),
+                )
+            })
+        {
             let mut index = DiskIndex::from_declarations(&prepared);
             if let Some(previous) = self.disk_index.get_mut(&key)
                 && prepared
@@ -2600,6 +3289,85 @@ impl IndexReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_package_index_and_large_declarations_reuse_only_matching_file_proofs() {
+        let project = crate::test_support::TestProject::new();
+        let padding = " ".repeat(super::super::shared_disk::LARGE_DECLARATION_ITEM_BYTES);
+        let first = project.write(
+            "a.go",
+            &format!("package sample\ntype Alpha struct{{}}\n//{padding}"),
+        );
+        let last = project.write("b.go", "package sample\nconst Other = 1\n");
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["a.go", "b.go"], true),
+        ));
+        let capture = |engine: &Engine| {
+            Arc::new(
+                [&first, &last]
+                    .into_iter()
+                    .map(|file| {
+                        let text = engine.state.shared_disk.read(file, None, None).unwrap();
+                        (path_key(file), text.downgrade())
+                    })
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        let lookup = |engine: &mut Engine, sources, expected_name, absent_name| {
+            let mut read = ImplementationRead::default();
+            read.track_disk_observations();
+            let mut snapshot = engine.state.snapshot(true);
+            let workspace = snapshot.workspace().unwrap();
+            let package = workspace.package_of_file(&first).unwrap();
+            let mut resolver = snapshot.resolver(workspace);
+            resolver.indexes.attach_implementation_read(&mut read);
+            resolver
+                .indexes
+                .set_implementation_probe_sources(sources)
+                .unwrap();
+            let scope = resolver.indexes.lookup_files(package, None).unwrap();
+            let PackageLookupFiles::Indexed(index) = scope else {
+                panic!("captured lookup must use a declaration index");
+            };
+            assert_eq!(index.candidates(PackageLookup::Type(expected_name)), [0]);
+            assert!(
+                index
+                    .candidates(PackageLookup::Type(absent_name))
+                    .is_empty()
+            );
+            let declarations = resolver.indexes.file_index(&first).unwrap();
+            assert!(declarations.symbols.types.contains_key(expected_name));
+            assert!(!declarations.symbols.types.contains_key(absent_name));
+            resolver.indexes.detach_implementation_read(&mut read);
+            assert_eq!(read.disk_observations().len(), 2);
+            (index, read.stats())
+        };
+
+        let initial = capture(&engine);
+        let (old, cold) = lookup(&mut engine, initial.clone(), "Alpha", "Beta");
+        assert_eq!(cold.package_index_builds, 1);
+        assert_eq!(cold.large_declaration_productions, 1);
+        let (reused, warm) = lookup(&mut engine, initial, "Alpha", "Beta");
+        assert!(Arc::ptr_eq(&old, &reused));
+        assert_eq!(warm.package_index_builds, 0);
+        assert_eq!(warm.package_index_reuses, 1);
+        assert_eq!(warm.large_declaration_productions, 0);
+        assert_eq!(warm.shared_large_declaration_reuses, 1);
+
+        project.write(
+            "a.go",
+            &format!("package sample\ntype Beta struct{{ Field int }}\n//{padding}"),
+        );
+        let changed = capture(&engine);
+        let (new, edited) = lookup(&mut engine, changed, "Beta", "Alpha");
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(edited.package_index_builds, 1);
+        assert_eq!(edited.package_index_reuses, 0);
+        assert_eq!(edited.large_declaration_productions, 1);
+        assert_eq!(edited.shared_large_declaration_reuses, 0);
+    }
 
     #[test]
     fn identifier_postings_follow_the_open_document_revision() {
@@ -2803,6 +3571,72 @@ mod tests {
         for (index, key) in keys.iter().enumerate() {
             assert_eq!(cache.peek(key).is_some(), index != 1, "{key:?}");
         }
+    }
+
+    #[test]
+    fn captured_large_package_lookup_uses_one_index_and_one_large_projection() {
+        let project = crate::test_support::TestProject::new();
+        let hot = project.write(
+            "000_hot.go",
+            &format!(
+                "package sample\ntype Selected struct{{}}\nfunc (Selected) Run() {{}}\n/*{}*/\n",
+                "x".repeat(super::super::shared_disk::LARGE_DECLARATION_ITEM_BYTES),
+            ),
+        );
+        let mut names = vec!["000_hot.go".to_owned()];
+        for i in 1..672 {
+            let name = format!("{i:03}_other.go");
+            project.write(
+                &name,
+                &format!("package sample\nconst Unrelated{i} = {i}\n"),
+            );
+            names.push(name);
+        }
+        let files: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(engine.workspace_load(), project.workspace(&files, true)));
+
+        let mut read = ImplementationRead::default();
+        for _ in 0..2 {
+            // Exactly as implementation does between slices, create a fresh reader
+            // and resume with the same bounded declaration and package worksets.
+            let mut snapshot = engine.state.snapshot(true);
+            let workspace = snapshot.workspace().unwrap();
+            let package = workspace.package_of_file(&hot).unwrap();
+            let mut resolver = snapshot.resolver(workspace);
+            resolver.indexes.attach_implementation_read(&mut read);
+            for lookup in [
+                PackageLookup::Type("Selected"),
+                PackageLookup::Symbol("Run", Some("Selected")),
+            ] {
+                let files = resolver
+                    .indexes
+                    .lookup_files(package, Some(lookup))
+                    .unwrap();
+                assert!(matches!(files, PackageLookupFiles::Indexed(_)));
+                assert_eq!(files.iter(lookup).collect::<Vec<_>>(), [hot.as_path()]);
+                resolver.indexes.lookup_file_index(&files, 0, &hot).unwrap();
+            }
+            for lookup in [
+                PackageLookup::Type("Missing"),
+                PackageLookup::Symbol("Missing", Some("Selected")),
+            ] {
+                let files = resolver
+                    .indexes
+                    .lookup_files(package, Some(lookup))
+                    .unwrap();
+                assert!(matches!(files, PackageLookupFiles::Indexed(_)));
+                assert_eq!(files.iter(lookup).count(), 0);
+            }
+            resolver.indexes.detach_implementation_read(&mut read);
+        }
+        let stats = read.stats();
+        assert_eq!(stats.indexed_package_lookups, 8);
+        assert_eq!(stats.package_index_builds, 1);
+        assert_eq!(stats.package_index_files, 672);
+        assert_eq!(stats.package_linear_fallbacks, 0);
+        assert_eq!(stats.large_declaration_productions, 1);
+        assert_eq!(stats.declaration_metadata_validations, 0);
     }
 
     #[test]

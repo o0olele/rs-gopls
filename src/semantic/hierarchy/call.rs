@@ -161,6 +161,8 @@ impl CallSites {
 
 pub(crate) struct IncomingCallsTask {
     generation: u64,
+    source_revision: (u64, u64),
+    concrete_method: bool,
     references: SearchResults<ReferenceSearch>,
     callers: CallSites,
 }
@@ -178,9 +180,10 @@ pub(crate) fn incoming_calls(
     let Some(document) = document(&mut snapshot, &path)? else {
         return Ok(QueryProgress::Ready(None));
     };
-    if item_declaration(document.indexed(), start, item).is_none() {
+    let Some(declaration) = item_declaration(document.indexed(), start, item) else {
         return Ok(QueryProgress::Ready(None));
-    }
+    };
+    let concrete_method = declaration.kind() == "method_declaration";
     let references = match SearchResults::new(engine.references(&path, start, false)?) {
         Ok(references) => references,
         Err(load) => return Ok(QueryProgress::Pending(load)),
@@ -190,6 +193,9 @@ pub(crate) fn incoming_calls(
     } else {
         QueryProgress::Searching(IncomingCallsTask {
             generation: engine.workspace_load().generation,
+            // Reference search retries with fresh postings after a disk conflict.
+            source_revision: engine.implementation_revision().graph_and_source,
+            concrete_method,
             references,
             callers: CallSites::default(),
         })
@@ -198,16 +204,29 @@ pub(crate) fn incoming_calls(
 
 impl SemanticTask<Option<Vec<CallHierarchyIncomingCall>>> for IncomingCallsTask {
     fn ready(&self, engine: &Engine) -> bool {
-        self.references
-            .search
-            .as_ref()
-            .is_none_or(|search| search.ready(engine))
+        self.source_revision != engine.implementation_revision().graph_and_source
+            || self
+                .references
+                .search
+                .as_ref()
+                .is_none_or(|search| search.ready(engine))
+    }
+
+    fn requires_current_graph(&self) -> bool {
+        true
+    }
+
+    fn discard(&mut self, code: lsp_server::ErrorCode) {
+        if let Some(search) = &mut self.references.search {
+            search.discard(code);
+        }
     }
 
     fn advance(&mut self, engine: &mut Engine) -> Result<bool> {
         ensure!(
-            engine.workspace_load().generation == self.generation,
-            "workspace changed during incoming calls"
+            engine.workspace_load().generation == self.generation
+                && engine.implementation_revision().graph_and_source == self.source_revision,
+            "workspace or sources changed during incoming calls"
         );
         if self.references.search.is_some() {
             self.references.advance(engine)?;
@@ -227,6 +246,7 @@ impl SemanticTask<Option<Vec<CallHierarchyIncomingCall>>> for IncomingCallsTask 
                 let source = source.as_ref();
                 if let Some(name) = node_at_range(source, range)
                     && !is_declaration_name(name)
+                    && (!self.concrete_method || is_call_target(name))
                     && let Some(caller) =
                         std::iter::successors(name.parent(), Node::parent).find(|node| {
                             matches!(node.kind(), "function_declaration" | "method_declaration")
@@ -254,6 +274,20 @@ impl SemanticTask<Option<Vec<CallHierarchyIncomingCall>>> for IncomingCallsTask 
                 .collect(),
         )
     }
+}
+
+fn is_call_target(name: Node<'_>) -> bool {
+    // A method value can occur inside another call as an argument. Its name
+    // must be the callee of the enclosing call to represent an invocation.
+    std::iter::successors(name.parent(), Node::parent)
+        .find(|node| {
+            matches!(
+                node.kind(),
+                "call_expression" | "type_conversion_expression"
+            )
+        })
+        .and_then(callee_name)
+        == Some(name)
 }
 
 fn callee_name(call: Node<'_>) -> Option<Node<'_>> {

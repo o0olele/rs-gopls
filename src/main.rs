@@ -467,7 +467,7 @@ fn serve_state_with_times(
                     && running.scheduler.idle_implementation_ready(&running.engine)
                     && running.scheduler.ready_search(&running.engine).is_none()
                 {
-                    running.engine.advance_implementation_index()?;
+                    running.engine.advance_idle_implementation_index();
                 }
                 search_token.send(()).context("scheduling further navigation searches")?;
             }

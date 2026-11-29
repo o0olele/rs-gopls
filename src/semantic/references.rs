@@ -8,19 +8,22 @@ use anyhow::{Context, Result, ensure};
 use lsp_types::{Position, Range};
 use tree_sitter::Node;
 
-use super::Engine;
+use super::implementation::{InterfaceContractRequest, InterfaceContracts};
 use super::index::{
-    CachedNavigationText, IndexReader, NavigationText, active_package, draft_package,
+    CachedNavigationText, DiagnosticObservations, IndexReader, NavigationText, active_package,
+    draft_package,
 };
 use super::navigation_trace::{
     NavigationKind, NavigationProbe, active, file_sample, record, sample, verification,
 };
+use super::package_index::PackageLookup;
 use super::query::{QueryProgress, SemanticTask};
 use super::resolver::{Resolver, is_exported};
 use super::shared_disk::SharedDiskCache;
 use super::source::{ReferenceQuery, Source, is_declaration_name, node_text};
-use crate::scope::reference_binding;
-use crate::workspace::{Package, path_key};
+use super::{Engine, StaleImplementation};
+use crate::scope::{is_interface_method_name, reference_binding};
+use crate::workspace::{Package, Workspace, path_key};
 
 mod candidates;
 mod large_file;
@@ -31,7 +34,7 @@ mod worker;
 use candidates::{CandidateInput, CandidateList, OverlayTopology, ReferenceScope};
 pub(super) use large_file::contains_spelling;
 use large_file::{AnchorWork, CandidateDiscovery, CandidateWork, ReferenceWorkerSnapshot};
-use worker::{BATCH_SIZE, PendingWork, Work, WorkOutput};
+use worker::{BATCH_SIZE, DISCOVERY_FILES_PER_JOB, PendingWork, Work, WorkOutput};
 pub(super) use worker::{DependencySource, ReferenceDependencies, ReferenceWorker};
 
 const PREFILTER_CHUNK_BYTES: usize = 32 * 1024;
@@ -50,6 +53,8 @@ pub(crate) struct ReferenceSearch {
     verified: BTreeMap<PathBuf, (PathBuf, Vec<Range>)>,
     verified_count: usize,
     work: Option<PendingWork>,
+    contracts: Option<(usize, InterfaceContractRequest)>,
+    searched_contracts: bool,
     source_revision: u64,
     observations: Arc<ReferenceObservations>,
     snapshot: Option<Arc<ReferenceWorkerSnapshot>>,
@@ -57,28 +62,79 @@ pub(crate) struct ReferenceSearch {
 }
 
 #[derive(Default)]
-pub(super) struct ReferenceObservations(Mutex<ObservedFiles>);
+pub(super) struct ReferenceObservations {
+    files: Mutex<ObservedFiles>,
+    package_lookups: Mutex<ReferencePackageLookups>,
+}
+
+type ReferencePackageLookups =
+    HashMap<String, HashMap<PackageLookup<String>, Arc<Mutex<ReferencePackageMatch>>>>;
+
+#[derive(Default)]
+pub(super) enum ReferencePackageMatch {
+    #[default]
+    Pending,
+    Missing,
+    Found(PathBuf),
+}
 
 #[derive(Default)]
 struct ObservedFiles {
     files: HashMap<PathBuf, Option<CachedNavigationText>>,
-    changed: bool,
+    directories: DiagnosticObservations,
+    changed: HashSet<PathBuf>,
 }
 
 impl ReferenceObservations {
+    pub(super) fn package_lookup(
+        &self,
+        package: &Package,
+        lookup: PackageLookup<&str>,
+    ) -> Arc<Mutex<ReferencePackageMatch>> {
+        self.package_lookups
+            .lock()
+            .unwrap()
+            .entry(package.id.clone())
+            .or_default()
+            .entry(lookup.into_owned())
+            .or_default()
+            .clone()
+    }
+
     pub(super) fn remember(&self, key: &Path, text: Option<&NavigationText>) {
-        let mut observed = self.0.lock().unwrap();
+        let mut observed = self.files.lock().unwrap();
         if let Some(previous) = observed.files.get(key) {
             let matches = match (previous, text) {
                 (Some(previous), Some(text)) => previous.same_revision(text),
                 (None, None) => true,
                 _ => false,
             };
-            observed.changed |= !matches;
+            if !matches {
+                observed.changed.insert(key.to_owned());
+            }
         } else {
             observed
                 .files
                 .insert(key.to_owned(), text.map(NavigationText::downgrade));
+        }
+    }
+
+    fn remember_contracts(&self, proofs: &HashMap<PathBuf, CachedNavigationText>) {
+        let mut observed = self.files.lock().unwrap();
+        for (key, proof) in proofs {
+            if let Some(previous) = observed.files.get(key) {
+                let same = previous.as_ref().is_some_and(|previous| {
+                    previous
+                        .read_ticket()
+                        .zip(proof.read_ticket())
+                        .is_some_and(|(previous, proof)| previous.same_revision(proof))
+                });
+                if !same {
+                    observed.changed.insert(key.clone());
+                }
+            } else {
+                observed.files.insert(key.clone(), Some(proof.clone()));
+            }
         }
     }
 
@@ -88,42 +144,61 @@ impl ReferenceObservations {
         path: &Path,
         key: &Path,
     ) -> Option<NavigationText> {
-        if let Some(text) = self
-            .0
-            .lock()
-            .unwrap()
-            .files
-            .get(key)
-            .and_then(Option::as_ref)
-            .and_then(CachedNavigationText::upgrade)
-        {
-            return Some(text);
-        }
-        let text = cache.cached_read(path, key)?;
+        let observed = {
+            let mut observed = self.files.lock().unwrap();
+            if let Some(text) = observed
+                .files
+                .get(key)
+                .and_then(Option::as_ref)
+                .and_then(CachedNavigationText::upgrade)
+            {
+                return Some(text);
+            }
+            observed
+                .directories
+                .observe(path, cache.generation(), false)
+        };
+        let text = match observed {
+            Some((observation, generation)) => {
+                cache.cached_read_observed(key, observation, Some(generation))
+            }
+            None => cache.cached_read(path, key),
+        }?;
         self.remember(key, Some(&text));
         Some(text)
     }
 
     fn changed(&self) -> bool {
-        self.0.lock().unwrap().changed
+        !self.files.lock().unwrap().changed.is_empty()
     }
 
-    fn mark_changed(&self) {
-        self.0.lock().unwrap().changed = true;
+    pub(super) fn mark_changed(&self, key: &Path) {
+        self.files.lock().unwrap().changed.insert(key.to_owned());
     }
 
-    fn current(&self) -> bool {
-        let observed = self.0.lock().unwrap();
-        !observed.changed
-            && observed.files.iter().all(|(key, text)| {
-                text.as_ref().map_or_else(
-                    || {
-                        std::fs::metadata(key)
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                    },
-                    |text| text.matches_disk(key),
-                )
-            })
+    fn changed_paths(&self) -> Vec<PathBuf> {
+        let observed = self.files.lock().unwrap();
+        let mut current = DiagnosticObservations::default();
+        let mut changed = observed.changed.clone();
+        for (key, text) in &observed.files {
+            if !text.as_ref().map_or_else(
+                || {
+                    std::fs::metadata(key)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                },
+                |text| {
+                    text.matches_disk(
+                        key,
+                        current
+                            .observe(key, 0, false)
+                            .map(|(observation, _)| observation),
+                    )
+                },
+            ) {
+                changed.insert(key.clone());
+            }
+        }
+        changed.into_iter().collect()
     }
 }
 
@@ -140,6 +215,7 @@ struct ReferenceTarget {
     spelling: String,
     path: PathBuf,
     range: Range,
+    related: HashMap<PathBuf, HashSet<Range>>,
     include_declaration: bool,
     direct_import: Option<String>,
     container: Option<String>,
@@ -147,15 +223,38 @@ struct ReferenceTarget {
 
 struct ReferencePlan {
     target: ReferenceTarget,
-    scope: ReferenceScope,
+    scopes: Vec<ReferenceScope>,
     declaration: PathBuf,
+    contract_group: Option<usize>,
+}
+
+fn package_in_reference_group<'w>(
+    workspace: &'w Workspace,
+    package: &'w Package,
+    key: &Path,
+    group: usize,
+) -> Option<&'w Package> {
+    if workspace.package_in_group(package, group) {
+        return Some(package);
+    }
+    workspace
+        .package_in_group_by_import(group, package.import_path())
+        .filter(|view| view.files.iter().any(|file| path_key(file) == key))
+}
+
+#[derive(Default)]
+struct ReferenceOwner {
+    member: bool,
+    top_level: bool,
+    container: Option<String>,
+    concrete_method: bool,
 }
 
 #[derive(Default)]
 pub(super) struct ReferenceCandidates {
     revisions: Option<(u64, u64)>,
     overlays: Arc<OverlayTopology>,
-    scopes: HashMap<ReferenceScope, CandidateList>,
+    scopes: HashMap<Vec<ReferenceScope>, CandidateList>,
     total_files: usize,
 }
 
@@ -186,14 +285,14 @@ impl ReferenceCandidates {
         self.revisions = Some(revisions);
     }
 
-    fn get(&self, scope: &ReferenceScope) -> Option<CandidateList> {
-        self.scopes.get(scope).cloned()
+    fn get(&self, scopes: &[ReferenceScope]) -> Option<CandidateList> {
+        self.scopes.get(scopes).cloned()
     }
 
-    fn insert(&mut self, scope: &ReferenceScope, candidates: CandidateList) {
+    fn insert(&mut self, scopes: &[ReferenceScope], candidates: CandidateList) {
         const MAX_CACHED_FILES: usize = 8192;
         const MAX_CACHED_SCOPES: usize = 16;
-        if candidates.files.len() > MAX_CACHED_FILES || self.scopes.contains_key(scope) {
+        if candidates.files.len() > MAX_CACHED_FILES || self.scopes.contains_key(scopes) {
             return;
         }
         if self.total_files + candidates.files.len() > MAX_CACHED_FILES
@@ -203,7 +302,7 @@ impl ReferenceCandidates {
             self.total_files = 0;
         }
         self.total_files += candidates.files.len();
-        self.scopes.insert(scope.clone(), candidates);
+        self.scopes.insert(scopes.to_vec(), candidates);
     }
 }
 
@@ -299,6 +398,8 @@ impl ReferenceSearch {
             verified: BTreeMap::new(),
             verified_count: 0,
             work: None,
+            contracts: None,
+            searched_contracts: false,
             source_revision,
             observations: Arc::default(),
             snapshot: None,
@@ -309,11 +410,32 @@ impl ReferenceSearch {
 
 impl SemanticTask<Vec<(PathBuf, Range)>> for ReferenceSearch {
     fn ready(&self, engine: &Engine) -> bool {
-        self.source_revision != engine.state.completion_source_generation
-            || self
-                .work
-                .as_ref()
-                .is_none_or(|work| work.ready(&engine.reference_worker))
+        if self.source_revision != engine.state.completion_source_generation {
+            return true;
+        }
+        if let Some((_, contracts)) = &self.contracts {
+            return contracts.ready(engine);
+        }
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.contract_group.is_some())
+            && engine.has_pending_open_parses()
+        {
+            return false;
+        }
+        self.work
+            .as_ref()
+            .is_none_or(|work| work.ready(&engine.reference_worker))
+    }
+
+    fn requires_current_graph(&self) -> bool {
+        true
+    }
+
+    fn discard(&mut self, _code: lsp_server::ErrorCode) {
+        self.work = None;
+        self.contracts = None;
     }
 
     fn advance(&mut self, engine: &mut Engine) -> Result<bool> {
@@ -322,21 +444,26 @@ impl SemanticTask<Vec<(PathBuf, Range)>> for ReferenceSearch {
         let _exec = sample(probe, |counts| &mut counts.exec);
         let started = Instant::now();
         record(probe, |counts| counts.batches += 1);
-        let result = self.step(engine, probe).and_then(|done| {
-            if !done || self.observations.current() {
-                return Ok(done);
+        let result = match self.step(engine, probe) {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                let changed = self.observations.changed_paths();
+                if changed.is_empty() {
+                    Ok(true)
+                } else {
+                    self.retry_changed_sources(engine, &changed)
+                }
             }
-            ensure!(
-                self.disk_retries < 2,
-                "disk sources kept changing during reference search"
-            );
-            *self = Self::new(
-                self.origin.clone(),
-                self.source_revision,
-                self.disk_retries + 1,
-            );
-            Ok(false)
-        });
+            Err(error)
+                if error.is::<StaleImplementation>()
+                    && self.searched_contracts
+                    && self.source_revision == engine.state.completion_source_generation =>
+            {
+                // The contract worker already invalidated the changed file.
+                self.retry_changed_sources(engine, &[])
+            }
+            Err(error) => Err(error),
+        };
         record(probe, |counts| {
             counts.matches_count = self.matches.len() + self.verified_count;
             counts.reference_max_step = counts.reference_max_step.max(started.elapsed());
@@ -355,12 +482,71 @@ impl SemanticTask<Vec<(PathBuf, Range)>> for ReferenceSearch {
 }
 
 impl ReferenceSearch {
+    fn retry_changed_sources(&mut self, engine: &mut Engine, changed: &[PathBuf]) -> Result<bool> {
+        ensure!(
+            self.disk_retries < 2,
+            "disk sources kept changing during reference search"
+        );
+        if self.searched_contracts {
+            engine.invalidate_interface_contracts(changed);
+        }
+        *self = Self::new(
+            self.origin.clone(),
+            self.source_revision,
+            self.disk_retries + 1,
+        );
+        Ok(false)
+    }
+
     fn step(&mut self, engine: &mut Engine, probe: Option<&NavigationProbe>) -> Result<bool> {
         ensure!(
             self.source_revision == engine.state.completion_source_generation,
             "sources changed during reference search"
         );
-        let worker = &mut engine.reference_worker;
+        if let Some((_, contracts)) = &mut self.contracts {
+            let done = contracts.advance(engine)?;
+            if !done {
+                return Ok(false);
+            }
+            let (group, contracts) = self.contracts.take().unwrap();
+            self.install_contracts(engine, group, contracts.finish())?;
+            return Ok(self.observations.changed());
+        }
+        if let Some(plan) = &mut self.plan
+            && let Some(group) = plan.contract_group
+        {
+            if engine.has_pending_open_parses() {
+                return Ok(false);
+            }
+            plan.contract_group = None;
+            self.searched_contracts = true;
+            // The anchor can have run while an unrelated contract overlay was
+            // still parsing. Capture verification inputs after it is ready.
+            self.snapshot = None;
+            match engine.interface_contract_request(
+                &plan.declaration,
+                plan.target.range.start,
+                group,
+            )? {
+                QueryProgress::Ready(contracts) => {
+                    self.install_contracts(engine, group, contracts)?
+                }
+                QueryProgress::Searching(contracts) => self.contracts = Some((group, contracts)),
+                QueryProgress::Pending(_) => {
+                    anyhow::bail!("workspace changed during interface contract discovery")
+                }
+            }
+            return Ok(self.observations.changed());
+        }
+        let outputs = if let Some(work) = &mut self.work {
+            let Some(outputs) = work.poll(&mut engine.reference_worker)? else {
+                return Ok(false);
+            };
+            self.work = None;
+            Some(outputs)
+        } else {
+            None
+        };
         let cache = &mut engine.reference_candidates;
         let graph_revision = engine.state.completion_graph_generation;
         let declaration_revision = engine.state.declaration_generation;
@@ -394,11 +580,7 @@ impl ReferenceSearch {
                 )
             })
             .clone();
-        if let Some(work) = &mut self.work {
-            let Some(outputs) = work.poll(worker)? else {
-                return Ok(false);
-            };
-            self.work = None;
+        if let Some(outputs) = outputs {
             let verifies = self.install_work(&mut resolver, cache, outputs)?;
             if self.observations.changed() {
                 return Ok(true);
@@ -416,17 +598,20 @@ impl ReferenceSearch {
             return Ok(false);
         }
         if let Some(plan) = &self.plan {
+            if plan.contract_group.is_some() {
+                return Ok(false);
+            }
             cache.refresh(
                 graph_revision,
                 declaration_revision,
                 &resolver.indexes,
                 new_documents,
             );
-            if let Some(candidates) = cache.get(&plan.scope) {
+            if let Some(candidates) = cache.get(&plan.scopes) {
                 self.install_candidates(candidates, probe);
                 record(probe, |counts| counts.reference_scope_cache_hit = true);
             } else {
-                let input = CandidateInput::new(graph, cache.overlays.clone(), plan.scope.clone());
+                let input = CandidateInput::new(graph, cache.overlays.clone(), plan.scopes.clone());
                 self.work = Some(PendingWork::new([Work::Candidates(input)]));
                 return Ok(false);
             }
@@ -452,12 +637,17 @@ impl ReferenceSearch {
         if batch.is_empty() {
             return Ok(true);
         }
-        let work = batch.into_iter().map(|candidate| {
-            Work::Discover(CandidateDiscovery {
-                snapshot: worker_snapshot.clone(),
-                candidate,
-                target: target.clone(),
-            })
+        let work = batch.chunks(DISCOVERY_FILES_PER_JOB).map(|candidates| {
+            Work::Discover(
+                candidates
+                    .iter()
+                    .map(|candidate| CandidateDiscovery {
+                        snapshot: worker_snapshot.clone(),
+                        candidate: candidate.clone(),
+                        target: target.clone(),
+                    })
+                    .collect(),
+            )
         });
         self.work = Some(PendingWork::new(work));
         Ok(false)
@@ -475,32 +665,35 @@ impl ReferenceSearch {
             match output {
                 WorkOutput::Candidates(candidates) => {
                     let plan = self.plan.as_ref().expect("prepared reference scope");
-                    cache.insert(&plan.scope, candidates.clone());
+                    cache.insert(&plan.scopes, candidates.clone());
                     self.install_candidates(candidates, probe);
                 }
-                WorkOutput::Discovered(scan) => {
-                    let candidate = &scan.input.candidate;
-                    if (scan.missing && candidate.path.is_file())
-                        || scan.text.as_ref().is_some_and(|text| {
+                WorkOutput::Discovered(scans) => {
+                    for scan in scans {
+                        record(probe, |counts| {
+                            counts.add_reference_verification(scan.counts.clone())
+                        });
+                        // Skipped files are observed by discovery and revalidated
+                        // before completion. Only publish text for verified files.
+                        if !scan.should_verify {
+                            continue;
+                        }
+                        let candidate = &scan.input.candidate;
+                        if scan.text.as_ref().is_some_and(|text| {
                             !resolver
                                 .indexes
                                 .shared_disk
                                 .validates_read(&candidate.path, text)
-                        })
-                    {
-                        self.observations.mark_changed();
-                        continue;
-                    }
-                    if let Some(text) = &scan.text {
-                        resolver
-                            .indexes
-                            .navigation_texts
-                            .insert(candidate.key.clone(), text.downgrade());
-                    }
-                    record(probe, |counts| {
-                        counts.add_reference_verification(scan.counts.clone())
-                    });
-                    if scan.should_verify {
+                        }) {
+                            self.observations.mark_changed(&candidate.key);
+                            continue;
+                        }
+                        if let Some(text) = &scan.text {
+                            resolver
+                                .indexes
+                                .navigation_texts
+                                .insert(candidate.key.clone(), text.downgrade());
+                        }
                         if !self.processing_deferred
                             && candidate.priority == 2
                             && scan.input.target.container.is_some()
@@ -532,7 +725,7 @@ impl ReferenceSearch {
                                 .install_reference_source(key.clone(), source)
                         })
                     {
-                        self.observations.mark_changed();
+                        self.observations.mark_changed(key);
                     } else if !result.matches.is_empty() {
                         let source = source
                             .as_ref()
@@ -563,7 +756,7 @@ impl ReferenceSearch {
                                 .install_reference_source(anchor.key.clone(), source)
                         })
                     {
-                        self.observations.mark_changed();
+                        self.observations.mark_changed(&anchor.key);
                         continue;
                     }
                     self.install_anchor(result.anchor);
@@ -584,6 +777,54 @@ impl ReferenceSearch {
         }
     }
 
+    fn install_contracts(
+        &mut self,
+        engine: &Engine,
+        group: usize,
+        contracts: InterfaceContracts,
+    ) -> Result<()> {
+        let Some(workspace) = engine.state.workspace.as_ref() else {
+            anyhow::bail!("workspace changed during interface contract discovery");
+        };
+        let plan = self.plan.as_mut().expect("prepared reference target");
+        self.observations.remember_contracts(&contracts.observed);
+        let exported = is_exported(&plan.target.spelling);
+        for (file, range) in contracts.methods {
+            let key = path_key(&file);
+            if key == plan.target.path && range == plan.target.range {
+                continue;
+            }
+            let Some(package) = workspace
+                .package_of_file(&file)
+                .or_else(|| {
+                    engine
+                        .state
+                        .documents
+                        .get(&key)
+                        .and_then(|source| draft_package(workspace, source))
+                })
+                .and_then(|package| package_in_reference_group(workspace, package, &key, group))
+            else {
+                continue;
+            };
+            plan.target.related.entry(key).or_default().insert(range);
+            plan.scopes.push(ReferenceScope {
+                owner: package.id.clone(),
+                exported,
+                transitive: exported,
+                group: Some(group),
+            });
+        }
+        plan.scopes.sort_unstable();
+        plan.scopes.dedup();
+        if !plan.target.related.is_empty() {
+            // A caller can mention any related interface, so the original
+            // receiver name no longer predicts where verification will hit.
+            plan.target.container = None;
+        }
+        Ok(())
+    }
+
     fn install_candidates(&mut self, candidates: CandidateList, probe: Option<&NavigationProbe>) {
         let plan = self.plan.take().expect("prepared reference scope");
         record(probe, |counts| {
@@ -599,15 +840,29 @@ impl ReferenceSearch {
             self.matches
                 .push((plan.declaration.clone(), plan.target.range));
         }
-        let declaration_directory = plan.target.path.parent();
+        let mut declaration_directories: HashSet<_> = plan
+            .target
+            .related
+            .keys()
+            .filter_map(|path| path.parent())
+            .collect();
+        declaration_directories.extend(plan.target.path.parent());
+        let owners: HashSet<_> = plan
+            .scopes
+            .iter()
+            .map(|scope| scope.owner.as_str())
+            .collect();
         self.files = candidates
             .files
             .iter()
             .map(|candidate| {
                 let priority = if candidate.key == plan.target.path {
                     0
-                } else if candidate.package_id == plan.scope.owner
-                    || candidate.key.parent() == declaration_directory
+                } else if owners.contains(candidate.package_id.as_str())
+                    || candidate
+                        .key
+                        .parent()
+                        .is_some_and(|dir| declaration_directories.contains(dir))
                 {
                     1
                 } else {
@@ -678,6 +933,9 @@ fn local_references(
     let ReferenceQuery::Name(name) = reference else {
         return None;
     };
+    if is_interface_method_name(name) {
+        return None;
+    }
     let declaration = reference_binding(name, &source.text)?;
     let scope = local_reference_scope(declaration)?;
     let _file = file_sample(probe, &source.path);
@@ -769,10 +1027,18 @@ impl<'w> Resolver<'w, '_> {
         }) else {
             return Ok(None);
         };
-        let (member, top_level, container) = self.reference_owner(&target, target_range)?;
-        let transitive = is_exported(spelling) && member;
-        let direct_import =
-            (is_exported(spelling) && top_level).then(|| owner.import_path().to_owned());
+        let reference_owner = self.reference_owner(&target, target_range)?;
+        let contract_group = reference_owner.concrete_method.then(|| {
+            self.workspace
+                .group_for_path(&source.path)
+                .unwrap_or_else(|| from.group_id())
+        });
+        let owner = contract_group
+            .and_then(|group| package_in_reference_group(self.workspace, owner, &target_key, group))
+            .unwrap_or(owner);
+        let transitive = is_exported(spelling) && reference_owner.member;
+        let direct_import = (is_exported(spelling) && reference_owner.top_level)
+            .then(|| owner.import_path().to_owned());
         record(probe, |counts| {
             if transitive {
                 counts.reference_target = "member";
@@ -783,32 +1049,37 @@ impl<'w> Resolver<'w, '_> {
                 spelling: spelling.to_owned(),
                 path: target_key,
                 range: target_range,
+                related: HashMap::new(),
                 include_declaration,
                 direct_import,
-                container: container
+                container: reference_owner
+                    .container
                     .or_else(|| (!owner.name.is_empty()).then(|| owner.name.clone())),
             },
-            scope: ReferenceScope {
+            scopes: vec![ReferenceScope {
                 owner: owner.id.clone(),
                 exported: is_exported(spelling),
                 transitive,
-            },
+                group: None,
+            }],
             declaration: target,
+            contract_group,
         }))
     }
 
-    fn reference_owner(
-        &mut self,
-        path: &Path,
-        range: Range,
-    ) -> Result<(bool, bool, Option<String>)> {
+    fn reference_owner(&mut self, path: &Path, range: Range) -> Result<ReferenceOwner> {
         let Some(source) = self.indexes.reference_source(path)? else {
-            return Ok((false, false, None));
+            return Ok(ReferenceOwner::default());
         };
         let source = source.as_ref();
         let Some(mut node) = source.reference_at(range.start).map(ReferenceQuery::name) else {
-            return Ok((false, false, None));
+            return Ok(ReferenceOwner::default());
         };
+        let concrete_method = node.parent().is_some_and(|parent| {
+            parent.kind() == "method_declaration"
+                && parent.child_by_field_name("name") == Some(node)
+                && source.range(node) == range
+        });
         let mut declaration = is_declaration_name(node);
         let mut member = false;
         while let Some(owner) = node.parent() {
@@ -832,18 +1103,32 @@ impl<'w> Resolver<'w, '_> {
                                 }
                             }
                         });
-                    return Ok((true, false, container));
+                    return Ok(ReferenceOwner {
+                        member: true,
+                        container,
+                        concrete_method,
+                        ..ReferenceOwner::default()
+                    });
                 }
                 "method_elem" | "field_declaration" => member = true,
                 "function_declaration" | "var_spec" | "const_spec" => {
-                    return Ok((member, declaration && !member, None));
+                    return Ok(ReferenceOwner {
+                        member,
+                        top_level: declaration && !member,
+                        ..ReferenceOwner::default()
+                    });
                 }
                 "type_spec" | "type_alias" => {
                     let container = member
                         .then(|| owner.child_by_field_name("name"))
                         .flatten()
                         .map(|name| node_text(name, &source.text).to_owned());
-                    return Ok((member, declaration && !member, container));
+                    return Ok(ReferenceOwner {
+                        member,
+                        top_level: declaration && !member,
+                        container,
+                        ..ReferenceOwner::default()
+                    });
                 }
                 "function_type" | "func_literal" | "import_spec" => declaration = false,
                 "source_file" => break,
@@ -851,6 +1136,9 @@ impl<'w> Resolver<'w, '_> {
             }
             node = owner;
         }
-        Ok((member, false, None))
+        Ok(ReferenceOwner {
+            member,
+            ..ReferenceOwner::default()
+        })
     }
 }

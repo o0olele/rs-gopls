@@ -3,6 +3,7 @@
 from lsp_harness import PausedGoList, expect_error, notify_changes, session, site, wait_for_response, write
 
 from ._assertions import check_references, reference_params
+from .hierarchy import prepare_hierarchy
 
 
 def check_reference_locals(executable_path, root, timeout):
@@ -108,6 +109,154 @@ def check_reference_workspace(executable_path, root, timeout):
         raise RuntimeError(f"test overlay unexpectedly wrote {draft_path}")
 
 
+def check_reference_interface_contracts(executable_path, root, timeout):
+    module = "example.test/refinterfaces"
+    write(root / "go.mod", f"module {module}\n\ngo 1.22\n")
+    api_text = (
+        "package a\n\n"
+        "type I interface { Run(int); Finish() }\n"
+        "type Wrong interface { Run(string) }\n"
+        "type Partial interface { Run(int); Missing() }\n"
+        "type Private interface { Run(int); hidden() }\n"
+        "func inA(i I) { /* \U0001f9ea */ i.Run(1); _ = i.Run; _ = I.Run }\n"
+        "func generic[T I](t T) { t.Run(2); T.Run(t, 3) }\n"
+        "func rejected(w Wrong, p Partial, s Private) { w.Run(\"\"); p.Run(4); s.Run(5); s.hidden() }\n"
+    )
+    api = write(root / "a" / "contract.go", api_text)
+    internal = write(api.with_name("internal_test.go"), "package a\n\nfunc inInternalTest(i I) { i.Run(6) }\n")
+    receiver_text = (
+        "package b\n\n"
+        "type T struct{}\n"
+        "/* \U0001f9ea */ func (T) Run(int) {}\n"
+        "func (*T) Finish() {}\n"
+        "func (T) hidden() {}\n"
+        "type Value struct{}\n"
+        "func (Value) Run(int) {}\n"
+        "func (Value) Finish() {}\n"
+        "type LocalPrivate interface { hidden() }\n"
+        "func direct(t T) { t.Run(7); t.hidden() }\n"
+        "func sibling(v Value) { v.Run(8) }\n"
+        "func local(s LocalPrivate) { s.hidden() }\n"
+    )
+    receiver = write(root / "b" / "receiver.go", receiver_text)
+    consumer_text = f'package c\n\nimport "{module}/a"\n\nfunc inC(i a.I) {{ /* \U0001f9ea */ i.Run(9) }}\n'
+    consumer = write(root / "c" / "consumer.go", consumer_text)
+    external = write(
+        consumer.with_name("external_test.go"),
+        f'package c_test\n\nimport "{module}/a"\n\nfunc inExternalTest(i a.I) {{ i.Run(10) }}\n',
+    )
+    sub = write(
+        root / "d" / "sub.go",
+        f'package d\n\nimport "{module}/a"\n\n'
+        "type Inherited interface { a.I }\n"
+        "type Left interface { a.I }\n"
+        "type Right interface { a.I }\n"
+        "type Diamond interface { Left; Right }\n"
+        "type Redeclared interface { a.I; Run(int) }\n"
+        "func inD(i Inherited, d Diamond, r Redeclared) { i.Run(11); d.Run(12); r.Run(13) }\n",
+    )
+    downstream = write(
+        root / "e" / "downstream.go",
+        f'package e\n\nimport "{module}/d"\n\n'
+        "func inE(i d.Inherited, r d.Redeclared) { i.Run(14); r.Run(15) }\n",
+    )
+    concrete = site(receiver, "(T) [[Run]](int)")
+    direct = site(receiver, "t.[[Run]](7)")
+    value = site(receiver, "(Value) [[Run]](int)")
+    sibling = site(receiver, "v.[[Run]](8)")
+    contract = site(api, "type I interface { [[Run]](int)")
+    redeclared = site(sub, "a.I; [[Run]](int)")
+    redeclared_uses = (site(sub, "r.[[Run]](13)"), site(downstream, "r.[[Run]](15)"))
+
+    def contract_uses(current_api=api_text, current_consumer=consumer_text):
+        return (
+            site(api, "i.[[Run]](1)", current_api),
+            site(api, "i.[[Run]]; _", current_api),
+            site(api, "I.[[Run]] }", current_api),
+            site(api, "t.[[Run]](2)", current_api),
+            site(api, "T.[[Run]](t, 3)", current_api),
+            site(internal, "i.[[Run]](6)"),
+            site(consumer, "i.[[Run]](9)", current_consumer),
+            site(external, "i.[[Run]](10)"),
+            site(sub, "i.[[Run]](11)"),
+            site(sub, "d.[[Run]](12)"),
+            site(downstream, "i.[[Run]](14)"),
+        )
+
+    def check_expanded(client, primary, concrete_use, uses):
+        expected = (concrete_use, *uses, *redeclared_uses)
+        check_references(client, primary, expected)
+        check_references(client, primary, (primary, *expected), include_declaration=True)
+
+    with session(executable_path, root, timeout) as client:
+        client.open_document(receiver, receiver_text)
+        check_expanded(client, concrete, direct, contract_uses())
+        check_expanded(client, value, sibling, contract_uses())
+        check_references(
+            client, direct, (concrete, direct, *contract_uses(), *redeclared_uses), include_declaration=True,
+        )
+        check_references(client, contract, contract_uses())
+        check_references(client, contract, (contract, *contract_uses()), include_declaration=True)
+        check_references(client, redeclared, (redeclared, *redeclared_uses), include_declaration=True)
+        check_references(
+            client, site(receiver, "(T) [[hidden]]()"),
+            (site(receiver, "t.[[hidden]]()"), site(receiver, "s.[[hidden]]()")),
+        )
+
+        callers = (
+            (site(api, "func [[inA]]("), (site(api, "i.[[Run]](1)"),)),
+            (site(api, "func [[generic]]["), (site(api, "t.[[Run]](2)"), site(api, "T.[[Run]](t, 3)"))),
+            (site(internal, "func [[inInternalTest]]("), (site(internal, "i.[[Run]](6)"),)),
+            (site(receiver, "func [[direct]]("), (direct,)),
+            (site(consumer, "func [[inC]]("), (site(consumer, "i.[[Run]](9)"),)),
+            (site(external, "func [[inExternalTest]]("), (site(external, "i.[[Run]](10)"),)),
+            (site(sub, "func [[inD]]("), (site(sub, "i.[[Run]](11)"), site(sub, "d.[[Run]](12)"), redeclared_uses[0])),
+            (site(downstream, "func [[inE]]("), (site(downstream, "i.[[Run]](14)"), redeclared_uses[1])),
+        )
+        expected = [
+            {
+                "from": prepare_hierarchy(client, "Call", caller, caller),
+                "fromRanges": [call.selection() for call in calls],
+            }
+            for caller, calls in callers
+        ]
+        target = prepare_hierarchy(client, "Call", concrete, concrete, name="(T).Run")
+        incoming = client.request("callHierarchy/incomingCalls", item=target)
+
+        def caller_key(row):
+            return row["from"]["uri"], row["from"]["name"]
+
+        if not isinstance(incoming, list):
+            raise RuntimeError(f"expected incoming callers for (T).Run, received {incoming!r}")
+        if sorted(incoming, key=caller_key) != sorted(expected, key=caller_key):
+            want = [(row["from"]["name"], row["fromRanges"]) for row in expected]
+            got = [(row["from"]["name"], row["fromRanges"]) for row in incoming]
+            raise RuntimeError(f"incoming calls to (T).Run: expected {want!r}, got {got!r}")
+
+        client.open_document(api, api_text)
+        edited_api = "// Unsaved contract change\n" + api_text.replace("Finish() }", "Finish(); Extra() }", 1)
+        client.change_document(api, 2, edited_api)
+        check_references(client, concrete, (direct,))
+        check_references(client, value, (value, sibling), include_declaration=True)
+        edited_contract = site(api, "type I interface { [[Run]](int)", edited_api)
+        check_references(client, edited_contract, contract_uses(edited_api))
+
+        edited_receiver = "// Shift the concrete declaration and its usage\n" + receiver_text + "func (*T) Extra() {}\n"
+        client.change_document(receiver, 2, edited_receiver)
+        shifted_concrete = site(receiver, "(T) [[Run]](int)", edited_receiver)
+        shifted_direct = site(receiver, "t.[[Run]](7)", edited_receiver)
+        edited_consumer = "// Shift the downstream use\n" + consumer_text
+        client.open_document(consumer, edited_consumer)
+        check_expanded(client, shifted_concrete, shifted_direct, contract_uses(edited_api, edited_consumer))
+
+        client.close_document(receiver)
+        check_references(client, concrete, (direct,))
+        client.close_document(api)
+        check_expanded(client, concrete, direct, contract_uses(current_consumer=edited_consumer))
+        client.close_document(consumer)
+        check_expanded(client, concrete, direct, contract_uses())
+
+
 def check_reference_cancel(executable_path, root, timeout):
     gate = PausedGoList(root / "control", timeout)
     project = root / "project"
@@ -180,4 +329,5 @@ CASES = [
     ("reference-workspace", check_reference_workspace, 15),
     ("reference-cancel", check_reference_cancel, 16),
     ("reference-active-cancel", check_active_reference_cancel, 17),
+    ("reference-interface-contracts", check_reference_interface_contracts),
 ]

@@ -694,6 +694,7 @@ fn read_file_stub(
         }),
         fingerprint,
         path: path.to_owned(),
+        produced: false,
     })
 }
 

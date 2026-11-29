@@ -391,6 +391,7 @@ impl PartialEq for ExactType<'_, '_> {
             || a.pointers != b.pointers
             || a.addressable != b.addressable
             || a.type_expression != b.type_expression
+            || a.type_parameter_name != b.type_parameter_name
         {
             return false;
         }
@@ -458,6 +459,7 @@ impl Hash for ExactType<'_, '_> {
         ty.pointers.hash(state);
         ty.addressable.hash(state);
         ty.type_expression.hash(state);
+        ty.type_parameter_name.hash(state);
         std::mem::discriminant(&ty.kind).hash(state);
         match &ty.kind {
             TypeKind::Named { name, arguments } => {
@@ -523,7 +525,7 @@ fn exact_container<'a, 'w>(container: &'a Container<TypeIdentity<'w>>) -> ExactC
 }
 
 fn type_heap_weight(value: &TypeIdentity<'_>) -> usize {
-    match &value.kind {
+    let kind = match &value.kind {
         TypeKind::Named { name, arguments } => {
             name.len()
                 + arguments.len() * size_of::<Option<TypeIdentity<'_>>>()
@@ -573,7 +575,11 @@ fn type_heap_weight(value: &TypeIdentity<'_>) -> usize {
                 + substitutions_heap_weight(substitutions)
         }
         TypeKind::Parameter(_) => 0,
-    }
+    };
+    kind + value
+        .type_parameter_name
+        .as_ref()
+        .map_or(0, |name| name.len())
 }
 
 fn substitutions_heap_weight(substitutions: &Substitutions<'_>) -> usize {

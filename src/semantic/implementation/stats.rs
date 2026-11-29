@@ -1,6 +1,12 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::semantic::index::ImplementationRead;
+
+pub(super) fn enabled() -> bool {
+    crate::telemetry::enabled() || clock().is_some()
+}
+
 pub(in crate::semantic) fn clock() -> Option<Instant> {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     ENABLED
@@ -67,20 +73,53 @@ impl IndexStats {
 
 #[derive(Default)]
 pub(super) struct QueryStats {
+    pub(super) preparation: Duration,
     pub(super) index_wait: Duration,
     pub(super) probe: Duration,
     pub(super) parse: Duration,
     pub(super) matching: Duration,
+    pub(super) candidate_files: usize,
+    pub(super) candidate_types: usize,
+    pub(super) slices: usize,
+    pub(super) longest_slice: Duration,
 }
 
 impl QueryStats {
-    pub(super) fn report(&self) {
-        eprintln!(
-            "rs-gopls-wp2 {{\"kind\":\"implementation\",\"index_wait_us\":{},\"probe_us\":{},\"parse_us\":{},\"match_us\":{}}}",
-            self.index_wait.as_micros(),
-            self.probe.as_micros(),
-            self.parse.as_micros(),
-            self.matching.as_micros(),
-        );
+    pub(super) fn report(&self, read: &ImplementationRead) {
+        let read = read.stats();
+        crate::telemetry::event!("implementation_trace", {
+            "prepare_ms": crate::telemetry::millis(self.preparation),
+            "declaration_load_ms": crate::telemetry::millis(self.parse),
+            "match_ms": crate::telemetry::millis(self.matching),
+            "candidate_files": self.candidate_files,
+            "candidate_types": self.candidate_types,
+            "slices": self.slices,
+            "longest_worker_slice_ms": crate::telemetry::millis(self.longest_slice),
+            "indexed_package_lookups": read.indexed_package_lookups,
+            "package_index_builds": read.package_index_builds,
+            "package_index_reuses": read.package_index_reuses,
+            "package_index_files": read.package_index_files,
+            "package_linear_fallbacks": read.package_linear_fallbacks,
+            "declaration_workset_hits": read.declaration_workset_hits,
+            "captured_declaration_hits": read.captured_declaration_hits,
+            "large_declaration_productions": read.large_declaration_productions,
+            "shared_large_declaration_reuses": read.shared_large_declaration_reuses,
+            "declaration_metadata_validations": read.declaration_metadata_validations,
+        });
+        if clock().is_some() {
+            eprintln!(
+                "rs-gopls-wp2 {{\"kind\":\"implementation\",\"prepare_us\":{},\"index_wait_us\":{},\"probe_us\":{},\"parse_us\":{},\"match_us\":{},\"package_index_builds\":{},\"package_index_reuses\":{},\"large_declaration_productions\":{},\"shared_large_declaration_reuses\":{},\"package_linear_fallbacks\":{}}}",
+                self.preparation.as_micros(),
+                self.index_wait.as_micros(),
+                self.probe.as_micros(),
+                self.parse.as_micros(),
+                self.matching.as_micros(),
+                read.package_index_builds,
+                read.package_index_reuses,
+                read.large_declaration_productions,
+                read.shared_large_declaration_reuses,
+                read.package_linear_fallbacks,
+            );
+        }
     }
 }

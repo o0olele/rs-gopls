@@ -128,6 +128,231 @@ fn finish_controlled_probes(engine: &mut Engine, jobs: &Receiver<ProbeJob>) -> u
 }
 
 #[test]
+fn disconnected_postings_result_wakes_the_event_loop_and_pauses_idle_build() {
+    let project = TestProject::new();
+    project.write("sample.go", "package sample\ntype T struct{}\n");
+    let mut engine = Engine::new(project.root.clone());
+    install_view(
+        &mut engine,
+        &project,
+        &[
+            json!({"Dir": project.root, "ImportPath": "sample", "Name": "sample", "GoFiles": ["sample.go"]}),
+        ],
+        true,
+    );
+    let (queue, jobs) = bounded(1);
+    engine.implementation_sources.worker.queue = Some(queue);
+    start_build(&mut engine);
+    let job = jobs.try_recv().unwrap();
+    assert!(!engine.implementation_index_ready());
+    while engine.implementation_wake().try_recv().is_ok() {}
+
+    drop(jobs);
+    drop(job);
+    engine
+        .implementation_wake()
+        .recv_timeout(Duration::from_secs(5))
+        .expect("abandoned postings job should wake the event loop");
+    assert!(engine.implementation_index_ready());
+    engine.advance_idle_implementation_index();
+    assert!(!engine.implementation_index_ready());
+    assert_eq!(
+        engine
+            .advance_implementation_index()
+            .unwrap_err()
+            .to_string(),
+        "Go type postings worker dropped its result"
+    );
+    finish_idle(&mut engine);
+}
+
+#[test]
+fn implementation_worker_uses_async_probe_revision_even_after_an_unobserved_edit() {
+    for keep_captured_text in [true, false] {
+        let project = TestProject::new();
+        let contract = project.write(
+            "api/api.go",
+            "package api\ntype Reader interface { Read() }\n",
+        );
+        let implementation = project.write(
+            "sample/cold.go",
+            "package sample\ntype Receiver struct{}\nfunc (Receiver) Read() {}\n",
+        );
+        let mut engine = Engine::new(project.root.clone());
+        install_view(
+            &mut engine,
+            &project,
+            &[
+                json!({"Dir": contract.parent().unwrap(), "ImportPath": "api", "Name": "api", "GoFiles": ["api.go"]}),
+                json!({"Dir": implementation.parent().unwrap(), "ImportPath": "sample", "Name": "sample", "GoFiles": ["cold.go"]}),
+            ],
+            true,
+        );
+        let QueryProgress::Searching(mut request) = engine
+            .implementation_request(&contract, Position::new(1, 6))
+            .unwrap()
+        else {
+            panic!("expected a cold implementation request");
+        };
+        assert!(!request.advance(&mut engine).unwrap());
+        finish_idle(&mut engine);
+
+        let key = path_key(&implementation);
+        let postings = engine.implementation_sources.postings().unwrap();
+        let proof = &postings.disk_proofs[&key];
+        let captured = keep_captured_text.then(|| proof.upgrade().expect("probe bytes"));
+        if !keep_captured_text {
+            engine.state.shared_disk.invalidate(&key);
+            assert!(proof.upgrade().is_none(), "evict cached probe bytes");
+        }
+        project.write(
+            "sample/cold.go",
+            "package sample\ntype Receiver struct{}\nfunc (Receiver) Read(string) {}\n",
+        );
+
+        let result = loop {
+            if request.ready(&engine) {
+                match request.advance(&mut engine) {
+                    Ok(true) => break Ok(request.finish()),
+                    Ok(false) => continue,
+                    Err(error) => break Err(error),
+                }
+            }
+            engine
+                .implementation_wake()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("implementation worker should wake the request");
+        };
+        if let Some(_captured) = captured {
+            let matches = result.unwrap();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(
+                (path_key(&matches[0].0), matches[0].1),
+                location(&implementation, "Receiver", 5),
+            );
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .is::<crate::semantic::StaleImplementation>()
+            );
+            assert!(
+                engine.implementation_sources.pending(),
+                "discard the old postings"
+            );
+            let QueryProgress::Searching(mut retry) = engine
+                .implementation_request(&contract, Position::new(1, 6))
+                .unwrap()
+            else {
+                panic!("expected a fresh search at the same position");
+            };
+            loop {
+                if retry.ready(&engine) {
+                    if retry.advance(&mut engine).unwrap() {
+                        break;
+                    }
+                } else {
+                    engine
+                        .implementation_wake()
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the rebuilt postings should wake the retry");
+                }
+            }
+            assert!(
+                retry.finish().is_empty(),
+                "the revised method has a different signature"
+            );
+            let rebuilt = engine.implementation_sources.postings().unwrap();
+            assert!(
+                rebuilt.disk_proofs[&key]
+                    .read_ticket()
+                    .unwrap()
+                    .fingerprint()
+                    != proof.read_ticket().unwrap().fingerprint()
+            );
+        }
+    }
+}
+
+#[test]
+fn interface_contract_worker_checks_pointer_method_sets_and_keeps_only_candidate_proofs() {
+    let project = TestProject::new();
+    let interface = "type I interface { Run(); End() }";
+    let child = "import \"api\"; type D interface { api.I; Run() }";
+    let api = project.write("api/api.go", &format!("package api\n{interface}\n"));
+    let derived = project.write("child/child.go", &format!("package child\n{child}\n"));
+    let receiver = project.write(
+        "sample/receiver.go",
+        "package sample\ntype Receiver struct{}\nfunc (*Receiver) Run() {}\nfunc (*Receiver) End() {}\n",
+    );
+    let unrelated = project.write(
+        "other/other.go",
+        "package other\ntype Different interface { Run(string) }\n",
+    );
+    let mut engine = Engine::new(project.root.clone());
+    install_view(
+        &mut engine,
+        &project,
+        &[
+            json!({"Dir": api.parent().unwrap(), "ImportPath": "api", "Name": "api", "GoFiles": ["api.go"]}),
+            json!({"Dir": derived.parent().unwrap(), "ImportPath": "child", "Name": "child", "GoFiles": ["child.go"], "Imports": ["api"]}),
+            json!({"Dir": receiver.parent().unwrap(), "ImportPath": "sample", "Name": "sample", "GoFiles": ["receiver.go"]}),
+            json!({"Dir": unrelated.parent().unwrap(), "ImportPath": "other", "Name": "other", "GoFiles": ["other.go"]}),
+        ],
+        true,
+    );
+    let group = engine
+        .state
+        .workspace
+        .as_ref()
+        .unwrap()
+        .group_for_path(&receiver)
+        .unwrap();
+    let position = Position::new(2, 17);
+    let QueryProgress::Searching(mut request) = engine
+        .interface_contract_request(&receiver, position, group)
+        .unwrap()
+    else {
+        panic!("expected a cold contract lookup");
+    };
+    let contracts = loop {
+        if request.ready(&engine) {
+            if request.advance(&mut engine).unwrap() {
+                break request.finish();
+            }
+        } else {
+            engine
+                .implementation_wake()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }
+    };
+    assert_eq!(
+        contracts
+            .methods
+            .iter()
+            .map(|(file, range)| (path_key(file), *range))
+            .collect::<HashSet<_>>(),
+        HashSet::from([
+            location(&api, "Run", interface.find("Run").unwrap() as u32),
+            location(&derived, "Run", child.find("Run").unwrap() as u32),
+        ]),
+    );
+    assert!(contracts.observed.contains_key(&path_key(&receiver)));
+    assert!(contracts.observed.contains_key(&path_key(&api)));
+    assert!(contracts.observed.contains_key(&path_key(&derived)));
+    assert!(!contracts.observed.contains_key(&path_key(&unrelated)));
+    let QueryProgress::Ready(cached) = engine
+        .interface_contract_request(&receiver, position, group)
+        .unwrap()
+    else {
+        panic!("expected previously checked contracts to retain their file proofs");
+    };
+    assert_eq!(cached.methods, contracts.methods);
+    assert!(Arc::ptr_eq(&cached.observed, &contracts.observed));
+}
+
+#[test]
 fn idle_extraction_covers_cold_files_overlays_drafts_and_test_views_in_bounded_batches() {
     let project = TestProject::new();
     let contract = project.write(
@@ -613,7 +838,7 @@ fn background_publication_preserves_conservative_candidates() {
     let sources = &engine.implementation_sources;
     let workspace = engine.state.workspace.as_deref().unwrap();
     let mut candidates = CandidatePackages::new(PackageProbeKey::Implementations(Vec::new()));
-    candidates.collect(workspace, sources, &[0]);
+    candidates.collect(workspace, &sources.postings().unwrap(), &[0]);
     assert_eq!(
         candidates.eligible,
         HashSet::from([

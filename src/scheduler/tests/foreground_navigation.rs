@@ -437,7 +437,7 @@ fn interleaves_active_implementation_and_type_hierarchy_with_utf16_ranges() {
     session.request(3, TypeHierarchySubtypes::METHOD, json!({ "item": item }));
     session.request(4, GotoImplementation::METHOD, contract);
     session.request(5, TypeHierarchySubtypes::METHOD, json!({ "item": item }));
-    assert_eq!(session.scheduler().searches.len(), 4);
+    assert_eq!(session.scheduler().searches.len(), 3);
     session.expect_next(1);
     session.step();
     session.expect_next(3);
@@ -476,6 +476,225 @@ fn interleaves_active_implementation_and_type_hierarchy_with_utf16_ranges() {
 }
 
 #[test]
+fn empty_interface_implementation_does_not_wait_for_workspace_postings() {
+    let project = TestProject::new();
+    let source = "package sample\ntype Empty interface{}\n";
+    let api = project.write("api.go", source);
+    let mut session = Session::start(&project);
+    session.open(&api, source);
+    install_test_view(&mut session, &project, &["api.go"]);
+    assert!(session.running().engine.implementation_index_ready());
+
+    session.request(1, GotoImplementation::METHOD, position(&api, 1, 5));
+    session.finish_searches();
+
+    assert_eq!(session.reply(1).result, Some(json!([])));
+    assert!(session.running().engine.implementation_index_ready());
+    session.count(2);
+}
+
+#[test]
+fn hover_and_follower_survive_cancelling_a_running_implementation_leader() {
+    let project = TestProject::new();
+    let api_text = "package api\ntype Contract interface { Render() }\n";
+    let api = project.write("api/api.go", api_text);
+    let concrete = project.write(
+        "concrete/concrete.go",
+        "package concrete\ntype Concrete struct{}\nfunc (Concrete) Render() {}\n",
+    );
+    let listing = [
+        json!({
+            "Dir": api.parent().unwrap(), "ImportPath": "example.test/api",
+            "Name": "api", "GoFiles": ["api.go"],
+        }),
+        json!({
+            "Dir": concrete.parent().unwrap(), "ImportPath": "example.test/concrete",
+            "Name": "concrete", "GoFiles": ["concrete.go"],
+        }),
+    ]
+    .map(|entry| entry.to_string())
+    .join("\n");
+    let mut session = Session::start(&project);
+    session.open(&api, api_text);
+    let load = WorkspaceLoad {
+        include_tests: true,
+        ..session.running().engine.workspace_load()
+    };
+    session.deliver(
+        load,
+        Ok(Workspace::from_test_listing(
+            std::slice::from_ref(&project.root),
+            &listing,
+            true,
+        )),
+    );
+    let (started, release, producer) =
+        block_load(&mut session, &concrete, CacheEvent::DeclarationBuild);
+    let method = position(&api, 1, 26);
+    session.request(1, GotoImplementation::METHOD, method.clone());
+    wait_for_load(&mut session, &started);
+    assert_ne!(producer.try_recv().unwrap(), thread::current().id());
+    session.request(2, GotoImplementation::METHOD, method);
+    assert_eq!(session.scheduler().searches.len(), 1);
+    session.cancel(1);
+    session.error(
+        1,
+        ErrorCode::RequestCanceled,
+        "the client cancelled the search",
+    );
+    session.expect_next(2);
+    session.request(3, HoverRequest::METHOD, position(&api, 1, 5));
+    assert!(!session.reply(3).result.as_ref().unwrap().is_null());
+    session.count(3);
+
+    session.running().engine.set_shared_disk_hook(None);
+    release.send(()).unwrap();
+    session.finish_searches();
+    assert_eq!(
+        session.reply(2).result,
+        Some(json!([{
+            "uri": path_uri(&concrete).unwrap(),
+            "range": {"start": {"line": 2, "character": 16},
+                      "end": {"line": 2, "character": 22}},
+        }])),
+    );
+    session.count(4);
+}
+
+#[test]
+fn implementation_subscribers_both_exit_when_the_probe_worker_panics() {
+    let project = TestProject::new();
+    let text = "package sample\ntype Contract interface { Render() }\n";
+    let api = project.write("api.go", text);
+    let concrete = project.write(
+        "concrete.go",
+        "package sample\ntype Concrete struct{}\nfunc (Concrete) Render() {}\n",
+    );
+    let mut session = Session::start(&project);
+    session.open(&api, text);
+    install_test_view(&mut session, &project, &["api.go", "concrete.go"]);
+    let worker = session.running().engine.panic_next_implementation_probe();
+    let method = position(&api, 1, 26);
+    session.request(1, GotoImplementation::METHOD, method.clone());
+    session.request(2, GotoImplementation::METHOD, method.clone());
+    assert_eq!(session.scheduler().searches.len(), 1);
+    session.finish_searches();
+    assert!(worker.join().is_err());
+    for id in [1, 2] {
+        session.error(
+            id,
+            ErrorCode::InternalError,
+            "Go type spellings worker dropped its result",
+        );
+    }
+    session.count(3);
+
+    session.request(3, GotoImplementation::METHOD, method);
+    session.finish_searches();
+    assert_eq!(
+        session.reply(3).result,
+        Some(json!([{
+            "uri": path_uri(&concrete).unwrap(),
+            "range": {"start": {"line": 2, "character": 16},
+                      "end": {"line": 2, "character": 22}},
+        }]))
+    );
+    session.count(4);
+}
+
+#[test]
+fn implementation_subscribers_share_work_and_survive_leader_cancellation() {
+    let project = TestProject::new();
+    let api_text = "package sample\ntype Contract interface { Render() }\n";
+    let api = project.write("api.go", api_text);
+    let concrete = project.write(
+        "concrete.go",
+        "package sample\ntype Concrete struct{}\nfunc (Concrete) Render() {}\n",
+    );
+    let mut session = Session::start(&project);
+    session.open(&api, api_text);
+    let contract = position(&api, 1, 5);
+    session.request(1, GotoImplementation::METHOD, contract.clone());
+    session.request(2, GotoImplementation::METHOD, contract.clone());
+    assert_eq!(session.scheduler().pending.len(), 1);
+    session.cancel(1);
+    session.error(
+        1,
+        ErrorCode::RequestCanceled,
+        "the client cancelled the request",
+    );
+    assert_eq!(session.scheduler().pending[0].id, RequestId::from(2));
+
+    let load = session.begin_load();
+    session.deliver(
+        load,
+        Ok(project.workspace(&["api.go", "concrete.go"], true)),
+    );
+    session.request(3, GotoImplementation::METHOD, contract.clone());
+    session.request(4, GotoImplementation::METHOD, contract);
+    assert_eq!(session.scheduler().searches.len(), 1);
+    session.cancel(2);
+    session.error(
+        2,
+        ErrorCode::RequestCanceled,
+        "the client cancelled the search",
+    );
+    session.expect_next(3);
+    session.request(5, GotoImplementation::METHOD, position(&api, 1, 26));
+    assert_eq!(session.scheduler().searches.len(), 2);
+    session.finish_searches();
+
+    let types = session.reply(3).result.clone().unwrap();
+    assert_eq!(types[0]["uri"], path_uri(&concrete).unwrap().as_str());
+    assert_eq!(
+        types[0]["range"]["start"],
+        json!({ "line": 1, "character": 5 })
+    );
+    assert_eq!(session.reply(4).result.as_ref(), Some(&types));
+    let methods = session.reply(5).result.as_ref().unwrap();
+    assert_eq!(
+        methods[0]["range"]["start"],
+        json!({ "line": 2, "character": 16 })
+    );
+    session.count(6);
+}
+
+#[test]
+fn implementation_subscribers_are_invalidated_together_by_an_edit() {
+    let project = TestProject::new();
+    let api = project.write(
+        "api.go",
+        "package sample\ntype Contract interface { Render() }\n",
+    );
+    let concrete_text = "package sample\ntype Concrete struct{}\nfunc (Concrete) Render() {}\n";
+    let concrete = project.write("concrete.go", concrete_text);
+    let mut session = Session::start(&project);
+    session.open(&concrete, concrete_text);
+    install_test_view(&mut session, &project, &["api.go", "concrete.go"]);
+    let contract = position(&api, 1, 26);
+    session.request(1, GotoImplementation::METHOD, contract.clone());
+    session.request(2, GotoImplementation::METHOD, contract.clone());
+    assert_eq!(session.scheduler().searches.len(), 1);
+    session.edit(&concrete, 2, &format!("\n{concrete_text}"));
+    for id in [1, 2] {
+        session.error(
+            id,
+            ErrorCode::ContentModified,
+            "the document changed during search",
+        );
+    }
+    assert!(session.scheduler().searches.is_empty());
+    session.request(3, GotoImplementation::METHOD, contract);
+    session.finish_searches();
+    let methods = session.reply(3).result.as_ref().unwrap();
+    assert_eq!(
+        methods[0]["range"]["start"],
+        json!({ "line": 3, "character": 16 })
+    );
+    session.count(4);
+}
+
+#[test]
 fn replacing_the_graph_cancels_active_implementation_and_hierarchy_once() {
     let project = TestProject::new();
     let api_text = "package sample\ntype Contract interface { Render() }\n";
@@ -496,6 +715,7 @@ fn replacing_the_graph_cancels_active_implementation_and_hierarchy_once() {
     let item = session.reply(1).result.as_ref().unwrap()[0].clone();
     session.request(2, GotoImplementation::METHOD, position.clone());
     session.request(3, TypeHierarchySubtypes::METHOD, json!({ "item": item }));
+    session.request(6, GotoImplementation::METHOD, position.clone());
     session.step();
     assert_eq!(session.scheduler().searches.len(), 2);
 
@@ -504,11 +724,11 @@ fn replacing_the_graph_cancels_active_implementation_and_hierarchy_once() {
         load
     );
     session.finish_searches();
-    for id in [2, 3] {
+    for id in [2, 3, 6] {
         session.error(id, ErrorCode::ContentModified, WORKSPACE_CHANGED);
         session.cancel(id);
     }
-    session.count(4);
+    session.count(5);
 
     session.request(4, GotoImplementation::METHOD, position);
     session.request(5, TypeHierarchySubtypes::METHOD, json!({ "item": item }));
@@ -525,7 +745,7 @@ fn replacing_the_graph_cancels_active_implementation_and_hierarchy_once() {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["uri"], expected.as_str());
     }
-    session.count(6);
+    session.count(7);
 }
 
 #[test]

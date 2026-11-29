@@ -4,7 +4,7 @@ use super::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    rc::Rc,
+    sync::Arc,
 };
 
 pub(super) struct IndexedInterface {
@@ -14,7 +14,7 @@ pub(super) struct IndexedInterface {
 
 #[derive(Default)]
 pub(super) struct InterfaceIndex {
-    by_method: HashMap<MethodShape, Vec<Rc<IndexedInterface>>>,
+    by_method: HashMap<MethodShape, Vec<Arc<IndexedInterface>>>,
 }
 
 impl InterfaceIndex {
@@ -34,13 +34,13 @@ impl InterfaceIndex {
         self.by_method
             .entry(anchor)
             .or_default()
-            .push(Rc::new(IndexedInterface { location, methods }));
+            .push(Arc::new(IndexedInterface { location, methods }));
     }
 
     pub(super) fn candidates(
         &self,
         shapes: Option<&HashSet<MethodShape>>,
-    ) -> Vec<Rc<IndexedInterface>> {
+    ) -> Vec<Arc<IndexedInterface>> {
         if let Some(shapes) = shapes {
             shapes
                 .iter()

@@ -14,7 +14,7 @@ mod wire;
 use wire::{Reader, Wire, Writer};
 
 pub(in crate::semantic) type Digest = [u8; 32];
-pub(in crate::semantic) const SCHEMA_VERSION: u16 = 2;
+pub(in crate::semantic) const SCHEMA_VERSION: u16 = 3;
 pub(in crate::semantic) const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"RSGOSTUB";
 const PREFIX_SIZE: usize = 16;

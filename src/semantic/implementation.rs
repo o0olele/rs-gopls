@@ -1,37 +1,74 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use lsp_types::{Position, Range};
+use tree_sitter::Node;
 
-use super::index::active_package;
+use super::index::{
+    ImplementationRead, IndexedSource, active_package, unreadable_candidate_source,
+};
 use super::query::{QueryProgress, SemanticTask};
 use super::resolver::{Resolver, TypeIdentity, TypeKind, is_exported};
 use super::source::{
     ReferenceQuery, Source, TextEditDelta, is_test_source, is_type_declaration, node_text,
 };
-use super::{Engine, Rc, VecDeque};
-use crate::symbols::{self, TypeRef, TypeRefKind};
+use super::{Engine, VecDeque};
+use crate::symbols::{self, TypeRef, TypeRefKind, only_named_child};
 use crate::workspace::{Package, path_key};
 
 mod array_length;
 mod candidates;
 #[cfg(test)]
+mod error_tests;
+#[cfg(test)]
 mod forward_tests;
 mod interface_index;
 pub(in crate::semantic) mod interface_probe;
-mod method_sets;
+mod lexical_scope;
+pub(super) mod method_sets;
 pub(super) mod stats;
+mod worker;
 
 pub(super) use candidates::InterfaceSources;
 use candidates::{CandidatePackages, CandidateTypes, PackageProbeKey};
 use interface_index::{IndexedInterface, InterfaceIndex};
+use lexical_scope::ImplementationScope;
 pub(in crate::semantic) use method_sets::RenameMethod;
 use method_sets::{InterfaceMethods, MethodKey, MethodShape};
+pub(crate) use worker::ImplementationRevision;
+pub(super) use worker::{ImplementationWorker, InterfaceContractRequest, InterfaceContracts};
 
 type Location = (PathBuf, Range);
 type QueryKey = (PathBuf, Position, Option<TypeHierarchyDirection>);
+
+#[derive(Debug)]
+pub(crate) struct StaleImplementation;
+
+impl std::fmt::Display for StaleImplementation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the implementation source or package graph changed")
+    }
+}
+
+impl std::error::Error for StaleImplementation {}
+
+impl StaleImplementation {
+    pub(in crate::semantic) fn at_file(key: &Path) -> anyhow::Error {
+        anyhow::Error::new(Self).context(ChangedImplementationFile(key.to_owned()))
+    }
+}
+
+#[derive(Debug)]
+struct ChangedImplementationFile(PathBuf);
+
+impl std::fmt::Display for ChangedImplementationFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&StaleImplementation, f)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::semantic) enum TypeHierarchyDirection {
@@ -42,17 +79,22 @@ pub(in crate::semantic) enum TypeHierarchyDirection {
 #[derive(Default)]
 pub(super) struct ImplementationCache {
     results: HashMap<QueryKey, Vec<Location>>,
+    contracts: HashMap<(PathBuf, Position, usize), InterfaceContracts>,
     packages: HashMap<(Vec<usize>, PackageProbeKey), HashSet<String>>,
-    interfaces: HashMap<(String, Option<TypeHierarchyDirection>), InterfaceIndex>,
+    interfaces: HashMap<(String, Option<TypeHierarchyDirection>), Arc<InterfaceIndex>>,
 }
 
 impl ImplementationCache {
     pub(super) fn is_empty(&self) -> bool {
-        self.results.is_empty() && self.packages.is_empty() && self.interfaces.is_empty()
+        self.results.is_empty()
+            && self.contracts.is_empty()
+            && self.packages.is_empty()
+            && self.interfaces.is_empty()
     }
 
     pub(super) fn clear(&mut self) {
         self.results.clear();
+        self.contracts.clear();
         self.packages.clear();
         self.interfaces.clear();
     }
@@ -78,6 +120,7 @@ impl ImplementationCache {
         }
         // Method signatures in this index can contain declaration ranges.
         self.interfaces.clear();
+        self.contracts.clear();
         self.results = std::mem::take(&mut self.results)
             .into_iter()
             .filter_map(|((query_path, mut position, hierarchy), mut locations)| {
@@ -203,6 +246,7 @@ fn ordinary_comment(text: &str) -> bool {
 
 pub(crate) struct ImplementationSearch {
     key: QueryKey,
+    interface_contract: bool,
     groups: Vec<usize>,
     direction: Direction,
     selected: Option<MethodKey>,
@@ -213,6 +257,7 @@ pub(crate) struct ImplementationSearch {
     current: Option<PackageSearch>,
     matches: Vec<Location>,
     stats: Option<stats::QueryStats>,
+    read: ImplementationRead,
 }
 
 enum Direction {
@@ -243,7 +288,7 @@ struct PackageSearch {
     candidate_names: Option<HashSet<String>>,
     candidates: Vec<Candidate>,
     interface_index: Option<InterfaceIndex>,
-    indexed_interfaces: Vec<Rc<IndexedInterface>>,
+    indexed_interfaces: Vec<Arc<IndexedInterface>>,
 }
 
 struct Candidate {
@@ -254,12 +299,14 @@ struct Candidate {
 }
 
 impl ImplementationSearch {
-    fn complete(&mut self, cache: &mut ImplementationCache) {
+    fn complete(&mut self, cache: &mut ImplementationCache, complete: bool) {
         self.matches
             .sort_by_cached_key(|(file, range)| (path_key(file), range.start, range.end));
         self.matches
             .dedup_by(|left, right| same_location(left, right));
-        cache.remember(self.key.clone(), self.matches.clone());
+        if complete && !self.interface_contract {
+            cache.remember(self.key.clone(), self.matches.clone());
+        }
     }
 
     fn indexes_interfaces(&self) -> bool {
@@ -271,6 +318,39 @@ struct Subject<'w> {
     owner: TypeIdentity<'w>,
     method: Option<MethodKey>,
     declaration: Location,
+    scope: Option<ImplementationScope<'w>>,
+}
+
+fn is_package_type_declaration(declaration: Node<'_>) -> bool {
+    declaration
+        .parent()
+        .and_then(|parent| parent.parent())
+        .is_some_and(|parent| parent.kind() == "source_file")
+}
+
+fn interface_owner(mut interface: Node<'_>) -> Node<'_> {
+    while let Some(outer) = std::iter::successors(interface.parent(), |node| node.parent())
+        .find(|node| node.kind() != "parenthesized_type")
+        .filter(|element| element.kind() == "type_elem" && only_named_child(*element).is_some())
+        .and_then(|element| element.parent())
+        .filter(|parent| parent.kind() == "interface_type")
+    {
+        interface = outer;
+    }
+    interface
+}
+
+fn method_receiver_name(source: &Source, method: Node<'_>) -> Option<String> {
+    let ty = method
+        .child_by_field_name("receiver")?
+        .named_child(0)?
+        .child_by_field_name("type")?;
+    let TypeRefKind::Named(named) =
+        symbols::type_ref(ty, &source.text, &|node| source.range(node))?.kind
+    else {
+        return None;
+    };
+    Some(named.name)
 }
 
 impl Engine {
@@ -281,6 +361,7 @@ impl Engine {
             .is_some_and(|workspace| workspace.total_load_failure().is_none())
             && matches!(self.state.graph_changes, super::GraphChanges::Clean)
             && self.implementation_sources.pending()
+            && self.implementation_sources.idle_failure.is_none()
             && self.implementation_sources.idle_ready()
     }
 
@@ -306,6 +387,14 @@ impl Engine {
             )?;
         }
         Ok(())
+    }
+
+    pub(crate) fn advance_idle_implementation_index(&mut self) {
+        if let Err(error) = self.advance_implementation_index() {
+            // Pause background indexing and let the next waiting search
+            // receive this failure through its own error response.
+            self.implementation_sources.idle_failure = Some(error);
+        }
     }
 
     pub(crate) fn implementations(
@@ -353,10 +442,50 @@ impl Engine {
         let root = snapshot.root();
         let new_documents = snapshot.new_documents();
         let mut resolver = snapshot.resolver(workspace);
+        resolver.memoize_implementation();
+        let mut read = ImplementationRead::default();
+        resolver.indexes.attach_implementation_read(&mut read);
+        let started = Instant::now();
+        let prepared = ImplementationSearch::prepare(
+            path,
+            key,
+            root,
+            new_documents,
+            &mut resolver,
+            &self.implementation_cache,
+        );
+        resolver.indexes.detach_implementation_read(&mut read);
+        let mut prepared = prepared?;
+        if let Some(QueryProgress::Searching(search)) = &mut prepared {
+            if !workspace.includes_tests() {
+                self.include_tests = true;
+                return Ok(Some(QueryProgress::Pending(self.workspace_load())));
+            }
+            search.record_preparation(started.elapsed());
+            search.read = read;
+        }
+        Ok(prepared)
+    }
+}
+
+impl ImplementationSearch {
+    fn prepare(
+        path: &Path,
+        key: QueryKey,
+        root: &Path,
+        new_documents: &HashSet<PathBuf>,
+        resolver: &mut Resolver<'_, '_>,
+        cache: &ImplementationCache,
+    ) -> Result<Option<QueryProgress<Vec<Location>, Self>>> {
+        let (_, position, hierarchy) = key;
+        let workspace = resolver.workspace;
         let Some(source) = resolver.indexes.reference_source(path)? else {
             return Ok(None);
         };
         let source = source.as_ref();
+        if let Some(search) = Self::for_builtin_error(workspace, source, &key, root) {
+            return Ok(Some(QueryProgress::Searching(search)));
+        }
         let Some(from) = active_package(workspace, source, new_documents) else {
             return Ok(None);
         };
@@ -367,14 +496,18 @@ impl Engine {
         let required = if hierarchy.is_some() {
             resolver.hierarchy_interface_methods(&subject.owner)?
         } else {
-            resolver.interface_methods(&subject.owner)?
+            resolver.implementation_interface_methods(&subject.owner, subject.scope.as_ref())?
         };
         let direction = if let Some(required) = required {
             let same_file = path_key(path) == path_key(&subject.declaration.0);
             let range = subject.declaration.1;
-            if hierarchy.is_none()
-                && (!same_file || position < range.start || position >= range.end)
-            {
+            let on_declaration = same_file
+                && ((range.start <= position && position < range.end)
+                    || (position == range.end
+                        && source
+                            .reference_at(position)
+                            .is_some_and(|reference| source.range(reference.name()) == range)));
+            if hierarchy.is_none() && !on_declaration {
                 matches.push(subject.declaration.clone());
             }
             let Some(anchor) = required
@@ -404,6 +537,7 @@ impl Engine {
                 Direction::Implementations { required, anchor }
             }
         } else if hierarchy.is_none()
+            && subject.scope.is_none()
             && let TypeKind::Named { name, .. } = &subject.owner.kind
         {
             let concrete = TypeIdentity::named(subject.owner.package, name);
@@ -423,10 +557,6 @@ impl Engine {
         } else {
             return Ok(None);
         };
-        if !workspace.includes_tests() {
-            self.include_tests = true;
-            return Ok(Some(QueryProgress::Pending(self.workspace_load())));
-        }
 
         let package = subject.owner.package;
         // A declaration in a shared package is visible to every group that
@@ -468,10 +598,7 @@ impl Engine {
             Some(probe) => {
                 if forward {
                     (VecDeque::new(), Some(CandidatePackages::new(probe)))
-                } else if let Some(eligible) = self
-                    .implementation_cache
-                    .packages
-                    .get(&(groups.clone(), probe.clone()))
+                } else if let Some(eligible) = cache.packages.get(&(groups.clone(), probe.clone()))
                 {
                     (eligible.iter().cloned().collect(), None)
                 } else {
@@ -495,6 +622,7 @@ impl Engine {
         };
         Ok(Some(QueryProgress::Searching(ImplementationSearch {
             key,
+            interface_contract: false,
             groups,
             direction,
             selected: subject.method,
@@ -504,8 +632,138 @@ impl Engine {
             type_filter: HashMap::new(),
             current: None,
             matches,
-            stats: stats::clock().map(|_| stats::QueryStats::default()),
+            stats: stats::enabled().then(stats::QueryStats::default),
+            read: ImplementationRead::default(),
         })))
+    }
+
+    fn prepare_interface_contract(
+        path: &Path,
+        key: QueryKey,
+        group: usize,
+        new_documents: &HashSet<PathBuf>,
+        resolver: &mut Resolver<'_, '_>,
+    ) -> Result<Option<Self>> {
+        let (_, position, _) = key;
+        let Some(source) = resolver.indexes.reference_source(path)? else {
+            return Ok(None);
+        };
+        let source = source.as_ref();
+        let Some(package) = active_package(resolver.workspace, source, new_documents) else {
+            return Ok(None);
+        };
+        let package = if package.groups().contains(&group) {
+            package
+        } else {
+            let Some(group_package) = resolver
+                .workspace
+                .package_in_group_by_import(group, package.import_path())
+                .filter(|candidate| {
+                    candidate.directory_and_name() == package.directory_and_name()
+                        && candidate.files.iter().any(|file| path_key(file) == key.0)
+                })
+            else {
+                return Ok(None);
+            };
+            group_package
+        };
+
+        let Some(name) = source.reference_at(position).map(ReferenceQuery::name) else {
+            return Ok(None);
+        };
+        let Some(declaration) = name.parent().filter(|parent| {
+            parent.kind() == "method_declaration"
+                && parent.child_by_field_name("name") == Some(name)
+        }) else {
+            return Ok(None);
+        };
+        let Some(owner) = method_receiver_name(source, declaration) else {
+            return Ok(None);
+        };
+        let Some(TypeRef {
+            kind: TypeRefKind::Function(signature),
+            ..
+        }) = symbols::type_ref(declaration, &source.text, &|node| source.range(node))
+        else {
+            return Ok(None);
+        };
+        let declaration_range = source.range(name);
+        let name = node_text(name, &source.text);
+        let method = MethodKey::new(name, package);
+        let probe = PackageProbeKey::InterfaceContract {
+            shape: MethodShape::from_signature(name, &signature),
+            private_owner: (!method.is_exported()).then(|| package.private_name_owner().to_owned()),
+        };
+        Ok(Some(Self {
+            key,
+            interface_contract: true,
+            groups: vec![group],
+            direction: Direction::Interfaces {
+                package_id: package.id.clone(),
+                name: owner,
+                shapes: None,
+            },
+            selected: Some(method),
+            declaration: (source.path.clone(), declaration_range),
+            packages: VecDeque::new(),
+            package_filter: Some(CandidatePackages::new(probe)),
+            type_filter: HashMap::new(),
+            current: None,
+            matches: Vec::new(),
+            stats: stats::enabled().then(stats::QueryStats::default),
+            read: ImplementationRead::default(),
+        }))
+    }
+
+    fn for_builtin_error(
+        workspace: &crate::workspace::Workspace,
+        source: &IndexedSource,
+        key: &QueryKey,
+        root: &Path,
+    ) -> Option<Self> {
+        let (path, position, hierarchy) = key;
+        if hierarchy.is_some() || source.path.file_name()? != "builtin.go" {
+            return None;
+        }
+        let name = source.reference_at(*position)?.name();
+        if node_text(name, &source.text) != "Error" {
+            return None;
+        }
+        let range = source.range(name);
+        let symbol = source.declarations().symbols.member("error", "Error")?;
+        if range != symbol.range || path_key(workspace.builtin_source(root).ok()?) != *path {
+            return None;
+        }
+
+        // The SDK declaration belongs to every loaded build group. Match each
+        // candidate in its own group's package view.
+        let mut groups: Vec<_> = workspace
+            .navigation_packages()
+            .flat_map(|package| package.groups().iter().copied())
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+        let declaration = (source.path.clone(), range);
+        let required = InterfaceMethods::predeclared_error(declaration.clone());
+        let probe = PackageProbeKey::Implementations(required.method_shapes().collect());
+        Some(Self {
+            key: key.clone(),
+            interface_contract: false,
+            groups,
+            direction: Direction::Implementations {
+                required,
+                anchor: "Error".to_owned(),
+            },
+            selected: Some(MethodKey::predeclared_error()),
+            declaration,
+            packages: VecDeque::new(),
+            package_filter: Some(CandidatePackages::new(probe)),
+            type_filter: HashMap::new(),
+            current: None,
+            matches: Vec::new(),
+            stats: stats::enabled().then(stats::QueryStats::default),
+            read: ImplementationRead::default(),
+        })
     }
 }
 
@@ -533,7 +791,7 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
             "workspace changed during implementation search"
         );
         let mut resolver = snapshot.resolver(workspace);
-        if let Some(filter) = &mut self.package_filter {
+        if self.package_filter.is_some() {
             let sources = &mut engine.implementation_sources;
             if sources.pending() {
                 let started = self.stats.as_ref().map(|_| Instant::now());
@@ -545,32 +803,75 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
                     return Ok(false);
                 }
             }
-            let started = self.stats.as_ref().map(|_| Instant::now());
-            let consumed = crate::telemetry::now();
-            filter.collect(workspace, sources, &self.groups);
-            if let Some(consumed) = consumed {
-                crate::telemetry::event!("postings_consumed", {
-                    "include_tests": workspace.includes_tests(),
-                    "eligible_packages": filter.eligible.len(),
-                    "consume_ms": crate::telemetry::elapsed(consumed),
-                });
-            }
-            self.packages.extend(filter.eligible.iter().cloned());
-            let filter = self.package_filter.take().unwrap();
-            if matches!(self.direction, Direction::Implementations { .. }) {
-                self.type_filter = filter.types;
-            } else {
-                engine
-                    .implementation_cache
-                    .remember_packages(self.groups.clone(), filter);
-            }
-            if let (Some(stats), Some(started)) = (&mut self.stats, started) {
-                stats.probe += started.elapsed();
-            }
+            let postings = sources.postings().expect("completed implementation index");
+            self.select_packages(workspace, &postings, &mut engine.implementation_cache);
             return Ok(false);
         }
+
+        resolver.memoize_implementation();
+        let mut read = std::mem::take(&mut self.read);
+        resolver.indexes.attach_implementation_read(&mut read);
+        let progress = self.advance_exact(&mut resolver, &mut engine.implementation_cache);
+        resolver.indexes.detach_implementation_read(&mut read);
+        self.read = read;
+        if matches!(progress, Ok(true)) {
+            self.report(&self.read);
+        }
+        progress
+    }
+
+    fn finish(self) -> Vec<Location> {
+        self.matches
+    }
+}
+
+impl ImplementationSearch {
+    fn record_preparation(&mut self, time: Duration) {
+        if let Some(stats) = &mut self.stats {
+            stats.preparation = time;
+        }
+    }
+
+    fn select_packages(
+        &mut self,
+        workspace: &crate::workspace::Workspace,
+        postings: &candidates::TypePostings,
+        cache: &mut ImplementationCache,
+    ) {
+        let filter = self
+            .package_filter
+            .as_mut()
+            .expect("unresolved package candidates");
+        let started = self.stats.as_ref().map(|_| Instant::now());
+        let consumed = crate::telemetry::now();
+        filter.collect(workspace, postings, &self.groups);
+        if let Some(consumed) = consumed {
+            crate::telemetry::event!("postings_consumed", {
+                "include_tests": workspace.includes_tests(),
+                "eligible_packages": filter.eligible.len(),
+                "consume_ms": crate::telemetry::elapsed(consumed),
+            });
+        }
+        self.packages.extend(filter.eligible.iter().cloned());
+        let filter = self.package_filter.take().unwrap();
+        if self.interface_contract || matches!(self.direction, Direction::Implementations { .. }) {
+            self.type_filter = filter.types;
+        } else {
+            cache.remember_packages(self.groups.clone(), filter);
+        }
+        if let (Some(stats), Some(started)) = (&mut self.stats, started) {
+            stats.probe += started.elapsed();
+        }
+    }
+
+    fn advance_exact(
+        &mut self,
+        resolver: &mut Resolver<'_, '_>,
+        cache: &mut ImplementationCache,
+    ) -> Result<bool> {
+        resolver.check_cancelled()?;
+        let workspace = resolver.workspace;
         let started = Instant::now();
-        resolver.indexes.use_captured_disk = true;
         resolver.indexes.implementation_parse_time = self.stats.as_ref().map(|_| Duration::ZERO);
         let mut match_time = Duration::ZERO;
         let index_interfaces = self.indexes_interfaces();
@@ -585,12 +886,7 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
                     continue;
                 };
                 let existing = index_interfaces
-                    .then(|| {
-                        engine
-                            .implementation_cache
-                            .interfaces
-                            .get(&(id.clone(), hierarchy))
-                    })
+                    .then(|| cache.interfaces.get(&(id.clone(), hierarchy)))
                     .flatten();
                 let filtered = self.type_filter.remove(&id);
                 let (files, candidate_names) = match filtered {
@@ -621,6 +917,9 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
                 .implementation_parse_time
                 .unwrap_or_default();
             if let Some(file) = current.files.pop() {
+                if let Some(stats) = &mut self.stats {
+                    stats.candidate_files += 1;
+                }
                 resolver.collect_implementation_candidates(
                     current,
                     &file,
@@ -637,6 +936,9 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
                     Direction::Interfaces { .. } => candidate.may_be_interface,
                 };
                 if eligible && let Some(package) = workspace.package(&current.id) {
+                    if let Some(stats) = &mut self.stats {
+                        stats.candidate_types += 1;
+                    }
                     if let Some(index) = &mut current.interface_index {
                         let ty = TypeIdentity::named(package, &candidate.name);
                         let required = if hierarchy.is_some() {
@@ -655,10 +957,11 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
                 }
             } else if let Some(index) = current.interface_index.take() {
                 current.indexed_interfaces = index.candidates(receiver_shapes);
-                engine
-                    .implementation_cache
-                    .interfaces
-                    .insert((current.id.clone(), hierarchy), index);
+                if resolver.indexes.implementation_read_is_complete() {
+                    cache
+                        .interfaces
+                        .insert((current.id.clone(), hierarchy), Arc::new(index));
+                }
             } else if let Some(candidate) = current.indexed_interfaces.pop() {
                 if let Some(package) = workspace.package(&current.id)
                     && let Some(target) = resolver.match_interface(
@@ -688,23 +991,24 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
         }
         let done = self.current.is_none() && self.packages.is_empty();
         if let Some(stats) = &mut self.stats {
+            stats.slices += 1;
+            stats.longest_slice = stats.longest_slice.max(started.elapsed());
             stats.parse += resolver
                 .indexes
                 .implementation_parse_time
                 .unwrap_or_default();
             stats.matching += match_time;
-            if done {
-                stats.report();
-            }
         }
         if done {
-            self.complete(&mut engine.implementation_cache);
+            self.complete(cache, resolver.indexes.implementation_read_is_complete());
         }
         Ok(done)
     }
 
-    fn finish(self) -> Vec<Location> {
-        self.matches
+    fn report(&self, read: &ImplementationRead) {
+        if let Some(stats) = &self.stats {
+            stats.report(read);
+        }
     }
 }
 
@@ -749,25 +1053,32 @@ impl<'w> Resolver<'w, '_> {
 
         let method = matches!(parent.kind(), "method_declaration" | "method_elem")
             .then(|| MethodKey::new(node_text(name, &origin.text), package));
+        let mut scope = None;
         let owner = match parent.kind() {
-            "method_declaration" => parent
-                .child_by_field_name("receiver")
-                .and_then(|receiver| receiver.named_child(0))
-                .and_then(|parameter| parameter.child_by_field_name("type"))
-                .and_then(|ty| symbols::type_ref(ty, &origin.text, &|node| origin.range(node)))
-                .and_then(|ty| match ty.kind {
-                    TypeRefKind::Named(named) => Some(TypeIdentity::named(package, &named.name)),
-                    _ => None,
-                }),
-            "method_elem" => parent.parent().and_then(|interface| {
-                let declaration = interface.parent().filter(|node| is_type_declaration(*node));
-                if let Some(declaration) = declaration {
-                    let name = declaration.child_by_field_name("name")?;
+            "method_declaration" => {
+                method_receiver_name(origin, parent).map(|name| TypeIdentity::named(package, &name))
+            }
+            "method_elem" => {
+                let Some(interface) = parent.parent().map(interface_owner) else {
+                    return Ok(None);
+                };
+                let declaration = std::iter::successors(interface.parent(), |node| node.parent())
+                    .find(|node| node.kind() != "parenthesized_type")
+                    .filter(|node| {
+                        is_type_declaration(*node) && is_package_type_declaration(*node)
+                    });
+                if let Some(name) = declaration.and_then(|node| node.child_by_field_name("name")) {
                     Some(TypeIdentity::named(package, node_text(name, &origin.text)))
                 } else {
-                    self.source_type(package, origin, interface)
+                    self.implementation_scoped_type(package, origin, interface, &mut scope)?
                 }
-            }),
+            }
+            "type_spec" | "type_alias" if !is_package_type_declaration(parent) => {
+                let Some(ty) = parent.child_by_field_name("type") else {
+                    return Ok(None);
+                };
+                self.implementation_scoped_type(package, origin, ty, &mut scope)?
+            }
             "type_spec" | "type_alias" => {
                 let ty = TypeIdentity::named(package, node_text(name, &origin.text));
                 let mut use_node = reference.name();
@@ -792,6 +1103,7 @@ impl<'w> Resolver<'w, '_> {
             owner,
             method,
             declaration,
+            scope,
         }))
     }
 
@@ -810,11 +1122,8 @@ impl<'w> Resolver<'w, '_> {
         let index = match index {
             Ok(Some(index)) => index,
             Ok(None) => return Ok(()),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
+            Err(error) if unreadable_candidate_source(&error) => {
+                self.indexes.skip_implementation_source();
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -912,7 +1221,13 @@ impl<'w> Resolver<'w, '_> {
         }
         let subject = TypeIdentity::named(owner, name);
         let selected = search.selected.as_ref();
-        let satisfied = if hierarchy.is_some() {
+        let satisfied = if search.interface_contract {
+            required.is_method_set()
+                && self
+                    .satisfies_interface(required, &subject, selected, true)?
+                    .and_then(|matched| matched.location)
+                    .is_some_and(|location| same_location(&location, &search.declaration))
+        } else if hierarchy.is_some() {
             self.satisfies_hierarchy_interface(required, &subject, false)?
         } else {
             self.satisfies_interface(required, &subject, selected, true)?
@@ -1381,10 +1696,9 @@ mod tests {
             (vec![0], PackageProbeKey::InterfaceMethod("Run".into())),
             HashSet::from(["example.test/sample".into()]),
         );
-        cache.interfaces.insert(
-            ("example.test/sample".into(), None),
-            InterfaceIndex::default(),
-        );
+        cache
+            .interfaces
+            .insert(("example.test/sample".into(), None), Arc::default());
         key
     }
 
