@@ -104,6 +104,9 @@ impl NavigationTrace {
                     "ast_cache_misses": counts.ast_misses,
                     "declaration_cache_hits": counts.declaration_hits,
                     "declaration_cache_misses": counts.declaration_misses,
+                    "reference_fingerprint_recomputes": counts.reference_fingerprint_recomputes,
+                    "reference_package_lookup_hits": counts.reference_package_lookup_hits,
+                    "reference_package_file_visits": counts.reference_package_file_visits,
                     "offset_tables_built": counts.offset_tables,
                     "ast_parses": counts.ast_parses,
                     "candidate_ast_parses": counts.reference_candidate_parses,
@@ -173,6 +176,9 @@ pub(super) struct NavigationCounts {
     pub(super) ast_misses: usize,
     pub(super) declaration_hits: usize,
     pub(super) declaration_misses: usize,
+    pub(super) reference_fingerprint_recomputes: usize,
+    pub(super) reference_package_lookup_hits: usize,
+    pub(super) reference_package_file_visits: usize,
     pub(super) offset_tables: usize,
     pub(super) reference_candidate_parses: usize,
     pub(super) reference_dependency_parses: usize,
@@ -214,6 +220,9 @@ impl Default for NavigationCounts {
             ast_misses: 0,
             declaration_hits: 0,
             declaration_misses: 0,
+            reference_fingerprint_recomputes: 0,
+            reference_package_lookup_hits: 0,
+            reference_package_file_visits: 0,
             offset_tables: 0,
             reference_candidate_parses: 0,
             reference_dependency_parses: 0,
@@ -260,6 +269,9 @@ impl NavigationCounts {
         self.prefilter_reads += work.prefilter_reads;
         self.declaration_hits += work.declaration_hits;
         self.declaration_misses += work.declaration_misses;
+        self.reference_fingerprint_recomputes += work.reference_fingerprint_recomputes;
+        self.reference_package_lookup_hits += work.reference_package_lookup_hits;
+        self.reference_package_file_visits += work.reference_package_file_visits;
         self.ident_offsets_checked += work.ident_offsets_checked;
         self.prefilter_bytes += work.prefilter_bytes;
         self.prefilter_skipped += work.prefilter_skipped;

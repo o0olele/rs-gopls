@@ -40,7 +40,7 @@ pub(super) struct ProbeJob {
     shared_disk: Arc<SharedDiskCache>,
     pub(super) cancelled: Arc<AtomicBool>,
     queued: Instant,
-    done: Sender<ProbeResult>,
+    done: JobResponse<ProbeResult>,
 }
 
 struct ProbeResult {
@@ -55,6 +55,7 @@ struct ProbedFile {
     revision: ProbeRevision,
     spellings: Option<Arc<InterfaceSpellings>>,
     disk_bytes: Option<usize>,
+    disk_proof: Option<CachedNavigationText>,
 }
 
 enum ProbeRevision {
@@ -134,7 +135,7 @@ impl ProbeBatch {
             return Ok(());
         }
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (done, result) = bounded(1);
+        let (done, result) = JobResponse::new(sources.signal());
         let batch_id = NEXT_BATCH_ID.fetch_add(1, Relaxed);
         let files = self.files.len();
         let queue = sources.worker.probe_queue()?;
@@ -164,6 +165,7 @@ impl ProbeBatch {
             }
             Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => {
+                sources.worker.probe_queue = None;
                 anyhow::bail!("Go type spellings worker exited")
             }
         }
@@ -194,7 +196,7 @@ impl ProbeJob {
         self.files.len()
     }
 
-    pub(super) fn run(self) {
+    pub(super) fn run(mut self) {
         let started = Instant::now();
         let mut files = Vec::with_capacity(self.files.len());
         for input in self.files {
@@ -214,7 +216,7 @@ impl ProbeJob {
             "queue_ms": telemetry::millis(started.duration_since(self.queued)),
             "extract_ms": telemetry::millis(duration),
         });
-        let _ = self.done.send(ProbeResult {
+        self.done.send(ProbeResult {
             files,
             duration,
             finished,
@@ -226,6 +228,7 @@ impl ProbeInput {
     fn extract(self, shared_disk: &SharedDiskCache, cancelled: &AtomicBool) -> ProbedFile {
         let Self { path, key, source } = self;
         let mut disk_bytes = None;
+        let mut disk_proof = None;
         let (revision, spellings) = match source {
             ProbeSource::Overlay {
                 revision,
@@ -252,6 +255,7 @@ impl ProbeInput {
                         },
                         spellings: stub.persistent_spellings,
                         disk_bytes: None,
+                        disk_proof: Some(CachedNavigationText::from_ticket(ticket)),
                     };
                 }
                 let observation = FileObservation::read(&path).ok();
@@ -268,6 +272,7 @@ impl ProbeInput {
                     }) {
                         return None;
                     }
+                    disk_proof = Some(text.downgrade());
                     interface_spellings_cancellable(&text.text, cancelled)
                 });
                 (
@@ -285,26 +290,30 @@ impl ProbeInput {
             revision,
             spellings: spellings.map(Arc::new),
             disk_bytes,
+            disk_proof,
         }
     }
 }
 
 impl PendingProbe {
     pub(super) fn ready(&self) -> bool {
-        !self.result.is_empty()
+        recv_ready(&self.result)
     }
 
     pub(super) fn consume(
-        mut self,
+        &mut self,
         sources: &mut InterfaceSources,
         workspace: &Arc<Workspace>,
         graph_generation: u64,
         resolver: &Resolver<'_, '_>,
-    ) -> Result<()> {
-        let result = self
-            .result
-            .try_recv()
-            .context("reading Go type spellings result")?;
+    ) -> Result<bool> {
+        let result = match self.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(TryRecvError::Disconnected) => {
+                anyhow::bail!("Go type spellings worker dropped its result")
+            }
+        };
         let started = Instant::now();
         let shared_disk = resolver.indexes.shared_disk;
         let invalidated = if shared_disk.generation() == self.disk_generation {
@@ -331,7 +340,7 @@ impl PendingProbe {
                 "phase": "discarded", "batch_id": self.batch_id, "files": result.files.len(),
                 "publish_wait_ms": telemetry::millis(started.duration_since(result.finished)),
             });
-            return Ok(());
+            return Ok(true);
         }
 
         let files = result.files.len();
@@ -346,6 +355,9 @@ impl PendingProbe {
             }
             if let Some(bytes) = file.disk_bytes {
                 sources.stats.read(bytes);
+            }
+            if let Some(proof) = file.disk_proof {
+                Arc::make_mut(&mut sources.disk_proofs).insert(file.key.clone(), proof);
             }
             Arc::make_mut(&mut sources.files).insert(file.key, file.spellings);
         }
@@ -363,7 +375,7 @@ impl PendingProbe {
             "publish_wait_ms": telemetry::millis(started.duration_since(result.finished)),
             "publish_ms": telemetry::millis(started.elapsed()),
         });
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -30,7 +30,7 @@ const LOCAL_EDITED: &str =
     "package local\nfunc OnlyHere() int {\n\n\tlocalValue := 12\n\treturn localValue\n}\n";
 const DEP_SOURCE: &str = "package stubdep\n\nfunc OnlyThere() int { return 23 }\n";
 const DEP_MOD: &str = "module example.test/stubdep\n\ngo 1.22\n";
-const STUB_SCHEMA: u16 = 2;
+const STUB_SCHEMA: u16 = 3;
 
 struct Project {
     root: PathBuf,

@@ -5,15 +5,20 @@ from pathlib import Path
 from check_goland_definitions import normalize_locations
 from check_goland_implementations import METHOD as IMPLEMENTATION_METHOD
 from check_goland_references import Location
-from lsp_harness import PausedGoList, expect_error, notify_changes, session, site, wait_for_response, write
+from lsp_harness import (
+    PausedGoList, expect_error, notify_changes, position_at, session, site, wait_for_response, write,
+)
 
 
 def implementation_params(query):
     return {"textDocument": {"uri": query.path.as_uri()}, "position": query.cursor()}
 
 
-def check_implementations(client, query, *expected):
-    response = client.request(IMPLEMENTATION_METHOD, **implementation_params(query))
+def check_implementations(client, query, *expected, position=None):
+    params = implementation_params(query)
+    if position is not None:
+        params["position"] = position
+    response = client.request(IMPLEMENTATION_METHOD, **params)
     actual = tuple(
         Location.from_range(Path(location["path"]), location["range"])
         for location in normalize_locations(response)
@@ -24,7 +29,7 @@ def check_implementations(client, query, *expected):
         missing = sorted(targets - locations)
         extra = sorted(locations - targets)
         raise RuntimeError(
-            f"implementations from {query.path} at {query.cursor()}: expected {len(targets)} locations, "
+            f"implementations from {query.path} at {params['position']}: expected {len(targets)} locations, "
             f"got {len(actual)}. Missing {len(missing)} {missing[:3]!r}, extra {len(extra)} {extra[:3]!r}, "
             f"duplicates {len(actual) - len(locations)}"
         )
@@ -33,11 +38,11 @@ def check_implementations(client, query, *expected):
 
 def check_implementation_updates(executable_path, root, timeout):
     write(root / "go.mod", "module example.test/implupdates\n\ngo 1.22\n")
-    origin = write(root / "worker.go", "package jobs\n\ntype Worker interface { Work(int) }\n")
-    method = site(origin, "{ [[Work]](int)")
+    origin = write(root / "worker.go", "package jobs\n\ntype Worker interface { /* \U0001f9ea */ Work(int) }\n")
+    method = site(origin, "*/ [[Work]](int)")
     interface = site(origin, "type [[Worker]] interface")
     implementation = write(
-        root / "impl" / "worker.go", "package impl\n\ntype Live struct{}\nfunc (*Live) Work(int) {}\n",
+        root / "impl" / "worker.go", "package impl\n\ntype Live struct{}\n/* \U0001f9ea */ func (*Live) Work(int) {}\n",
     )
     internal = write(
         implementation.with_name("worker_test.go"),
@@ -63,6 +68,9 @@ def check_implementation_updates(executable_path, root, timeout):
         original_order = check_implementations(client, method, *initial)
         if check_implementations(client, method, *initial) != original_order:
             raise RuntimeError("identical implementation queries returned different orders")
+        # The right edge is the opening parenthesis, one UTF-16 unit past the last letter.
+        for offset in (method.start, method.end - 1, method.end):
+            check_implementations(client, method, *initial, position=position_at(method.text, offset))
         check_implementations(
             client, interface, live_type, site(internal, "type [[Internal]] struct"),
             site(external, "type [[External]] struct"),
@@ -80,7 +88,7 @@ def check_implementation_updates(executable_path, root, timeout):
 
         changed_source = method.text.replace("Work(int)", "Work(string)")
         client.change_document(origin, 2, changed_source)
-        check_implementations(client, site(origin, "{ [[Work]](string)", changed_source))
+        check_implementations(client, site(origin, "*/ [[Work]](string)", changed_source))
         client.close_document(origin)
         check_implementations(client, method, *initial)
 

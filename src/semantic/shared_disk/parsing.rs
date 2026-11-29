@@ -13,8 +13,10 @@ impl SharedDiskCache {
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
         let key = ContentKey::new(&text);
+        let mut produced = false;
         let declarations =
             self.project_declarations(path, &key, cancelled, probe, |slot, trace| {
+                produced = true;
                 let produce = self.declaration_job(
                     path.to_owned(),
                     key.clone(),
@@ -23,12 +25,10 @@ impl SharedDiskCache {
                 );
                 Self::dispatch_parse(parser, slot, trace, produce)
             })?;
-        Ok(PreparedDeclarations::from_text(
-            path,
-            declarations,
-            text,
-            key.fingerprint,
-        ))
+        let mut prepared =
+            PreparedDeclarations::from_text(path, declarations, text, key.fingerprint);
+        prepared.produced = produced;
+        Ok(prepared)
     }
 
     pub(in crate::semantic) fn source_declarations(

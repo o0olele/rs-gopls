@@ -25,12 +25,13 @@ use crate::telemetry;
 const POOL_SIZE: usize = 4;
 const QUEUE_SIZE: usize = 16;
 const CANCEL_POLL: Duration = Duration::from_millis(2);
-pub(super) const BATCH_SIZE: usize = 12;
+pub(super) const DISCOVERY_FILES_PER_JOB: usize = 3;
+pub(super) const BATCH_SIZE: usize = POOL_SIZE * DISCOVERY_FILES_PER_JOB;
 
 pub(super) enum Work {
     Candidates(CandidateInput),
     Anchor(AnchorWork),
-    Discover(CandidateDiscovery),
+    Discover(Vec<CandidateDiscovery>),
     Verify(CandidateWork),
     #[cfg(test)]
     Test(Box<dyn FnOnce() -> Result<WorkOutput> + Send>),
@@ -39,7 +40,7 @@ pub(super) enum Work {
 pub(super) enum WorkOutput {
     Candidates(CandidateList),
     Anchor(ReferenceAnchorResult),
-    Discovered(DiscoveredCandidate),
+    Discovered(Vec<DiscoveredCandidate>),
     Verified(CandidateResult),
 }
 
@@ -56,7 +57,15 @@ impl Work {
             Self::Anchor(input) => {
                 WorkOutput::Anchor(input.run(parser, dependencies, cancelled)?)
             }
-            Self::Discover(input) => WorkOutput::Discovered(input.run(cancelled)?),
+            Self::Discover(inputs) => WorkOutput::Discovered(
+                inputs
+                    .into_iter()
+                    .map(|input| {
+                        check_cancelled(cancelled)?;
+                        input.run(cancelled)
+                    })
+                    .collect::<Result<_>>()?,
+            ),
             Self::Verify(input) => {
                 WorkOutput::Verified(input.run(parser, dependencies, cancelled)?)
             }

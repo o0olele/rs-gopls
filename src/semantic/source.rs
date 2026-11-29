@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use lsp_types::{Position, Range, TextDocumentContentChangeEvent};
 use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 
+use crate::scope::is_interface_method_name;
 use crate::symbols::{self, FileOutline};
 
 use super::editor::HighlightCache;
@@ -659,7 +660,16 @@ impl Source {
     pub(super) fn reference_at_offset(&self, offset: usize) -> Option<ReferenceQuery<'_>> {
         let root = self.tree.root_node();
         let leaf = root.named_descendant_for_byte_range(offset, offset)?;
-        self.reference_from_leaf(leaf, offset)
+        self.reference_from_leaf(leaf, offset).or_else(|| {
+            // At the opening parenthesis, the point query lands in the
+            // parameter list. Only recover immediately adjacent method names.
+            if self.text.as_bytes().get(offset) != Some(&b'(') {
+                return None;
+            }
+            let name = root.named_descendant_for_byte_range(offset.checked_sub(1)?, offset)?;
+            (name.end_byte() == offset && is_interface_method_name(name))
+                .then_some(ReferenceQuery::Name(name))
+        })
     }
 
     pub(super) fn reference_at_spelling(
@@ -1330,6 +1340,50 @@ mod tests {
             .set_language(&tree_sitter_go::LANGUAGE.into())
             .unwrap();
         parser
+    }
+
+    #[test]
+    fn interface_method_right_edge_only_recovers_the_adjacent_name() {
+        let text = concat!(
+            "package sample\n",
+            "/* 😀 */ type I interface { Close(value Item) Result; Finé(); Gap () /* note */ }\n",
+            "func Concrete(value Item) Result { return value }\n",
+            "type T struct{}\nfunc (T) Method() {}\n",
+        );
+        let source =
+            Source::parse(&mut parser(), PathBuf::from("sample.go"), text.into(), None).unwrap();
+        assert!(!source.tree.root_node().has_error());
+
+        let start = text.find("Close").unwrap();
+        let expected = Range::new(Position::new(1, 28), Position::new(1, 33));
+        for offset in [start, start + 4, start + 5] {
+            let Some(ReferenceQuery::Name(name)) = source.reference_at_offset(offset) else {
+                panic!("missing interface method at offset {offset}");
+            };
+            assert_eq!(node_text(name, text), "Close");
+            assert_eq!(source.range(name), expected);
+        }
+
+        let offset = text.find("Finé(").unwrap() + "Finé".len();
+        let name = source.reference_at_offset(offset).unwrap().name();
+        assert_eq!(node_text(name, text), "Finé");
+
+        for spelling in ["value", "Item", "Result"] {
+            let offset = text.find(spelling).unwrap();
+            let name = source.reference_at_offset(offset).unwrap().name();
+            assert_eq!(node_text(name, text), spelling);
+        }
+        for offset in [
+            text.find("Gap ()").unwrap() + "Gap ".len(),
+            text.find("note").unwrap(),
+            text.find("Concrete(").unwrap() + "Concrete".len(),
+            text.find("Method(").unwrap() + "Method".len(),
+        ] {
+            assert!(
+                source.reference_at_offset(offset).is_none(),
+                "byte {offset}"
+            );
+        }
     }
 
     #[test]

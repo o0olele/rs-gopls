@@ -98,9 +98,15 @@ struct BuildingPackageView {
     files: Arc<[PackageViewFile]>,
 }
 
+struct CapturedPackageView {
+    index: Arc<PackageDeclIndex>,
+    files: Vec<PackageViewFile>,
+}
+
 pub(super) struct PackageViews {
     epoch: u64,
     cached: Lru<LivePackageKey, Arc<LivePackageView>>,
+    captured: Lru<LivePackageKey, Arc<CapturedPackageView>>,
     building: HashMap<LivePackageKey, BuildingPackageView>,
     unavailable: Lru<LivePackageKey, u64>,
     persistent_checked: Lru<LivePackageKey, u64>,
@@ -114,6 +120,7 @@ impl Default for PackageViews {
         Self {
             epoch: 0,
             cached: Lru::new(256, PACKAGE_INDEX_BYTES),
+            captured: Lru::new(64, PACKAGE_INDEX_BYTES / 2),
             building: HashMap::new(),
             unavailable: Lru::new(256, 512 * 1024),
             persistent_checked: Lru::new(256, 512 * 1024),
@@ -230,6 +237,42 @@ impl SharedDiskCache {
             return view.index(None);
         }
         None
+    }
+
+    pub(in crate::semantic) fn validated_captured_package_index(
+        &self,
+        key: &LivePackageKey,
+        validate: impl FnOnce(&[PathBuf], &[PackageViewFile]) -> bool,
+    ) -> Option<Arc<PackageDeclIndex>> {
+        // Captured views can describe earlier disk bytes still pinned by
+        // postings. Only a reader with matching proofs may use them.
+        let view = self.package_views.lock().ok()?.captured.get(key)?.clone();
+        validate(&view.index.files, &view.files).then(|| view.index.clone())
+    }
+
+    pub(in crate::semantic) fn remember_captured_package_index(
+        &self,
+        epoch: u64,
+        key: LivePackageKey,
+        files: Vec<PackageViewFile>,
+        index: Arc<PackageDeclIndex>,
+    ) {
+        let bytes = index.cache_weight()
+            + size_of::<CapturedPackageView>()
+            + key.id.capacity()
+            + files.capacity() * size_of::<PackageViewFile>()
+            + files.iter().map(|file| file.key.capacity()).sum::<usize>();
+        if bytes > PACKAGE_INDEX_ITEM_BYTES {
+            return;
+        }
+        let mut views = self.package_views.lock().unwrap();
+        if epoch == views.epoch {
+            views.captured.insert_untracked(
+                key,
+                Arc::new(CapturedPackageView { index, files }),
+                bytes,
+            );
+        }
     }
 
     pub(in crate::semantic) fn has_fresh_package_type_locations(

@@ -10,17 +10,18 @@ use crate::semantic::index::{IndexedSource, draft_package};
 use crate::semantic::source::check_cancelled;
 use crate::workspace::{Package, Workspace, path_key};
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ReferenceScope {
     pub(super) owner: String,
     pub(super) exported: bool,
     pub(super) transitive: bool,
+    pub(super) group: Option<usize>,
 }
 
 pub(super) struct CandidateInput {
     workspace: Arc<Workspace>,
     overlays: Arc<OverlayTopology>,
-    scope: ReferenceScope,
+    scopes: Vec<ReferenceScope>,
 }
 
 type DraftGroup = (PathBuf, String);
@@ -40,7 +41,7 @@ pub(super) struct CandidateList {
 
 #[derive(Default)]
 struct CandidateDependencies {
-    importer_targets: Vec<String>,
+    importer_targets: HashSet<String>,
     draft_groups: HashSet<DraftGroup>,
 }
 
@@ -123,12 +124,12 @@ impl CandidateInput {
     pub(super) fn new(
         workspace: Arc<Workspace>,
         overlays: Arc<OverlayTopology>,
-        scope: ReferenceScope,
+        scopes: Vec<ReferenceScope>,
     ) -> Self {
         Self {
             workspace,
             overlays,
-            scope,
+            scopes,
         }
     }
 
@@ -136,21 +137,53 @@ impl CandidateInput {
         check_cancelled(cancelled)?;
         let workspace = &self.workspace;
         let mut dependencies = CandidateDependencies::default();
-        let packages =
-            self.scope
-                .packages(workspace, &self.overlays, &mut dependencies, cancelled)?;
+        let mut walks = BTreeMap::<_, Vec<_>>::new();
+        for scope in &self.scopes {
+            walks
+                .entry((scope.exported, scope.transitive, scope.group))
+                .or_default()
+                .push(scope.owner.as_str());
+        }
+        let mut packages = BTreeMap::new();
+        for ((exported, transitive, group), owners) in walks {
+            for package in self.packages(
+                &owners,
+                exported,
+                transitive,
+                group,
+                &mut dependencies,
+                cancelled,
+            )? {
+                packages.insert(package.id.as_str(), package);
+            }
+        }
         let package_count = packages.len();
+        let group = self.scopes.iter().find_map(|scope| scope.group);
         let mut candidates = BTreeMap::new();
-        for view in packages {
-            let group = draft_group(view);
-            let extra = self.overlays.drafts.get(&group).into_iter().flatten();
+        for view in packages.into_values() {
+            let draft = draft_group(view);
+            let extra = self.overlays.drafts.get(&draft).into_iter().flatten();
             for path in view.files.iter().chain(extra) {
                 check_cancelled(cancelled)?;
+                let package = workspace
+                    .package_of_file(path)
+                    .filter(|package| {
+                        group.is_none_or(|group| workspace.package_in_group(package, group))
+                    })
+                    .unwrap_or(view);
                 candidates
                     .entry(path_key(path))
-                    .or_insert_with(|| (path, workspace.package_of_file(path).unwrap_or(view)));
+                    .and_modify(|entry: &mut (&PathBuf, &Package)| {
+                        if group.is_some_and(|group| {
+                            workspace.package_in_group(package, group)
+                                && !workspace.package_in_group(entry.1, group)
+                        }) {
+                            *entry = (path, package);
+                        }
+                    })
+                    .or_insert((path, package));
             }
-            dependencies.draft_groups.insert(group);
+            dependencies.draft_groups.insert(draft);
         }
         let mut files = Vec::with_capacity(candidates.len());
         for (key, (path, package)) in candidates {
@@ -168,34 +201,43 @@ impl CandidateInput {
             dependencies: Arc::new(dependencies),
         })
     }
-}
 
-impl ReferenceScope {
     fn packages<'w>(
-        &self,
-        workspace: &'w Workspace,
-        overlays: &OverlayTopology,
+        &'w self,
+        owners: &[&str],
+        exported: bool,
+        transitive: bool,
+        group: Option<usize>,
         dependencies: &mut CandidateDependencies,
         cancelled: &AtomicBool,
     ) -> Result<Vec<&'w Package>> {
-        let owner = workspace
-            .package(&self.owner)
-            .context("reference owner package is unavailable")?;
-        let mut queue: Vec<_> = workspace.same_package_variants(owner).collect();
-        if queue.is_empty() {
-            queue.push(owner);
+        let workspace = &self.workspace;
+        let in_group = |package: &Package| {
+            group.is_none_or(|group| workspace.package_in_group(package, group))
+        };
+        let mut queue = Vec::new();
+        let mut seen = HashSet::new();
+        for owner in owners {
+            check_cancelled(cancelled)?;
+            let owner = workspace
+                .package(owner)
+                .context("reference owner package is unavailable")?;
+            for package in std::iter::once(owner).chain(workspace.same_package_variants(owner)) {
+                if in_group(package) && seen.insert(package.id.as_str()) {
+                    queue.push(package);
+                }
+            }
         }
-        if self.exported {
-            let mut seen: HashSet<_> = queue.iter().map(|package| package.id.as_str()).collect();
+        if exported {
             let seeds = queue.len();
             let mut next = 0;
-            while next < if self.transitive { queue.len() } else { seeds } {
+            while next < if transitive { queue.len() } else { seeds } {
                 check_cancelled(cancelled)?;
                 let package = queue[next];
                 next += 1;
-                dependencies.importer_targets.push(package.id.clone());
+                dependencies.importer_targets.insert(package.id.clone());
                 for importer in workspace.direct_importers(package).chain(
-                    overlays
+                    self.overlays
                         .importers
                         .get(&package.id)
                         .into_iter()
@@ -203,7 +245,7 @@ impl ReferenceScope {
                         .filter_map(|id| workspace.package(id)),
                 ) {
                     check_cancelled(cancelled)?;
-                    if seen.insert(importer.id.as_str()) {
+                    if in_group(importer) && seen.insert(importer.id.as_str()) {
                         queue.push(importer);
                     }
                 }

@@ -349,6 +349,10 @@ impl<'w> Resolver<'w, '_> {
         ty: &TypeIdentity<'w>,
     ) -> Result<Option<String>> {
         let mut text = "*".repeat(ty.pointers.into());
+        if let Some(name) = &ty.type_parameter_name {
+            text.push_str(name);
+            return Ok(Some(text));
+        }
         match &ty.kind {
             TypeKind::Named { name, arguments } => {
                 if !is_predeclared_type(name) && !std::ptr::eq(ty.package, from) {

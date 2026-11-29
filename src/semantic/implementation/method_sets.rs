@@ -1,4 +1,8 @@
+use super::super::constants::parse_integer;
+use super::super::resolver::TypeKey;
 use super::super::*;
+use super::lexical_scope::ImplementationScope;
+use crate::symbols::GenericParameter;
 
 type MethodLocation = (PathBuf, Range);
 
@@ -24,6 +28,13 @@ pub(super) struct MethodKey {
 }
 
 impl MethodKey {
+    pub(super) fn predeclared_error() -> Self {
+        Self {
+            name: "Error".to_owned(),
+            package: None,
+        }
+    }
+
     pub(super) fn new(name: &str, package: &Package) -> Self {
         Self {
             name: name.to_owned(),
@@ -46,9 +57,23 @@ impl MethodKey {
     }
 }
 
+#[derive(Clone)]
 struct Method {
     signature: Signature,
     location: MethodLocation,
+}
+
+impl Method {
+    fn predeclared_error(location: MethodLocation) -> Self {
+        Self {
+            signature: Signature {
+                parameters: Vec::new(),
+                results: vec![TypeShape::Builtin("string".to_owned())],
+                variadic: false,
+            },
+            location,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -64,16 +89,20 @@ impl MethodShape {
         let SymbolKind::Function(signature) = &member.kind else {
             return None;
         };
-        Some(Self {
+        Some(Self::from_signature(name, signature))
+    }
+
+    pub(super) fn from_signature(name: &str, signature: &FunctionSignature) -> Self {
+        Self {
             name: name.to_owned(),
             parameters: signature.parameters.len(),
             results: signature.results.len(),
             variadic: signature.variadic,
-        })
+        }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct InterfaceMethods {
     methods: BTreeMap<MethodKey, Method>,
     parameter_bounds: Vec<Vec<BoundTerm>>,
@@ -82,6 +111,21 @@ pub(super) struct InterfaceMethods {
 }
 
 impl InterfaceMethods {
+    pub(super) fn is_method_set(&self) -> bool {
+        !self.has_type_terms
+    }
+
+    pub(super) fn predeclared_error(location: MethodLocation) -> Self {
+        Self {
+            methods: BTreeMap::from([(
+                MethodKey::predeclared_error(),
+                Method::predeclared_error(location),
+            )]),
+            complete: true,
+            ..Self::default()
+        }
+    }
+
     fn insert(&mut self, key: MethodKey, method: Method) {
         match self.methods.entry(key) {
             std::collections::btree_map::Entry::Occupied(previous) => {
@@ -135,19 +179,180 @@ struct DeclaredInterface<'w> {
     substitutions: Substitutions<'w>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MethodQuery {
     Navigation,
     Hierarchy,
     Rename,
 }
 
-// Call after type lookup has excluded a package declaration with this name.
-fn unresolved_error<'w>(ty: &TypeIdentity<'w>, query: MethodQuery) -> Option<&'w Package> {
-    (query == MethodQuery::Hierarchy
-        && matches!(&ty.kind, TypeKind::Named { name, arguments } if name == "error" && arguments.is_empty()))
-    .then_some(ty.package)
+#[derive(Default)]
+pub(in crate::semantic) struct MethodMemo {
+    interfaces: HashMap<(MethodReceiver, MethodQuery), Option<InterfaceMethods>>,
+    concrete: HashMap<(MethodReceiver, MethodKey, bool, MethodQuery), Option<Method>>,
+    signatures: HashMap<(MethodReceiver, PathBuf, Range, usize), Option<Method>>,
 }
+
+#[derive(PartialEq, Eq, Hash)]
+pub(in crate::semantic) struct MethodReceiver(Vec<ReceiverPart>);
+
+#[derive(PartialEq, Eq, Hash)]
+enum ReceiverPart {
+    Named(TypeKey, u8, usize),
+    Parameter(usize, u8),
+    Container(u8, Container<()>, Option<(*const Package, PathBuf, Range)>),
+    Inline(TypeKey, *const Package, u8, usize),
+    Function {
+        package: *const Package,
+        file: PathBuf,
+        origin: Range,
+        pointers: u8,
+        substitutions: usize,
+        has_receiver: bool,
+    },
+    Missing,
+    Substitution(String),
+}
+
+impl MethodReceiver {
+    pub(in crate::semantic) fn of(ty: &TypeIdentity<'_>) -> Self {
+        enum Pending<'a, 'w> {
+            Type(Option<&'a TypeIdentity<'w>>),
+            Substitution(&'a str, Option<&'a TypeIdentity<'w>>),
+        }
+
+        // Use a flat preorder key so argument nesting does not consume the
+        // traversal depth reserved for following embedded declarations.
+        let mut parts = Vec::new();
+        let mut pending = vec![Pending::Type(Some(ty))];
+        while let Some(next) = pending.pop() {
+            let ty = match next {
+                Pending::Type(Some(ty)) => ty,
+                Pending::Type(None) => {
+                    parts.push(ReceiverPart::Missing);
+                    continue;
+                }
+                Pending::Substitution(name, ty) => {
+                    parts.push(ReceiverPart::Substitution(name.to_owned()));
+                    pending.push(Pending::Type(ty));
+                    continue;
+                }
+            };
+            let package = std::ptr::from_ref(ty.package);
+            let pointers = ty.pointers;
+            let part = match &ty.kind {
+                TypeKind::Named { name, arguments } => {
+                    pending.extend(
+                        arguments
+                            .iter()
+                            .rev()
+                            .map(|arg| Pending::Type(arg.as_ref())),
+                    );
+                    ReceiverPart::Named(
+                        TypeKey::Named(package, name.clone()),
+                        pointers,
+                        arguments.len(),
+                    )
+                }
+                TypeKind::Parameter(index) => ReceiverPart::Parameter(*index, pointers),
+                TypeKind::Container(container, origin) => {
+                    // Only a symbolic array length depends on its source scope.
+                    let mut length_origin = None;
+                    let describe = match container.as_ref() {
+                        Container::Slice(element) => {
+                            pending.push(Pending::Type(Some(element)));
+                            Container::Slice(())
+                        }
+                        Container::Array { element, length } => {
+                            pending.push(Pending::Type(Some(element)));
+                            let literal = length.as_deref().and_then(parse_integer);
+                            if literal.is_none() {
+                                length_origin =
+                                    origin.clone().map(|(file, range)| (package, file, range));
+                            }
+                            Container::Array {
+                                element: (),
+                                length: literal
+                                    .map(|length| length.to_string())
+                                    .or_else(|| length.clone()),
+                            }
+                        }
+                        Container::Map { key, value } => {
+                            pending.push(Pending::Type(Some(value)));
+                            pending.push(Pending::Type(Some(key)));
+                            Container::Map { key: (), value: () }
+                        }
+                        Container::Channel {
+                            element,
+                            receive,
+                            send,
+                        } => {
+                            pending.push(Pending::Type(Some(element)));
+                            Container::Channel {
+                                element: (),
+                                receive: *receive,
+                                send: *send,
+                            }
+                        }
+                    };
+                    ReceiverPart::Container(pointers, describe, length_origin)
+                }
+                TypeKind::Inline {
+                    file,
+                    shape,
+                    substitutions,
+                } => {
+                    pending.extend(
+                        substitutions
+                            .iter()
+                            .rev()
+                            .map(|(name, ty)| Pending::Substitution(name, ty.as_ref())),
+                    );
+                    ReceiverPart::Inline(
+                        TypeKey::Inline(file.clone(), shape.origin.start),
+                        package,
+                        pointers,
+                        substitutions.len(),
+                    )
+                }
+                TypeKind::Function {
+                    file,
+                    signature,
+                    substitutions,
+                    method_receiver,
+                } => {
+                    if let Some(receiver) = method_receiver {
+                        pending.push(Pending::Type(Some(receiver)));
+                    }
+                    pending.extend(
+                        substitutions
+                            .iter()
+                            .rev()
+                            .map(|(name, ty)| Pending::Substitution(name, ty.as_ref())),
+                    );
+                    ReceiverPart::Function {
+                        package,
+                        file: file.clone(),
+                        origin: signature.origin.range(),
+                        pointers,
+                        substitutions: substitutions.len(),
+                        has_receiver: method_receiver.is_some(),
+                    }
+                }
+            };
+            parts.push(part);
+        }
+        Self(parts)
+    }
+}
+
+#[derive(Default)]
+struct MethodSetWalk {
+    ancestors: Vec<TypeKey>,
+    expanded: HashSet<MethodReceiver>,
+}
+
+const METHOD_MEMO_ENTRIES: usize = 4096;
 
 impl<'w> Resolver<'w, '_> {
     pub(in crate::semantic) fn rename_method(
@@ -158,7 +363,7 @@ impl<'w> Resolver<'w, '_> {
     ) -> Result<Option<RenameMethod>> {
         let key = MethodKey::new(name, declaring_package);
         let receiver = self.with_receiver_parameters(receiver.clone())?;
-        let required = self.interface_methods(&receiver)?;
+        let required = self.interface_methods_for(&receiver, MethodQuery::Rename, None)?;
         let concrete;
         let method = if let Some(interface) = &required {
             let method = interface.methods.get(&key);
@@ -289,26 +494,40 @@ impl<'w> Resolver<'w, '_> {
         &mut self,
         ty: &TypeIdentity<'w>,
     ) -> Result<Option<InterfaceMethods>> {
-        self.interface_methods_for(ty, MethodQuery::Navigation)
+        self.implementation_interface_methods(ty, None)
+    }
+
+    pub(super) fn implementation_interface_methods(
+        &mut self,
+        ty: &TypeIdentity<'w>,
+        scope: Option<&ImplementationScope<'w>>,
+    ) -> Result<Option<InterfaceMethods>> {
+        self.interface_methods_for(ty, MethodQuery::Navigation, scope)
     }
 
     pub(super) fn hierarchy_interface_methods(
         &mut self,
         ty: &TypeIdentity<'w>,
     ) -> Result<Option<InterfaceMethods>> {
-        self.interface_methods_for(ty, MethodQuery::Hierarchy)
+        self.interface_methods_for(ty, MethodQuery::Hierarchy, None)
     }
 
     fn interface_methods_for(
         &mut self,
         ty: &TypeIdentity<'w>,
         query: MethodQuery,
+        scope: Option<&ImplementationScope<'w>>,
     ) -> Result<Option<InterfaceMethods>> {
         let ty = self.with_receiver_parameters(ty.clone())?;
-        let Some(mut result) = self.interface_methods_at(ty.clone(), 0, query)? else {
+        let methods = if scope.is_some() {
+            self.collect_method_set(ty.clone(), 0, query, scope)?
+        } else {
+            self.interface_methods_at(ty.clone(), 0, query)?
+        };
+        let Some(mut result) = methods else {
             return Ok(None);
         };
-        result.parameter_bounds = self.parameter_bounds(&ty)?;
+        result.parameter_bounds = self.parameter_bounds(&ty, scope)?;
         Ok(Some(result))
     }
 
@@ -318,6 +537,30 @@ impl<'w> Resolver<'w, '_> {
         depth: usize,
         query: MethodQuery,
     ) -> Result<Option<InterfaceMethods>> {
+        let key = (depth == 0 && self.implementation_methods.is_some())
+            .then(|| (MethodReceiver::of(&ty), query));
+        if let Some(result) = key
+            .as_ref()
+            .and_then(|key| self.implementation_methods.as_ref()?.interfaces.get(key))
+        {
+            return Ok(result.clone());
+        }
+        let result = self.collect_method_set(ty, depth, query, None)?;
+        if let Some((memo, key)) = self.implementation_methods.as_mut().zip(key)
+            && memo.interfaces.len() < METHOD_MEMO_ENTRIES
+        {
+            memo.interfaces.insert(key, result.clone());
+        }
+        Ok(result)
+    }
+
+    fn collect_method_set(
+        &mut self,
+        ty: TypeIdentity<'w>,
+        depth: usize,
+        query: MethodQuery,
+        scope: Option<&ImplementationScope<'w>>,
+    ) -> Result<Option<InterfaceMethods>> {
         let Some(context) = self.interface_context(ty, query)? else {
             return Ok(None);
         };
@@ -325,7 +568,14 @@ impl<'w> Resolver<'w, '_> {
             complete: true,
             ..InterfaceMethods::default()
         };
-        self.collect_interface_methods(context, &mut result, &mut Vec::new(), depth, query)?;
+        self.collect_interface_methods(
+            context,
+            &mut result,
+            &mut MethodSetWalk::default(),
+            depth,
+            query,
+            scope,
+        )?;
         Ok(Some(result))
     }
 
@@ -351,7 +601,9 @@ impl<'w> Resolver<'w, '_> {
                 return Ok(None);
             }
             let Some((file, details, substitutions)) = self.type_context(&ty)? else {
-                return Ok(unresolved_error(&ty, query).map(InterfaceContext::PredeclaredError));
+                return Ok(self
+                    .is_predeclared_error(&ty, query)?
+                    .then_some(InterfaceContext::PredeclaredError(ty.package)));
             };
             if details.interface {
                 return Ok(Some(InterfaceContext::Declared(DeclaredInterface {
@@ -377,11 +629,13 @@ impl<'w> Resolver<'w, '_> {
         &mut self,
         context: InterfaceContext<'w>,
         result: &mut InterfaceMethods,
-        visiting: &mut Vec<TypeKey>,
+        walk: &mut MethodSetWalk,
         depth: usize,
         query: MethodQuery,
+        scope: Option<&ImplementationScope<'w>>,
     ) -> Result<()> {
-        if depth >= MAX_TYPE_DEPTH {
+        self.check_cancelled()?;
+        if depth + walk.ancestors.len() >= MAX_TYPE_DEPTH {
             result.complete = false;
             return Ok(());
         }
@@ -389,17 +643,20 @@ impl<'w> Resolver<'w, '_> {
             InterfaceContext::Declared(context) => context,
             InterfaceContext::PredeclaredError(package) => {
                 result.insert(
-                    MethodKey::new("Error", package),
+                    MethodKey::predeclared_error(),
                     self.builtin_error_method(package)?,
                 );
                 return Ok(());
             }
         };
-        let Some(key) = context.ty.key().filter(|key| !visiting.contains(key)) else {
+        let Some(key) = context.ty.key().filter(|key| !walk.ancestors.contains(key)) else {
             result.complete = false;
             return Ok(());
         };
-        visiting.push(key);
+        if !walk.expanded.insert(MethodReceiver::of(&context.ty)) {
+            return Ok(());
+        }
+        walk.ancestors.push(key);
         result.has_type_terms |= context.details.has_type_terms;
         if let TypeKind::Inline { shape, .. } = &context.ty.kind {
             result.has_type_terms |= shape.has_type_terms;
@@ -413,24 +670,35 @@ impl<'w> Resolver<'w, '_> {
             result.insert(MethodKey::new(&name, context.ty.package), method);
         }
         for embedded in context.details.embedded {
-            let Some(embedded) = self.implementation_type(
-                context.ty.package,
-                &context.file,
-                embedded,
-                &context.substitutions,
-            )?
-            else {
+            let embedded = match scope.and_then(|scope| scope.embedded_type(&context.ty, &embedded))
+            {
+                Some(scoped) => scoped,
+                None => self.implementation_type(
+                    context.ty.package,
+                    &context.file,
+                    embedded,
+                    &context.substitutions,
+                )?,
+            };
+            let Some(embedded) = embedded else {
                 result.complete = false;
                 continue;
             };
             if let Some(context) = self.interface_context(embedded.clone(), query)? {
-                self.collect_interface_methods(context, result, visiting, depth + 1, query)?;
+                // Keep embedding depth separate from nesting in a signature.
+                self.collect_interface_methods(context, result, walk, depth, query, scope)?;
             } else if !self.is_predeclared_named(&embedded, "any")? {
                 result.has_type_terms = true;
             }
         }
-        visiting.pop();
+        walk.ancestors.pop();
         Ok(())
+    }
+
+    fn is_predeclared_error(&mut self, ty: &TypeIdentity<'w>, query: MethodQuery) -> Result<bool> {
+        Ok(query != MethodQuery::Rename
+            && matches!(&ty.kind, TypeKind::Named { name, arguments } if name == "error" && arguments.is_empty())
+            && self.find_symbol(ty.package, "error", None)?.is_none())
     }
 
     fn builtin_error_method(&mut self, package: &Package) -> Result<Method> {
@@ -443,14 +711,7 @@ impl<'w> Resolver<'w, '_> {
             .symbols
             .member("error", "Error")
             .context("expected Error method in Go builtin source")?;
-        Ok(Method {
-            signature: Signature {
-                parameters: Vec::new(),
-                results: vec![TypeShape::Builtin("string".to_owned())],
-                variadic: false,
-            },
-            location: (file.to_owned(), member.range),
-        })
+        Ok(Method::predeclared_error((file.to_owned(), member.range)))
     }
 
     pub(super) fn satisfies_interface(
@@ -530,7 +791,7 @@ impl<'w> Resolver<'w, '_> {
             }
         }
         if !matcher.bindings.is_empty() {
-            let candidate_bounds = self.parameter_bounds(&candidate)?;
+            let candidate_bounds = self.parameter_bounds(&candidate, None)?;
             if !self.valid_bindings(&matcher, &required.parameter_bounds, &candidate_bounds)? {
                 return Ok(None);
             }
@@ -538,44 +799,69 @@ impl<'w> Resolver<'w, '_> {
         Ok(Some(MatchingMethods { location }))
     }
 
-    fn parameter_bounds(&mut self, ty: &TypeIdentity<'w>) -> Result<Vec<Vec<BoundTerm>>> {
+    fn parameter_bounds(
+        &mut self,
+        ty: &TypeIdentity<'w>,
+        scope: Option<&ImplementationScope<'w>>,
+    ) -> Result<Vec<Vec<BoundTerm>>> {
+        if let Some(scope) = scope.filter(|scope| !scope.parameters.is_empty()) {
+            return scope
+                .parameters
+                .iter()
+                .map(|parameter| {
+                    self.parameter_bound(
+                        ty.package,
+                        &parameter.file,
+                        &parameter.declaration,
+                        &parameter.substitutions,
+                    )
+                })
+                .collect();
+        }
         let Some((file, details, substitutions)) = self.type_context(ty)? else {
             return Ok(Vec::new());
         };
-        let mut parameters = Vec::with_capacity(details.parameters.len());
-        for parameter in details.parameters {
-            let mut bounds = Vec::new();
-            for term in parameter.constraint.terms {
-                let Some(term_ty) =
-                    self.implementation_type(ty.package, &file, term.reference, &substitutions)?
-                else {
-                    bounds.clear();
-                    break;
-                };
-                // A named interface here supplies constraints of its own.
-                // Simple terms describe the permitted substituted types.
-                if self
-                    .interface_context(term_ty.clone(), MethodQuery::Navigation)?
-                    .is_some()
-                    || self.is_predeclared_named(&term_ty, "any")?
-                    || self.is_predeclared_named(&term_ty, "comparable")?
-                    || self.is_predeclared_named(&term_ty, "error")?
-                {
-                    bounds.clear();
-                    break;
-                }
-                let Some(shape) = self.canonical_type(term_ty, ty.package, &file, 0)? else {
-                    bounds.clear();
-                    break;
-                };
-                bounds.push(BoundTerm {
-                    shape,
-                    approximate: term.approximate,
-                });
+        details
+            .parameters
+            .iter()
+            .map(|parameter| self.parameter_bound(ty.package, &file, parameter, &substitutions))
+            .collect()
+    }
+
+    fn parameter_bound(
+        &mut self,
+        package: &'w Package,
+        file: &Path,
+        parameter: &GenericParameter,
+        substitutions: &Substitutions<'w>,
+    ) -> Result<Vec<BoundTerm>> {
+        let mut bounds = Vec::new();
+        for term in &parameter.constraint.terms {
+            let Some(term_ty) =
+                self.implementation_type(package, file, term.reference.clone(), substitutions)?
+            else {
+                return Ok(Vec::new());
+            };
+            // A named interface supplies constraints of its own. Simple terms
+            // describe the permitted substituted types.
+            if self
+                .interface_context(term_ty.clone(), MethodQuery::Navigation)?
+                .is_some()
+                || self.is_predeclared_named(&term_ty, "any")?
+                || self.is_predeclared_named(&term_ty, "comparable")?
+                || self.is_predeclared_named(&term_ty, "error")?
+            {
+                return Ok(Vec::new());
             }
-            parameters.push(bounds);
+            let Some(shape) = self.canonical_type(term_ty, package, file, 0)? else {
+                return Ok(Vec::new());
+            };
+            bounds.push(BoundTerm {
+                shape,
+                approximate: term.approximate,
+            });
         }
-        Ok(parameters)
+        Ok(bounds)
     }
 
     fn valid_bindings(
@@ -660,16 +946,53 @@ impl<'w> Resolver<'w, '_> {
         allow_pointer: bool,
         query: MethodQuery,
     ) -> Result<Option<Method>> {
+        let memo_key = self.implementation_methods.as_ref().map(|_| {
+            (
+                MethodReceiver::of(candidate),
+                key.clone(),
+                allow_pointer,
+                query,
+            )
+        });
+        if let Some(result) = memo_key
+            .as_ref()
+            .and_then(|key| self.implementation_methods.as_ref()?.concrete.get(key))
+        {
+            return Ok(result.clone());
+        }
+        let result = self.lookup_concrete_method(candidate, key, allow_pointer, query)?;
+        if let Some((memo, key)) = self.implementation_methods.as_mut().zip(memo_key)
+            && memo.concrete.len() < METHOD_MEMO_ENTRIES
+        {
+            memo.concrete.insert(key, result.clone());
+        }
+        Ok(result)
+    }
+
+    fn lookup_concrete_method(
+        &mut self,
+        candidate: &TypeIdentity<'w>,
+        key: &MethodKey,
+        allow_pointer: bool,
+        query: MethodQuery,
+    ) -> Result<Option<Method>> {
         if candidate.pointers > 1 {
             return Ok(None);
         }
         let mut root = candidate.clone();
         root.pointers = 0;
-        let mut frontier = vec![(root, allow_pointer || candidate.pointers == 1, Vec::new())];
+        let root_pointer = candidate.pointers == 1;
+        let mut frontier = vec![(
+            root,
+            allow_pointer || root_pointer,
+            root_pointer,
+            Vec::new(),
+        )];
         for depth in 0..MAX_TYPE_DEPTH {
+            self.check_cancelled()?;
             let mut next = Vec::new();
             let mut found = None;
-            for (mut owner, mut indirect, mut visited) in frontier {
+            for (mut owner, mut indirect, mut value_pointer, mut visited) in frontier {
                 let mut inherited = false;
                 while let Some(owner_key) = owner.key() {
                     if visited.contains(&owner_key) || visited.len() >= MAX_TYPE_DEPTH {
@@ -682,13 +1005,14 @@ impl<'w> Resolver<'w, '_> {
                     }
                     visited.push(owner_key);
                     let Some((file, details, substitutions)) = self.type_context(&owner)? else {
-                        if key.name == "Error"
-                            && let Some(package) = unresolved_error(&owner, query)
+                        if !value_pointer
+                            && key.name == "Error"
+                            && self.is_predeclared_error(&owner, query)?
                         {
-                            if found.is_some() || depth == 0 && candidate.pointers != 0 {
+                            if found.is_some() {
                                 return Ok(None);
                             }
-                            found = Some(self.builtin_error_method(package)?);
+                            found = Some(self.builtin_error_method(owner.package)?);
                         }
                         if query == MethodQuery::Rename
                             && let TypeKind::Named { name, .. } = &owner.kind
@@ -721,9 +1045,10 @@ impl<'w> Resolver<'w, '_> {
                         self.collect_interface_methods(
                             context,
                             &mut methods,
-                            &mut Vec::new(),
+                            &mut MethodSetWalk::default(),
                             0,
                             query,
+                            None,
                         )?;
                         anyhow::ensure!(
                             query != MethodQuery::Rename || methods.complete,
@@ -791,6 +1116,9 @@ impl<'w> Resolver<'w, '_> {
                             break;
                         }
                         indirect |= base.pointers == 1;
+                        // A pointer to an interface has no methods, even when
+                        // a receiver alias hides the pointer.
+                        value_pointer |= base.pointers == 1;
                         base.pointers = 0;
                         owner = base;
                         continue;
@@ -810,10 +1138,11 @@ impl<'w> Resolver<'w, '_> {
                             );
                             continue;
                         };
-                        let implicit_pointer = indirect || ty.pointers == 1;
+                        let value_pointer = ty.pointers == 1;
+                        let implicit_pointer = indirect || value_pointer;
                         if ty.pointers <= 1 {
                             ty.pointers = 0;
-                            next.push((ty, implicit_pointer, visited.clone()));
+                            next.push((ty, implicit_pointer, value_pointer, visited.clone()));
                         }
                     }
                     break;
@@ -879,9 +1208,38 @@ impl<'w> Resolver<'w, '_> {
         receiver: &TypeIdentity<'w>,
         depth: usize,
     ) -> Result<Option<Method>> {
-        let Some(mut symbol) = symbol else {
+        let Some(symbol) = symbol else {
             return Ok(None);
         };
+        let key = self.implementation_methods.as_ref().map(|_| {
+            (
+                MethodReceiver::of(receiver),
+                symbol.file.clone(),
+                symbol.symbol.range,
+                depth,
+            )
+        });
+        if let Some(result) = key
+            .as_ref()
+            .and_then(|key| self.implementation_methods.as_ref()?.signatures.get(key))
+        {
+            return Ok(result.clone());
+        }
+        let result = self.normalize_method_signature(symbol, receiver, depth)?;
+        if let Some((memo, key)) = self.implementation_methods.as_mut().zip(key)
+            && memo.signatures.len() < METHOD_MEMO_ENTRIES
+        {
+            memo.signatures.insert(key, result.clone());
+        }
+        Ok(result)
+    }
+
+    fn normalize_method_signature(
+        &mut self,
+        mut symbol: ResolvedSymbol<'w>,
+        receiver: &TypeIdentity<'w>,
+        depth: usize,
+    ) -> Result<Option<Method>> {
         let SymbolKind::Function(signature) = &symbol.symbol.kind else {
             return Ok(None);
         };
@@ -1197,6 +1555,7 @@ struct Field {
     ty: TypeShape,
 }
 
+#[derive(Clone)]
 struct BoundTerm {
     shape: TypeShape,
     approximate: bool,
@@ -1313,5 +1672,22 @@ impl SignatureMatcher {
             }
             _ => false,
         }
+    }
+}
+
+impl<'w> Resolver<'w, '_> {
+    pub(in crate::semantic) fn identical_interface_methods(
+        &mut self,
+        left: &ResolvedSymbol<'w>,
+        right: &ResolvedSymbol<'w>,
+    ) -> Result<bool> {
+        let (Some(left_receiver), Some(right_receiver)) = (&left.receiver, &right.receiver) else {
+            return Ok(false);
+        };
+        let left = self.normalized_method(Some(left.clone()), left_receiver, 0)?;
+        let right = self.normalized_method(Some(right.clone()), right_receiver, 0)?;
+        Ok(left
+            .zip(right)
+            .is_some_and(|(left, right)| left.signature == right.signature))
     }
 }

@@ -683,6 +683,7 @@ fn member_declarations<'s>(
     Ok(flat)
 }
 
+#[derive(Default)]
 pub(in crate::semantic) struct DiagnosticPackageNames {
     pub(in crate::semantic) globals: Arc<HashMap<String, OutlineKind>>,
     pub(in crate::semantic) first_globals: HashMap<String, usize>,

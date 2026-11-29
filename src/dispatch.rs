@@ -487,7 +487,7 @@ fn adapt<T: 'static, Task: SemanticTask<T> + 'static>(
         QueryProgress::Searching(task) => QueryProgress::Searching(Box::new(EncodedTask {
             task,
             encode,
-            stale: false,
+            stale: None,
         })),
     }
 }
@@ -495,7 +495,7 @@ fn adapt<T: 'static, Task: SemanticTask<T> + 'static>(
 struct EncodedTask<T, Task> {
     task: Task,
     encode: fn(T) -> RequestResult,
-    stale: bool,
+    stale: Option<String>,
 }
 
 impl<T, Task: SemanticTask<T>> SearchTask for EncodedTask<T, Task> {
@@ -513,9 +513,12 @@ impl<T, Task: SemanticTask<T>> SearchTask for EncodedTask<T, Task> {
 
     fn advance(&mut self, engine: &mut Engine) -> Result<bool> {
         match self.task.advance(engine) {
-            Err(error) if error.is::<StaleCompletion>() => {
+            Err(error)
+                if error.is::<StaleCompletion>()
+                    || error.is::<crate::semantic::StaleImplementation>() =>
+            {
                 self.task.discard(ErrorCode::ContentModified);
-                self.stale = true;
+                self.stale = Some(error.to_string());
                 Ok(true)
             }
             progress => progress,
@@ -523,8 +526,8 @@ impl<T, Task: SemanticTask<T>> SearchTask for EncodedTask<T, Task> {
     }
 
     fn finish(self: Box<Self>) -> RequestResult {
-        if self.stale {
-            Err((ErrorCode::ContentModified, StaleCompletion.to_string()))
+        if let Some(message) = self.stale {
+            Err((ErrorCode::ContentModified, message))
         } else {
             (self.encode)(self.task.finish())
         }
@@ -717,17 +720,41 @@ fn navigation_query(
 }
 
 fn implementation(context: &mut RequestContext<'_>, id: RequestId, params: Value) -> Result<()> {
-    context.document_query(
-        id,
-        document_position(params),
-        |engine, path, &position| {
-            Ok(adapt(
-                engine.implementations(path, position)?,
-                serialize_locations,
-            ))
-        },
-        None,
-    )
+    match document_position(params) {
+        Ok((path, position)) => context.scheduler.submit(
+            context.engine,
+            context.connection,
+            id,
+            ImplementationQuery { path, position },
+        ),
+        Err(error) => context.respond(id, Err(invalid_params(error))),
+    }
+}
+
+struct ImplementationQuery {
+    path: PathBuf,
+    position: Position,
+}
+
+impl DeferredQuery for ImplementationQuery {
+    fn run(&self, engine: &mut Engine) -> Result<RequestProgress> {
+        Ok(adapt(
+            engine.implementation_request(&self.path, self.position)?,
+            serialize_locations,
+        ))
+    }
+
+    fn document_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn implementation_position(&self) -> Option<Position> {
+        Some(self.position)
+    }
+
+    fn requires_stable_workspace(&self) -> bool {
+        true
+    }
 }
 
 fn references(context: &mut RequestContext<'_>, id: RequestId, params: Value) -> Result<()> {

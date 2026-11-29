@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +34,7 @@ mod editor;
 pub(crate) mod hierarchy;
 mod hover;
 mod implementation;
+pub(crate) use implementation::{ImplementationRevision, StaleImplementation};
 mod index;
 mod inference_memo;
 pub(crate) mod navigation_trace;
@@ -72,8 +72,8 @@ use workspace_install::WorkspaceCacheChanges;
 // Preserve the shared imports used by the existing presentation and feature submodules.
 use index::IndexedSource as Source;
 use resolver::{
-    MAX_TYPE_DEPTH, ResolvedSymbol, Resolver, Substitutions, TypeKey, TypeKind, is_exported,
-    is_predeclared, is_predeclared_type, materialize_type, untyped_default,
+    MAX_TYPE_DEPTH, ResolvedSymbol, Resolver, Substitutions, TypeKind, is_exported, is_predeclared,
+    is_predeclared_type, materialize_type, untyped_default,
 };
 use shared_disk::SharedDiskCache;
 use source::{OpenText, ReferenceQuery, Source as SyntaxSource, node_text};
@@ -128,6 +128,7 @@ pub struct Engine {
     diagnostics_cache: diagnostics::DiagnosticsCache,
     implementation_cache: implementation::ImplementationCache,
     implementation_sources: implementation::InterfaceSources,
+    implementation_worker: implementation::ImplementationWorker,
     workspace_symbol_index: workspace_symbols::WorkspaceSymbolIndex,
     completion_imports: completion::ImportCache,
     #[cfg(test)]
@@ -270,6 +271,7 @@ impl Engine {
             diagnostics_cache: diagnostics::DiagnosticsCache::default(),
             implementation_cache: implementation::ImplementationCache::default(),
             implementation_sources: implementation::InterfaceSources::default(),
+            implementation_worker: implementation::ImplementationWorker::default(),
             workspace_symbol_index: workspace_symbols::WorkspaceSymbolIndex::default(),
             completion_imports: completion::ImportCache::default(),
             #[cfg(test)]

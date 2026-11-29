@@ -58,7 +58,10 @@ const DECLARATION_BYTES: usize = 64 * 1024 * 1024;
 const DECLARATION_ITEM_BYTES: usize = 1024 * 1024;
 const LARGE_DECLARATION_ENTRIES: usize = 12;
 const LARGE_DECLARATION_BYTES: usize = 48 * 1024 * 1024;
-const LARGE_DECLARATION_ITEM_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const LARGE_DECLARATION_ITEM_BYTES: usize = 4 * 1024 * 1024;
+const CAPTURED_LARGE_DECLARATION_ENTRIES: usize = 32;
+const CAPTURED_LARGE_DECLARATION_BYTES: usize = 16 * 1024 * 1024;
+const CAPTURED_LARGE_DECLARATION_ITEM_BYTES: usize = 8 * 1024 * 1024;
 const PACKAGE_NAMES_ENTRIES: usize = 4096;
 const PACKAGE_NAMES_BYTES: usize = 16 * 1024 * 1024;
 const PACKAGE_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -347,6 +350,7 @@ pub(super) struct PreparedDeclarations {
         Option<Arc<super::implementation::interface_probe::InterfaceSpellings>>,
     pub(super) fingerprint: u64,
     pub(super) path: PathBuf,
+    pub(super) produced: bool,
 }
 
 impl PreparedDeclarations {
@@ -363,6 +367,7 @@ impl PreparedDeclarations {
             text: Some(text),
             fingerprint,
             path: path.to_owned(),
+            produced: false,
         }
     }
 
@@ -389,6 +394,7 @@ struct Parsed {
 struct DeclarationCache {
     ordinary: Lru<ContentKey, DeclarationProjection>,
     large: Lru<ContentKey, DeclarationProjection>,
+    captured_large: Lru<PathBuf, (FileReadTicket, Arc<SharedDeclarations>)>,
 }
 
 impl Default for DeclarationCache {
@@ -396,6 +402,10 @@ impl Default for DeclarationCache {
         Self {
             ordinary: Lru::new(DECLARATION_ENTRIES, DECLARATION_BYTES),
             large: Lru::new(LARGE_DECLARATION_ENTRIES, LARGE_DECLARATION_BYTES),
+            captured_large: Lru::new(
+                CAPTURED_LARGE_DECLARATION_ENTRIES,
+                CAPTURED_LARGE_DECLARATION_BYTES,
+            ),
         }
     }
 }
@@ -816,9 +826,21 @@ impl SharedDiskCache {
 
     pub(super) fn cached_read(&self, path: &Path, key: &Path) -> Option<NavigationText> {
         let observation = FileObservation::read(path).ok()?;
+        self.cached_read_observed(key, observation, None)
+    }
+
+    pub(super) fn cached_read_observed(
+        &self,
+        key: &Path,
+        observation: FileObservation,
+        expected_generation: Option<u64>,
+    ) -> Option<NavigationText> {
         let text = {
             let mut files = self.files.lock().unwrap();
             let generation = files.generation;
+            if expected_generation.is_some_and(|expected| generation != expected) {
+                return None;
+            }
             let text = files.cached.get(key)?;
             (text.observation == observation).then(|| text.navigation_text(key, generation))
         }?;
@@ -899,6 +921,44 @@ impl SharedDiskCache {
             .map(|projection| projection.declarations().clone())?;
         trace::lookup(Artifact::Declarations, telemetry::DiskLookup::Hit, None);
         Some(declarations)
+    }
+
+    pub(super) fn captured_large_declarations(
+        &self,
+        ticket: &FileReadTicket,
+    ) -> Option<Arc<SharedDeclarations>> {
+        let declarations = {
+            let mut parsed = self.parsed.lock().unwrap();
+            let (saved, declarations) = parsed.declarations.captured_large.get(&ticket.key)?;
+            saved.same_revision(ticket).then(|| declarations.clone())?
+        };
+        trace::lookup(Artifact::Declarations, telemetry::DiskLookup::Hit, None);
+        Some(declarations)
+    }
+
+    pub(super) fn remember_captured_large_declarations(
+        &self,
+        ticket: &FileReadTicket,
+        declarations: &Arc<SharedDeclarations>,
+    ) {
+        // A snapshot reader can prove the revision before using this projection.
+        // The cache holds no source bytes and cannot supply them on its own.
+        let weight = declarations
+            .cache_weight()
+            .saturating_add(size_of::<(PathBuf, FileReadTicket, Arc<SharedDeclarations>)>())
+            .saturating_add(ticket.key.capacity().saturating_mul(2));
+        if weight <= CAPTURED_LARGE_DECLARATION_ITEM_BYTES {
+            self.parsed
+                .lock()
+                .unwrap()
+                .declarations
+                .captured_large
+                .insert_untracked(
+                    ticket.key.clone(),
+                    (ticket.clone(), declarations.clone()),
+                    weight,
+                );
+        }
     }
 
     pub(super) fn load(
@@ -1884,6 +1944,32 @@ mod tests {
             .set_language(&tree_sitter_go::LANGUAGE.into())
             .unwrap();
         parser
+    }
+
+    #[test]
+    fn captured_large_declaration_cache_has_its_own_projection_budget() {
+        let project = TestProject::new();
+        let text = "package sample\ntype T struct{}\n";
+        let cache = SharedDiskCache::default();
+        for (filename, weight, retained) in [
+            ("accepted.go", 4_935_129, true),
+            ("rejected.go", CAPTURED_LARGE_DECLARATION_ITEM_BYTES, false),
+        ] {
+            let path = project.write(filename, text);
+            let read = cache.read(&path, None, None).unwrap().capture();
+            let ticket = read.read_ticket.as_ref().unwrap();
+            let source = Source::parse(&mut parser(), path, text.to_owned(), None).unwrap();
+            let mut declarations =
+                SharedDeclarations::collect(&IndexedSource::new(source, None), &SHARED_LOAD)
+                    .unwrap();
+            declarations.cache_weight = weight;
+            let declarations = Arc::new(declarations);
+            cache.remember_captured_large_declarations(ticket, &declarations);
+            assert_eq!(
+                cache.captured_large_declarations(ticket).is_some(),
+                retained
+            );
+        }
     }
 
     #[test]

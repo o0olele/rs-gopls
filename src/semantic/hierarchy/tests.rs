@@ -200,6 +200,119 @@ fn fixture_calls_group_utf16_sites_by_declaring_function_and_method() {
     assert!(callees(&mut engine, &leaf).is_empty());
 }
 
+#[test]
+fn incoming_concrete_method_calls_follow_cross_package_interface_contracts() {
+    let project = TestProject::new();
+    let contract = concat!(
+        "package api\n",
+        "type I interface { Run(); Seal() }\n",
+        "func Here(i I) { _ = \"🙂\"; i.Run(); I.Run(i); _ = i.Run }\n",
+        "func Take(f func()) {}\n",
+        "func Values(i I) { Take(i.Run); _ = I.Run }\n",
+    );
+    let concrete = concat!(
+        "package concrete\n",
+        "type T struct{}\n",
+        "func (*T) Run() {}\n",
+        "func (*T) Seal() {}\n",
+        "type Other struct{}\n",
+        "func (Other) Run() {}\n",
+        "func (Other) Seal() {}\n",
+        "func Direct(t *T) { t.Run(); defer (*T).Run(t); _ = t.Run }\n",
+        "func Sibling(g Other) { g.Run() }\n",
+    );
+    let client = concat!(
+        "package client\n",
+        "import \"example.test/sample/api\"\n",
+        "type A interface { api.I }\n",
+        "type B interface { api.I }\n",
+        "type Diamond interface { A; B }\n",
+        "type Handler struct{}\n",
+        "func (Handler) FromDiamond(d Diamond) { d.Run(); (d.Run)() }\n",
+        "func Constraint[T api.I](t T) { _ = \"🙂\"; t.Run(); T.Run(t); _ = T.Run }\n",
+        "type Redeclared interface { api.I; Run() }\n",
+        "func Child(d Redeclared) { d.Run() }\n",
+    );
+    let a = project.write("api/api.go", contract);
+    let b = project.write("concrete/concrete.go", concrete);
+    let c = project.write("client/client.go", client);
+    let listing = [
+        json!({"Dir": a.parent().unwrap(), "ImportPath": "example.test/sample/api", "Name": "api", "GoFiles": ["api.go"]}),
+        json!({"Dir": b.parent().unwrap(), "ImportPath": "example.test/sample/concrete", "Name": "concrete", "GoFiles": ["concrete.go"]}),
+        json!({"Dir": c.parent().unwrap(), "ImportPath": "example.test/sample/client", "Name": "client", "GoFiles": ["client.go"], "Imports": ["example.test/sample/api"]}),
+    ]
+    .map(|package| package.to_string())
+    .join("\n");
+    let workspace =
+        Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, true);
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(engine.workspace_load(), workspace));
+    let item = single(prepare_call_hierarchy(&mut engine, &b, at(concrete, "Run()")).unwrap());
+    assert_eq!(item.name, "(*T).Run");
+
+    let mut caller = |path, text, marker, ranges| {
+        let from = single(prepare_call_hierarchy(&mut engine, path, at(text, marker)).unwrap());
+        CallHierarchyIncomingCall {
+            from,
+            from_ranges: ranges,
+        }
+    };
+    let expected = [
+        caller(
+            &a,
+            contract,
+            "Here(",
+            vec![span(2, 29, 32), span(2, 38, 41)],
+        ),
+        caller(
+            &c,
+            client,
+            "FromDiamond(",
+            vec![span(6, 42, 45), span(6, 52, 55)],
+        ),
+        caller(
+            &c,
+            client,
+            "Constraint[",
+            vec![span(7, 44, 47), span(7, 53, 56)],
+        ),
+        caller(&c, client, "Child(", vec![span(9, 29, 32)]),
+        caller(
+            &b,
+            concrete,
+            "Direct(",
+            vec![span(7, 22, 25), span(7, 40, 43)],
+        ),
+    ];
+    assert_eq!(callers(&mut engine, &item), expected);
+
+    let QueryProgress::Searching(mut stale) = incoming_calls(&mut engine, &item).unwrap() else {
+        panic!("expected an incoming call search");
+    };
+    engine.open(c.clone(), format!("\n{client}"), 1).unwrap();
+    assert!(stale.advance(&mut engine).is_err());
+    let moved = callers(&mut engine, &item);
+    assert_eq!(moved.len(), expected.len());
+    for (updated, previous) in moved.iter().zip(&expected) {
+        assert_eq!(updated.from.name, previous.from.name);
+        let line_delta = u32::from(updated.from.uri == path_uri(&c).unwrap());
+        let shifted: Vec<_> = previous
+            .from_ranges
+            .iter()
+            .map(|range| {
+                span(
+                    range.start.line + line_delta,
+                    range.start.character,
+                    range.end.character,
+                )
+            })
+            .collect();
+        assert_eq!(updated.from_ranges, shifted);
+    }
+    engine.close(&c);
+    assert_eq!(callers(&mut engine, &item), expected);
+}
+
 fn project_names(items: Vec<TypeHierarchyItem>) -> Vec<String> {
     assert!(
         items

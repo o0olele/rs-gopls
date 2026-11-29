@@ -472,6 +472,22 @@ pub(crate) fn lexical_binding_with<'tree>(
     lexical_binding_with_cancellation(reference, name, text, parent_of, None)
 }
 
+pub(crate) fn is_interface_method_name(name: Node<'_>) -> bool {
+    is_interface_method_name_with(name, &|node| node.parent())
+}
+
+fn is_interface_method_name_with<'tree>(
+    name: Node<'tree>,
+    parent_of: &impl Fn(Node<'tree>) -> Option<Node<'tree>>,
+) -> bool {
+    name.kind() == "field_identifier"
+        && parent_of(name).is_some_and(|method| {
+            method.kind() == "method_elem"
+                && method.child_by_field_name("name") == Some(name)
+                && parent_of(method).is_some_and(|interface| interface.kind() == "interface_type")
+        })
+}
+
 fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
     cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
@@ -483,7 +499,8 @@ fn lexical_binding_with_cancellation<'tree>(
     parent_of: &impl Fn(Node<'tree>) -> Option<Node<'tree>>,
     cancelled: Option<&AtomicBool>,
 ) -> Option<Binding<'tree>> {
-    if name == "_" {
+    // Interface method names belong to the interface's member namespace.
+    if name == "_" || is_interface_method_name_with(reference, parent_of) {
         return None;
     }
 
@@ -981,6 +998,38 @@ fn binding<'tree>(
 mod tests {
     use super::VisibleBindingKind::*;
     use super::*;
+
+    #[test]
+    fn interface_method_names_do_not_bind_to_lexical_namesakes() {
+        for text in [
+            "package p\ntype I[M any] interface { M(); Use(M) }\n",
+            "package p\ntype ( M struct{}; I interface { M(); Use(M) } )\n",
+            "package p\nfunc f(M int) { var _ interface { M() }; _ = M }\n",
+        ] {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_go::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(text, None).unwrap();
+            let root = tree.root_node();
+            assert!(!root.has_error(), "{}: {}", text.trim_end(), root.to_sexp());
+            let offset = text.find("M()").unwrap();
+            let method = root
+                .named_descendant_for_byte_range(offset, offset + 1)
+                .unwrap();
+            assert!(is_interface_method_name(method));
+            assert!(lexical_binding(method, "M", text).is_none());
+            assert!(reference_binding(method, text).is_none());
+
+            let offset = text.rfind('M').unwrap();
+            let use_node = root
+                .named_descendant_for_byte_range(offset, offset + 1)
+                .unwrap();
+            assert!(!is_interface_method_name(use_node));
+            let binding = reference_binding(use_node, text).unwrap();
+            assert_eq!(binding.start_byte(), text.find('M').unwrap());
+        }
+    }
 
     #[test]
     fn case_scope_short_declarations_reuse_the_guard_or_receive_variable() {

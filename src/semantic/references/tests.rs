@@ -62,6 +62,516 @@ fn span(line: u32, start: u32, end: u32) -> Range {
 }
 
 #[test]
+fn concrete_method_references_retry_unreadable_contract_candidates_on_the_next_query() {
+    let project = TestProject::new();
+    let api = "package api\ntype I interface { Run() }\nfunc Use(i I) { i.Run() }\n";
+    let implementation =
+        "package impls\ntype T struct{}\nfunc (T) Run() {}\nfunc Direct(t T) { t.Run() }\n";
+    let restored =
+        "package other\ntype Recovered interface { Run() }\nfunc Later(i Recovered) { i.Run() }\n";
+    let contract = project.write("api/contract.go", api);
+    let receiver = project.write("impls/receiver.go", implementation);
+    let unreadable = project.write("impls/a_unreadable.go", "package impls\n");
+    std::fs::write(&unreadable, b"package impls\n\xff").unwrap();
+    let unrelated = project.write("other/unreadable.go", "package other\n");
+    std::fs::write(&unrelated, b"package other\n\xff").unwrap();
+    let listing = [
+        json!({"Dir": contract.parent().unwrap(), "ImportPath": "example.test/sample/api", "Name": "api", "GoFiles": ["contract.go"]}),
+        json!({"Dir": receiver.parent().unwrap(), "ImportPath": "example.test/sample/impls", "Name": "impls", "GoFiles": ["a_unreadable.go", "receiver.go"]}),
+        json!({"Dir": unrelated.parent().unwrap(), "ImportPath": "example.test/sample/other", "Name": "other", "GoFiles": ["unreadable.go"]}),
+    ].map(|package| package.to_string()).join("\n");
+    let workspace =
+        Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, true);
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(engine.workspace_load(), workspace));
+    let declaration = occurrence(&receiver, implementation, "(T) Run", "Run");
+    assert_locations(
+        references(&mut engine, &receiver, declaration.1.start, true),
+        vec![
+            declaration.clone(),
+            occurrence(&receiver, implementation, "t.Run()", "Run"),
+            occurrence(&contract, api, "i.Run()", "Run"),
+        ],
+    );
+    project.write("other/unreadable.go", restored);
+    assert_locations(
+        references(&mut engine, &receiver, declaration.1.start, true),
+        vec![
+            declaration,
+            occurrence(&receiver, implementation, "t.Run()", "Run"),
+            occurrence(&contract, api, "i.Run()", "Run"),
+            occurrence(&unrelated, restored, "i.Run()", "Run"),
+        ],
+    );
+}
+
+const CONTRACT_MODULE: &str = "example.test/sample";
+
+fn contract_engine(project: &TestProject, packages: &[(&str, &Path, &[&str])]) -> Engine {
+    let listing = packages
+        .iter()
+        .map(|(name, path, imports)| {
+            let imports: Vec<_> = imports
+                .iter()
+                .map(|package| format!("{CONTRACT_MODULE}/{package}"))
+                .collect();
+            json!({
+                "Dir": path.parent().unwrap(),
+                "ImportPath": format!("{CONTRACT_MODULE}/{name}"),
+                "Name": name,
+                "GoFiles": [path.file_name().unwrap().to_str().unwrap()],
+                "Imports": imports,
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let workspace =
+        Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, true);
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(engine.workspace_load(), workspace));
+    engine
+}
+
+fn occurrence(path: &Path, text: &str, around: &str, spelling: &str) -> (PathBuf, Range) {
+    let offset = text.find(around).unwrap() + around.find(spelling).unwrap();
+    let prefix = &text[..offset];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
+    let column = prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+    (
+        path.to_owned(),
+        span(
+            line,
+            column,
+            column + spelling.encode_utf16().count() as u32,
+        ),
+    )
+}
+
+fn assert_locations(actual: Vec<(PathBuf, Range)>, mut expected: Vec<(PathBuf, Range)>) {
+    let mut actual = actual;
+    let key = |(path, range): &(PathBuf, Range)| (path_key(path), range.start, range.end);
+    actual.sort_by_cached_key(key);
+    expected.sort_by_cached_key(key);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn concrete_methods_expand_cross_package_interface_contract_usages() {
+    let project = TestProject::new();
+    let api = concat!(
+        "package api\n",
+        "type I interface { Run(int); Seal() }\n",
+        "type Wrong interface { Run(string) }\n",
+        "type Partial interface { Run(int); Missing() }\n",
+        "type Private interface { Run(int); hidden() }\n",
+        "func Here(i I) { _ = \"🙂\"; i.Run(1); _ = i.Run; _ = I.Run }\n",
+        "func Generic[T I](t T) { t.Run(2); T.Run(t, 3) }\n",
+        "func WrongUses(w Wrong, p Partial, s Private) { w.Run(\"\"); p.Run(4); s.Run(5); s.hidden() }\n",
+    );
+    let concrete = concat!(
+        "package concrete\n",
+        "type Pointer struct{}\n",
+        "func (*Pointer) Run(int) {}\n",
+        "func (*Pointer) Seal() {}\n",
+        "func (*Pointer) hidden() {}\n",
+        "type Value struct{}\n",
+        "func (Value) Run(int) {}\n",
+        "func (Value) Seal() {}\n",
+        "type LocalPrivate interface { hidden() }\n",
+        "func Direct(p *Pointer, v Value) { p.Run(11); v.Run(12); p.hidden() }\n",
+        "func LocalUse(i LocalPrivate) { i.hidden() }\n",
+    );
+    let consumer = concat!(
+        "package consumer\n",
+        "import \"example.test/sample/api\"\n",
+        "func Here(i api.I) { _ = \"🙂\"; i.Run(16) }\n",
+    );
+    let sub = concat!(
+        "package sub\n",
+        "import \"example.test/sample/api\"\n",
+        "type Child interface { api.I }\n",
+        "type Left interface { api.I }\n",
+        "type Right interface { api.I }\n",
+        "type Diamond interface { Left; Right }\n",
+        "type Redeclared interface { Child; Run(int) }\n",
+        "func Here(i Child, d Diamond, r Redeclared) { i.Run(21); d.Run(22); r.Run(23) }\n",
+    );
+    let downstream = concat!(
+        "package downstream\n",
+        "import \"example.test/sample/sub\"\n",
+        "func Here(i sub.Child, r sub.Redeclared) { i.Run(31); r.Run(32) }\n",
+    );
+    let a = project.write("a/api.go", api);
+    let b = project.write("b/concrete.go", concrete);
+    let c = project.write("c/consumer.go", consumer);
+    let d = project.write("d/sub.go", sub);
+    let e = project.write("e/downstream.go", downstream);
+    let mut engine = contract_engine(
+        &project,
+        &[
+            ("api", &a, &[]),
+            ("concrete", &b, &[]),
+            ("consumer", &c, &["api"]),
+            ("sub", &d, &["api"]),
+            ("downstream", &e, &["sub"]),
+        ],
+    );
+
+    let direct_interface_uses = vec![
+        occurrence(&a, api, "i.Run(1)", "Run"),
+        occurrence(&a, api, "i.Run;", "Run"),
+        occurrence(&a, api, "I.Run }", "Run"),
+        occurrence(&a, api, "t.Run(2)", "Run"),
+        occurrence(&a, api, "T.Run(t, 3)", "Run"),
+        occurrence(&c, consumer, "i.Run(16)", "Run"),
+        occurrence(&d, sub, "i.Run(21)", "Run"),
+        occurrence(&d, sub, "d.Run(22)", "Run"),
+        occurrence(&e, downstream, "i.Run(31)", "Run"),
+    ];
+    let redeclared_uses = [
+        occurrence(&d, sub, "r.Run(23)", "Run"),
+        occurrence(&e, downstream, "r.Run(32)", "Run"),
+    ];
+    for (receiver, usage) in [
+        ("(*Pointer) Run", "p.Run(11)"),
+        ("(Value) Run", "v.Run(12)"),
+    ] {
+        let primary = occurrence(&b, concrete, receiver, "Run");
+        let direct = occurrence(&b, concrete, usage, "Run");
+        let mut expected = direct_interface_uses.clone();
+        expected.extend(redeclared_uses.clone());
+        expected.push(direct.clone());
+        assert_locations(
+            references(&mut engine, &b, primary.1.start, false),
+            expected.clone(),
+        );
+        expected.push(primary);
+        assert_locations(references(&mut engine, &b, direct.1.start, true), expected);
+    }
+
+    let interface = occurrence(&a, api, "type I interface { Run(int)", "Run");
+    assert_locations(
+        references(&mut engine, &a, interface.1.start, false),
+        direct_interface_uses.clone(),
+    );
+    let mut with_declaration = direct_interface_uses;
+    with_declaration.push(interface.clone());
+    assert_locations(
+        references(&mut engine, &a, interface.1.start, true),
+        with_declaration,
+    );
+    assert_locations(
+        references(
+            &mut engine,
+            &b,
+            occurrence(&b, concrete, "(*Pointer) hidden", "hidden")
+                .1
+                .start,
+            false,
+        ),
+        vec![
+            occurrence(&b, concrete, "p.hidden()", "hidden"),
+            occurrence(&b, concrete, "i.hidden()", "hidden"),
+        ],
+    );
+}
+
+#[test]
+fn concrete_interface_contracts_stay_in_the_originating_build_group() {
+    let project = TestProject::new();
+    let roots = ["first", "second"].map(|folder| project.root.join(folder));
+    let api = "package api\ntype I interface { Run() }\nfunc Here(i I) { i.Run() }\n";
+    let caller =
+        "package caller\nimport \"example.test/same/api\"\nfunc Here(i api.I) { i.Run() }\n";
+    let [(first_api, first_caller), (second_api, _)] = ["first", "second"].map(|folder| {
+        project.write(
+            &format!("{folder}/go.mod"),
+            "module example.test/same\n\ngo 1.22\n",
+        );
+        (
+            project.write(&format!("{folder}/api/api.go"), api),
+            project.write(&format!("{folder}/caller/caller.go"), caller),
+        )
+    });
+    let concrete = "package concrete\ntype T struct{}\nfunc (T) Run() {}\n";
+    let target = project.write("first/concrete/concrete.go", concrete);
+    let workspace = Workspace::load_roots(&roots, true).unwrap();
+    assert_ne!(
+        workspace.group_for_path(&first_api),
+        workspace.group_for_path(&second_api)
+    );
+    let mut engine = Engine::with_roots(roots.to_vec());
+    assert!(engine.install_workspace(engine.workspace_load(), workspace));
+    let primary = occurrence(&target, concrete, "(T) Run()", "Run");
+    assert_locations(
+        references(&mut engine, &target, primary.1.start, false),
+        vec![
+            occurrence(&first_api, api, "i.Run()", "Run"),
+            occurrence(&first_caller, caller, "i.Run()", "Run"),
+        ],
+    );
+}
+
+#[test]
+fn interface_contract_references_drop_stale_work_and_follow_overlay_revisions() {
+    let project = TestProject::new();
+    let api = "package api\ntype I interface { Run(); Seal() }\nfunc Here(i I) { i.Run() }\n";
+    let concrete =
+        "package concrete\ntype T struct{}\nfunc (T) Run() {}\nfunc Here(t T) { t.Run() }\n";
+    let consumer =
+        "package consumer\nimport \"example.test/sample/api\"\nfunc Use(i api.I) { i.Run() }\n";
+    let a = project.write("a/api.go", api);
+    let b = project.write("b/concrete.go", concrete);
+    let c = project.write("c/consumer.go", consumer);
+    let mut engine = contract_engine(
+        &project,
+        &[
+            ("api", &a, &[]),
+            ("concrete", &b, &[]),
+            ("consumer", &c, &["api"]),
+        ],
+    );
+    let primary = occurrence(&b, concrete, "(T) Run()", "Run");
+    let QueryProgress::Searching(mut stale) =
+        engine.references(&b, primary.1.start, false).unwrap()
+    else {
+        panic!("expected an interface contract search");
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stale.contracts.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "contract discovery was never queued"
+        );
+        if stale.ready(&engine) {
+            assert!(!stale.advance(&mut engine).unwrap());
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(!stale.advance(&mut engine).unwrap());
+
+    let b_overlay = format!("// move concrete method and usage\n{concrete}func (*T) Seal() {{}}\n");
+    engine.open(b.clone(), b_overlay.clone(), 1).unwrap();
+    assert!(stale.ready(&engine));
+    assert!(stale.advance(&mut engine).is_err());
+    drop(stale);
+
+    let shifted = occurrence(&b, &b_overlay, "(T) Run()", "Run");
+    let direct = occurrence(&b, &b_overlay, "t.Run()", "Run");
+    let a_call = occurrence(&a, api, "i.Run()", "Run");
+    let c_call = occurrence(&c, consumer, "i.Run()", "Run");
+    assert_locations(
+        references(&mut engine, &b, shifted.1.start, true),
+        vec![
+            shifted.clone(),
+            direct.clone(),
+            a_call.clone(),
+            c_call.clone(),
+        ],
+    );
+
+    engine.open(a.clone(), api.into(), 1).unwrap();
+    let a_overlay = format!(
+        "// move the interface declaration and use\n{}",
+        api.replace("Seal()", "Seal(); Finish()")
+    );
+    replace(&mut engine, &a, &a_overlay, 2);
+    assert_eq!(
+        references(&mut engine, &b, shifted.1.start, false),
+        [direct.clone()]
+    );
+    let b_edited = format!("{b_overlay}func (*T) Finish() {{}}\n");
+    replace(&mut engine, &b, &b_edited, 2);
+    assert_locations(
+        references(&mut engine, &b, shifted.1.start, false),
+        vec![
+            direct.clone(),
+            occurrence(&a, &a_overlay, "i.Run()", "Run"),
+            c_call.clone(),
+        ],
+    );
+
+    replace(&mut engine, &b, &b_overlay, 3);
+    assert_eq!(
+        references(&mut engine, &b, shifted.1.start, false),
+        [direct.clone()]
+    );
+    engine.close(&a);
+    assert_locations(
+        references(&mut engine, &b, shifted.1.start, false),
+        vec![direct, a_call, c_call],
+    );
+    engine.close(&b);
+    assert_eq!(
+        references(&mut engine, &b, primary.1.start, false),
+        [occurrence(&b, concrete, "t.Run()", "Run")],
+    );
+}
+
+#[test]
+fn cancelling_blocked_contract_discovery_releases_the_search_and_allows_retry() {
+    let project = TestProject::new();
+    let api = "package api\ntype I interface { Run() }\nfunc Here(i I) { i.Run() }\n";
+    let concrete =
+        "package concrete\ntype T struct{}\nfunc (T) Run() {}\nfunc Here(t T) { t.Run() }\n";
+    let a = project.write("a/api.go", api);
+    let b = project.write("b/concrete.go", concrete);
+    let mut engine = contract_engine(&project, &[("api", &a, &[]), ("concrete", &b, &[])]);
+    let origin = occurrence(&b, concrete, "(T) Run()", "Run").1.start;
+    let cache = engine.state.shared_disk.clone();
+    let api_key = path_key(&a);
+    let (started, blocked) = crossbeam_channel::bounded(1);
+    let (release, released) = crossbeam_channel::bounded(1);
+    let first = AtomicBool::new(true);
+    cache.set_hook(Some(Arc::new(move |path, event| {
+        if path == api_key && event == CacheEvent::DeclarationBuild && first.swap(false, Relaxed) {
+            let _ = started.send(());
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        }
+    })));
+    let QueryProgress::Searching(mut search) = engine.references(&b, origin, false).unwrap() else {
+        panic!("expected a workspace reference search");
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while blocked.try_recv().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "contract discovery never reached the interface"
+        );
+        if search.ready(&engine) {
+            assert!(!search.advance(&mut engine).unwrap());
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(search.contracts.is_some());
+    search.discard(lsp_server::ErrorCode::RequestCanceled);
+    assert!(search.contracts.is_none());
+    assert!(search.work.is_none());
+    drop(search);
+    cache.set_hook(None);
+    release.send(()).unwrap();
+
+    assert_locations(
+        references(&mut engine, &b, origin, false),
+        vec![
+            occurrence(&a, api, "i.Run()", "Run"),
+            occurrence(&b, concrete, "t.Run()", "Run"),
+        ],
+    );
+}
+
+#[test]
+fn interface_method_references_exclude_same_named_lexical_bindings() {
+    let project = TestProject::new();
+    let text = concat!(
+        "package sample\n",
+        "type Generic[M any] interface { M() }\n",
+        "type ( M struct{}; Grouped interface { M() } )\n",
+        "func local(M int) {\n",
+        "    var _ interface { M() }\n",
+        "    n := M\n",
+        "    M, z := n, 2\n",
+        "    _, _ = M, z\n",
+        "}\n",
+        "func generic(x Generic[int]) { x.M() }\n",
+        "func grouped(x Grouped) { x.M() }\n",
+        "var _ M\n",
+    );
+    let file = project.write("sample.go", text);
+    let mut engine = engine(&project, &["sample.go"]);
+    let at = |line, suffix| {
+        let line_text = text.lines().nth(line as usize).unwrap();
+        let start = line_text.find(suffix).unwrap() as u32;
+        (file.clone(), span(line, start, start + 1))
+    };
+    for (declaration, use_site) in [
+        (at(1, "M()"), Some(at(9, "M()"))),
+        (at(2, "M()"), Some(at(10, "M()"))),
+        (at(4, "M()"), None),
+    ] {
+        let position = declaration.1.start;
+        assert_eq!(
+            references(&mut engine, &file, position, true),
+            std::iter::once(declaration)
+                .chain(use_site.clone())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            references(&mut engine, &file, position, false),
+            use_site.into_iter().collect::<Vec<_>>(),
+        );
+    }
+    let parameter = at(1, "M any");
+    assert_eq!(
+        references(&mut engine, &file, parameter.1.start, true),
+        [parameter]
+    );
+    let group_type = at(2, "M struct");
+    assert_eq!(
+        references(&mut engine, &file, group_type.1.start, true),
+        [group_type, at(11, "M")]
+    );
+    let local = at(3, "M int");
+    assert_eq!(
+        references(&mut engine, &file, local.1.start, true),
+        [local, at(5, "M"), at(6, "M,"), at(7, "M,")],
+    );
+}
+
+#[test]
+fn reference_workers_share_ordered_positive_and_negative_package_lookups() {
+    let project = TestProject::new();
+    let files: Vec<_> = (0..20).map(|index| format!("use{index:02}.go")).collect();
+    let mut direct_uses = Vec::new();
+    let mut all_uses = Vec::new();
+    for (index, name) in files.iter().enumerate() {
+        let body = format!("func Use{index:02}() {{ Widget{{}}.Needle(); Missing{{}}.Needle() }}");
+        let path = project.write(name, &format!("package sample\n{body}\n"));
+        for (reference, (column, spelling)) in body.match_indices("Needle").enumerate() {
+            let range = span(1, column as u32, (column + spelling.len()) as u32);
+            if reference == 0 {
+                direct_uses.push((path.clone(), range));
+            }
+            all_uses.push((path.clone(), range));
+        }
+    }
+    let aliases = project.write("zz_alias.go", "package sample\n");
+    let target = project.write(
+        "zz_target.go",
+        "package sample\ntype Widget struct{}\nfunc (Widget) Needle() {}\n",
+    );
+    let names: Vec<_> = files
+        .iter()
+        .map(String::as_str)
+        .chain(["zz_alias.go", "zz_target.go"])
+        .collect();
+    let mut engine = engine(&project, &names);
+    let position = Position::new(2, 15);
+    let QueryProgress::Searching(search) = engine.references(&target, position, false).unwrap()
+    else {
+        panic!("expected a non-local method reference search");
+    };
+    let probe = NavigationProbe::default();
+    assert_eq!(finish(search, &mut engine, Some(&probe)), direct_uses);
+    let counts = probe.into_counts();
+    assert!(counts.reference_package_lookup_hits >= files.len() - 1);
+    assert!(
+        counts.reference_package_file_visits <= names.len() * 5,
+        "{} package file visits for {} files",
+        counts.reference_package_file_visits,
+        names.len()
+    );
+
+    engine
+        .open(aliases, "package sample\ntype Missing = Widget\n".into(), 1)
+        .unwrap();
+    assert_eq!(references(&mut engine, &target, position, false), all_uses);
+}
+
+#[test]
 fn diagnostic_and_reference_workers_share_reads_and_declarations() {
     for large in [false, true] {
         let project = TestProject::new();

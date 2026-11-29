@@ -12,7 +12,7 @@ use lsp_types::Range;
 use super::diagnostics::DiagnosticPackageNames;
 use super::shared_disk::SharedDeclarations;
 use super::source::check_cancelled;
-use crate::symbols::SymbolKind;
+use crate::symbols::{FileSymbols, SymbolKind};
 use crate::workspace::{Package, Workspace};
 
 pub(super) struct PackageDeclFile {
@@ -159,7 +159,7 @@ impl FileOrdinals {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(super) enum PackageLookup<Name> {
     Symbol(Name, Option<Name>),
     Type(Name),
@@ -168,6 +168,15 @@ pub(super) enum PackageLookup<Name> {
 }
 
 impl PackageLookup<&str> {
+    pub(super) fn spelling(&self) -> &str {
+        match self {
+            Self::Symbol(name, _)
+            | Self::Type(name)
+            | Self::TypeLocation(name)
+            | Self::Receiver(name) => name,
+        }
+    }
+
     pub(super) fn into_owned(self) -> PackageLookup<String> {
         match self {
             Self::Symbol(name, receiver) => {
@@ -205,59 +214,77 @@ pub(super) struct ReceiverCandidates {
 }
 
 impl PackageDeclIndex {
+    pub(super) fn captured(file_count: usize) -> Self {
+        Self {
+            files: Vec::with_capacity(file_count),
+            declarations: FileCandidates::new(),
+            types: FileCandidates::new(),
+            type_sites: Some(HashMap::new()),
+            members: HashMap::new(),
+            diagnostics: DiagnosticPackageNames {
+                incomplete: true,
+                ..Default::default()
+            },
+        }
+    }
+
     pub(super) fn collect(
         files: &[PackageDeclFile],
         package_name: &str,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
-        let mut declarations = FileCandidates::new();
-        let mut types = FileCandidates::new();
-        let mut type_sites = HashMap::new();
-        let mut members = HashMap::<String, ReceiverCandidates>::new();
-        let mut paths = Vec::with_capacity(files.len());
-        for (ordinal, file) in files.iter().enumerate() {
+        let mut index = Self::captured(files.len());
+        for file in files {
+            index.push_file(
+                file.path.clone(),
+                &file.declarations.index.symbols,
+                cancelled,
+            )?;
+        }
+        index.diagnostics = DiagnosticPackageNames::collect(files, package_name, cancelled)?;
+        Ok(index)
+    }
+
+    pub(super) fn push_file(
+        &mut self,
+        path: PathBuf,
+        symbols: &FileSymbols,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        check_cancelled(cancelled)?;
+        let ordinal = u32::try_from(self.files.len())?;
+        self.files.push(path);
+        for (name, symbol) in symbols.declarations() {
             check_cancelled(cancelled)?;
-            let ordinal = u32::try_from(ordinal)?;
-            paths.push(file.path.clone());
-            let symbols = &file.declarations.index.symbols;
-            for (name, symbol) in symbols.declarations() {
-                check_cancelled(cancelled)?;
-                match declarations.entry(name.into()) {
-                    Entry::Occupied(mut entry) => {
-                        entry.get_mut().push(ordinal);
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(FileOrdinals::One(ordinal));
-                        if matches!(symbol.kind, SymbolKind::Type)
-                            && symbols.type_details(name).is_some()
-                        {
-                            type_sites.insert(name.to_owned(), symbol.range);
-                        }
-                    }
+            match self.declarations.entry(name.into()) {
+                Entry::Occupied(mut entry) => {
+                    entry.get_mut().push(ordinal);
                 }
-            }
-            for (name, _) in symbols.type_declarations() {
-                check_cancelled(cancelled)?;
-                add_candidate(&mut types, name, ordinal);
-            }
-            for (owner, group) in symbols.member_groups() {
-                check_cancelled(cancelled)?;
-                let receiver = members.entry(owner.to_owned()).or_default();
-                receiver.files.push(ordinal);
-                for name in group.keys() {
-                    check_cancelled(cancelled)?;
-                    add_candidate(&mut receiver.names, name, ordinal);
+                Entry::Vacant(entry) => {
+                    entry.insert(FileOrdinals::One(ordinal));
+                    if matches!(symbol.kind, SymbolKind::Type)
+                        && symbols.type_details(name).is_some()
+                        && let Some(sites) = &mut self.type_sites
+                    {
+                        sites.insert(name.to_owned(), symbol.range);
+                    }
                 }
             }
         }
-        Ok(Self {
-            files: paths,
-            declarations,
-            types,
-            type_sites: Some(type_sites),
-            members,
-            diagnostics: DiagnosticPackageNames::collect(files, package_name, cancelled)?,
-        })
+        for (name, _) in symbols.type_declarations() {
+            check_cancelled(cancelled)?;
+            add_candidate(&mut self.types, name, ordinal);
+        }
+        for (owner, group) in symbols.member_groups() {
+            check_cancelled(cancelled)?;
+            let receiver = self.members.entry(owner.to_owned()).or_default();
+            receiver.files.push(ordinal);
+            for name in group.keys() {
+                check_cancelled(cancelled)?;
+                add_candidate(&mut receiver.names, name, ordinal);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn candidates(&self, lookup: PackageLookup<impl AsRef<str>>) -> &[u32] {

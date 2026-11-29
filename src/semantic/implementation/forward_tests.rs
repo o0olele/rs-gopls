@@ -23,10 +23,11 @@ fn install(engine: &mut Engine, project: &TestProject, packages: &[Value]) {
 }
 
 fn query(engine: &mut Engine, file: &Path, line: u32) -> Vec<Location> {
-    let locations = match engine
-        .implementations(file, Position::new(line, 6))
-        .unwrap()
-    {
+    query_at(engine, file, Position::new(line, 6))
+}
+
+fn query_at(engine: &mut Engine, file: &Path, position: Position) -> Vec<Location> {
+    let locations = match engine.implementations(file, position).unwrap() {
         QueryProgress::Ready(found) => found,
         QueryProgress::Searching(mut search) => {
             while !search.advance(engine).unwrap() {}
@@ -53,6 +54,412 @@ fn decl(path: &Path, line: u32, name: &str) -> Location {
 fn sorted(mut locations: Vec<Location>) -> Vec<Location> {
     locations.sort_by_cached_key(|(path, range)| (path_key(path), range.start, range.end));
     locations
+}
+
+fn token(path: &Path, text: &str, line: u32, name: &str, suffix: &str) -> Location {
+    let source = text.lines().nth(line as usize).unwrap();
+    let offset = source.find(&format!("{name}{suffix}")).unwrap();
+    let start = source[..offset].encode_utf16().count() as u32;
+    (
+        path_key(path),
+        Range::new(
+            Position::new(line, start),
+            Position::new(line, start + name.encode_utf16().count() as u32),
+        ),
+    )
+}
+
+#[test]
+fn local_named_interfaces_keep_their_declaration_identity() {
+    let project = TestProject::new();
+    let text = concat!(
+        "package sample\n",
+        "type I interface { M(string) }\n",
+        "func f() { type I interface { M(int) }; var _ I }\n",
+        "func g() { type J = interface { M(bool) }; var _ J }\n",
+        "type Integer struct{}\n",
+        "func (Integer) M(int) {}\n",
+        "type Text struct{}\n",
+        "func (Text) M(string) {}\n",
+        "type Truth struct{}\n",
+        "func (Truth) M(bool) {}\n",
+    );
+    let file = project.write("sample.go", text);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        &project,
+        &[package(
+            &project.root,
+            "sample",
+            "sample",
+            &["sample.go"],
+            &[],
+        )],
+    );
+
+    for (origin, implementation) in [(1, 7), (2, 5), (3, 9)] {
+        assert_eq!(
+            query_at(
+                &mut engine,
+                &file,
+                token(&file, text, origin, "M", "(").1.start
+            ),
+            [token(&file, text, implementation, "M", "(")],
+        );
+    }
+    assert_eq!(
+        query_at(
+            &mut engine,
+            &file,
+            token(&file, text, 2, "I", " interface").1.start
+        ),
+        [decl(&file, 4, "Integer")],
+    );
+}
+
+#[test]
+fn anonymous_interfaces_use_lexical_type_parameters_and_bounds() {
+    let project = TestProject::new();
+    let text = concat!(
+        "package sample\n",
+        "type T bool\n",
+        "func open[T any](x interface { Pair(T, T) }) {}\n",
+        "func bounded[T ~int](x interface { Pair(T, T) }) {}\n",
+        "type Integer struct{}\n",
+        "func (Integer) Pair(int, int) {}\n",
+        "type String struct{}\n",
+        "func (String) Pair(string, string) {}\n",
+        "type Mixed struct{}\n",
+        "func (Mixed) Pair(int, string) {}\n",
+        "type Unrelated struct{}\n",
+        "func (Unrelated) Pair(T, int) {}\n",
+        "type Generic[X ~int] struct{}\n",
+        "func (Generic[X]) Pair(X, X) {}\n",
+    );
+    let file = project.write("sample.go", text);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        &project,
+        &[package(
+            &project.root,
+            "sample",
+            "sample",
+            &["sample.go"],
+            &[],
+        )],
+    );
+
+    for (origin, lines) in [(2, &[5, 7, 13][..]), (3, &[5, 13][..])] {
+        assert_eq!(
+            sorted(query_at(
+                &mut engine,
+                &file,
+                token(&file, text, origin, "Pair", "(").1.start
+            )),
+            lines
+                .iter()
+                .map(|line| token(&file, text, *line, "Pair", "("))
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
+fn expands_nested_anonymous_embeddings_for_method_sets_and_signatures() {
+    let project = TestProject::new();
+    let text = concat!(
+        "package sample\n",
+        "type Combined interface { interface { interface { M() } }; N() }\n",
+        "type Both struct{}\n",
+        "func (Both) M() {}\n",
+        "func (Both) N() {}\n",
+        "type OnlyN struct{}\n",
+        "func (OnlyN) N() {}\n",
+        "type WrongM struct{}\n",
+        "func (WrongM) M(int) {}\n",
+        "func (WrongM) N() {}\n",
+        "type Visitor interface { Visit(interface { interface { M() } }) }\n",
+        "type Exact struct{}\n",
+        "func (Exact) Visit(interface { M() }) {}\n",
+        "type Wrong struct{}\n",
+        "func (Wrong) Visit(interface { N() }) {}\n",
+        "type OnlyM struct{}\n",
+        "func (OnlyM) M() {}\n",
+    );
+    let file = project.write("sample.go", text);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        &project,
+        &[package(
+            &project.root,
+            "sample",
+            "sample",
+            &["sample.go"],
+            &[],
+        )],
+    );
+
+    assert_eq!(query(&mut engine, &file, 1), [decl(&file, 2, "Both")]);
+    for (line, name, implementation) in [(1, "M", 3), (1, "N", 4), (10, "Visit", 12)] {
+        assert_eq!(
+            query_at(
+                &mut engine,
+                &file,
+                token(&file, text, line, name, "(").1.start
+            ),
+            [token(&file, text, implementation, name, "(")],
+        );
+    }
+    // The interface in Visit's parameter is a type in the signature, not an
+    // embedded interface of Visitor itself.
+    let parameter = token(&file, text, 10, "M", "(").1.start;
+    assert!(query_at(&mut engine, &file, parameter).contains(&token(&file, text, 16, "M", "(")));
+}
+
+#[test]
+fn local_interface_embeddings_and_aliases_bind_at_the_declaration() {
+    let project = TestProject::new();
+    let text = concat!(
+        "package sample\n",
+        "type Extra interface { Wrong() }\n",
+        "type Existing interface { PackageOnly() }\n",
+        "func f() {\n",
+        "    type Extra interface { Need() }\n",
+        "    type Existing interface { interface { Extra }; Run() }\n",
+        "    { type Extra interface { Wrong() }; type C = Existing; var _ C }\n",
+        "}\n",
+        "func g() { type D = Existing; var _ D }\n",
+        "type Good struct{}\n",
+        "func (Good) Need() {}\n",
+        "func (Good) Run() {}\n",
+        "type Wrong struct{}\n",
+        "func (Wrong) Wrong() {}\n",
+        "func (Wrong) Run() {}\n",
+        "type Package struct{}\n",
+        "func (Package) PackageOnly() {}\n",
+    );
+    let file = project.write("sample.go", text);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        &project,
+        &[package(
+            &project.root,
+            "sample",
+            "sample",
+            &["sample.go"],
+            &[],
+        )],
+    );
+
+    assert_eq!(
+        query_at(
+            &mut engine,
+            &file,
+            token(&file, text, 5, "Run", "(").1.start
+        ),
+        [token(&file, text, 11, "Run", "(")],
+    );
+    assert_eq!(
+        query_at(&mut engine, &file, token(&file, text, 6, "C", " =").1.start),
+        [decl(&file, 9, "Good")],
+    );
+    assert_eq!(
+        query_at(&mut engine, &file, token(&file, text, 8, "D", " =").1.start),
+        [decl(&file, 2, "Existing"), decl(&file, 15, "Package")],
+    );
+}
+
+#[test]
+fn local_interface_signatures_resolve_aliases_at_their_declarations() {
+    let project = TestProject::new();
+    let text = concat!(
+        "package sample\n",
+        "type Arg string\n",
+        "func local() {\n",
+        "    type Arg = int\n",
+        "    type I interface { Run(Arg) }\n",
+        "    type Compound = map[string]*Arg\n",
+        "    { type Arg = string; type J interface { Convert(Compound) []Arg }; var _ J }\n",
+        "    var _ I\n",
+        "}\n",
+        "func nominal() { type Arg int; type I interface { Run(Arg) }; var _ I }\n",
+        "type Good struct{}\n",
+        "func (Good) Run(int) {}\n",
+        "func (Good) Convert(map[string]*int) []string { return nil }\n",
+        "type Wrong struct{}\n",
+        "func (Wrong) Run(Arg) {}\n",
+        "func (Wrong) Convert(map[string]*string) []string { return nil }\n",
+    );
+    let file = project.write("sample.go", text);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        &project,
+        &[package(
+            &project.root,
+            "sample",
+            "sample",
+            &["sample.go"],
+            &[],
+        )],
+    );
+
+    for (origin, name, implementation) in [(4, "Run", 11), (6, "Convert", 12)] {
+        assert_eq!(
+            query_at(
+                &mut engine,
+                &file,
+                token(&file, text, origin, name, "(").1.start
+            ),
+            [token(&file, text, implementation, name, "(")],
+        );
+    }
+    assert!(
+        query_at(
+            &mut engine,
+            &file,
+            token(&file, text, 9, "Run", "(").1.start
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn anonymous_interface_uses_renamed_receiver_parameters_and_their_bounds() {
+    let project = TestProject::new();
+    project.write("number/integer.go", "package number\ntype Int int\n");
+    project.write(
+        "box.go",
+        "package sample\nimport bounds \"number\"\ntype Box[P bounds.Int] struct{}\n",
+    );
+    let text = concat!(
+        "package sample\n",
+        "import value \"number\"\n",
+        "type T string\n",
+        "func (*Box[T]) use(x interface { Run(T) }) {}\n",
+        "type Good struct{}\n",
+        "func (Good) Run(value.Int) {}\n",
+        "type Wrong struct{}\n",
+        "func (Wrong) Run(T) {}\n",
+        "type Unrelated struct{}\n",
+        "func (Unrelated) Run(int) {}\n",
+    );
+    let file = project.write("sample.go", text);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        &project,
+        &[
+            package(
+                &project.root,
+                "sample",
+                "sample",
+                &["box.go", "sample.go"],
+                &["number"],
+            ),
+            package(
+                &project.root.join("number"),
+                "number",
+                "number",
+                &["integer.go"],
+                &[],
+            ),
+        ],
+    );
+    assert_eq!(
+        query_at(
+            &mut engine,
+            &file,
+            token(&file, text, 3, "Run", "(").1.start
+        ),
+        [token(&file, text, 5, "Run", "(")],
+    );
+}
+
+#[test]
+fn interface_method_right_edge_returns_the_same_deduplicated_implementations() {
+    let project = TestProject::new();
+    let api = project.write(
+        "api/api.go",
+        "package api\n/* 😀 */ type Closer interface { Close() }\n",
+    );
+    let receivers = project.write(
+        "recv/recv.go",
+        concat!(
+            "package recv\n",
+            "type Base struct{}\n",
+            "func (Base) Close() {}\n",
+            "type Alias = Base\n",
+            "type Promoted struct { Base }\n",
+            "type Pointer struct{}\n",
+            "func (*Pointer) Close() {}\n",
+            "type Wrong struct{}\n",
+            "func (Wrong) Close(int) {}\n",
+        ),
+    );
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        &project,
+        &[
+            package(api.parent().unwrap(), "api", "api", &["api.go"], &[]),
+            package(
+                receivers.parent().unwrap(),
+                "recv",
+                "recv",
+                &["recv.go"],
+                &[],
+            ),
+        ],
+    );
+    let expected = [
+        (
+            path_key(&receivers),
+            Range::new(Position::new(2, 12), Position::new(2, 17)),
+        ),
+        (
+            path_key(&receivers),
+            Range::new(Position::new(6, 16), Position::new(6, 21)),
+        ),
+    ];
+    for character in [33, 37, 38] {
+        assert_eq!(
+            sorted(query_at(&mut engine, &api, Position::new(1, character))),
+            expected
+        );
+    }
+}
+
+#[test]
+fn interface_methods_find_implementations_despite_same_named_lexical_bindings() {
+    for (declaration, method_column) in [
+        ("type I[M any] interface { M() }", 26),
+        ("type ( M struct{}; I interface { M() } )", 33),
+        ("func f(M int) { var _ interface { M() } }", 34),
+    ] {
+        let project = TestProject::new();
+        let file = project.write(
+            "sample.go",
+            &format!("package sample\n{declaration}\ntype Impl struct{{}}\nfunc (Impl) M() {{}}\n"),
+        );
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["sample.go"], true)
+        ));
+        assert_eq!(
+            query_at(&mut engine, &file, Position::new(1, method_column)),
+            [(
+                path_key(&file),
+                Range::new(Position::new(3, 12), Position::new(3, 13))
+            )],
+            "{declaration}"
+        );
+    }
 }
 
 #[test]
@@ -494,4 +901,57 @@ fn shared_interface_declaration_searches_all_of_its_build_groups() {
     assert!(engine.install_workspace(engine.workspace_load(), workspace));
 
     assert_eq!(query(&mut engine, &contract, 1), sorted(implementations));
+}
+
+#[test]
+fn implementations_expand_deep_generic_diamonds_once_per_instance() {
+    use std::fmt::Write;
+
+    let project = TestProject::new();
+    let mut text = String::from(concat!(
+        "package sample\n",
+        "type Left0[T any] interface { Run(T) }\n",
+        "type Right0[T any] interface { Left0[T] }\n",
+        "type Subject interface { Left29[[]int]; Seal() }\n",
+        "type Match struct{}\n",
+        "func (Match) Run([]int) {}\n",
+        "func (Match) Seal() {}\n",
+        "type WrongSignature struct{}\n",
+        "func (WrongSignature) Run([]string) {}\n",
+        "func (WrongSignature) Seal() {}\n",
+        "type Partial struct{}\n",
+        "func (Partial) Run([]int) {}\n",
+    ));
+    for layer in 1..=29 {
+        let base = layer - 1;
+        for arm in ["Left", "Right"] {
+            writeln!(
+                text,
+                "type {arm}{layer}[T any] interface {{ Left{base}[T]; Right{base}[T] }}"
+            )
+            .unwrap();
+        }
+    }
+    let file = project.write("sample.go", &text);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        &project,
+        &[package(
+            &project.root,
+            "sample",
+            "sample",
+            &["sample.go"],
+            &[],
+        )],
+    );
+    assert_eq!(query(&mut engine, &file, 3), [decl(&file, 4, "Match")]);
+    assert_eq!(
+        query_at(
+            &mut engine,
+            &file,
+            token(&file, &text, 3, "Seal", "(").1.start
+        ),
+        [token(&file, &text, 6, "Seal", "(")],
+    );
 }

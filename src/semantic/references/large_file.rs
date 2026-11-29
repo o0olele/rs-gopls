@@ -17,6 +17,7 @@ use super::{
 use crate::semantic::index::{
     DiskIndex, IndexReader, IndexedSource, IndexedSourceRevision, NavigationText,
     PreparedReferenceSource, ReferenceIdentifiers, draft_files, missing_source,
+    unreadable_candidate_source,
 };
 use crate::semantic::navigation_trace::{NavigationCounts, NavigationProbe, record, verification};
 use crate::semantic::resolver::Resolver;
@@ -41,7 +42,6 @@ pub(super) struct DiscoveredCandidate {
     pub(super) should_verify: bool,
     pub(super) has_container: bool,
     identifiers: Option<Arc<ReferenceIdentifiers>>,
-    pub(super) missing: bool,
     pub(super) counts: NavigationCounts,
 }
 
@@ -286,14 +286,13 @@ impl CandidateDiscovery {
                 .text(key, &self.candidate.path, cancelled, trace);
             match result {
                 Ok(text) => Some(text),
-                Err(error) if missing_source(&error) => {
+                Err(error) if unreadable_candidate_source(&error) => {
                     return Ok(DiscoveredCandidate {
                         input: self,
                         text: None,
                         should_verify: false,
                         has_container: false,
                         identifiers: None,
-                        missing: true,
                         counts: probe.into_counts(),
                     });
                 }
@@ -345,7 +344,6 @@ impl CandidateDiscovery {
             has_container,
             identifiers,
             counts,
-            missing: false,
         })
     }
 
@@ -400,14 +398,15 @@ impl CandidateWork {
             trace,
         ) {
             Ok(prepared) => prepared,
-            Err(error) if missing_source(&error) => {
+            Err(error) if unreadable_candidate_source(&error) => {
+                let missing = missing_source(&error);
                 return Ok(CandidateResult {
                     candidate,
                     source: None,
-                    changed: false,
+                    changed: !missing,
                     matches: Vec::new(),
                     counts: probe.into_counts(),
-                    missing: true,
+                    missing,
                 });
             }
             Err(error) => return Err(error),
@@ -561,13 +560,26 @@ fn verify_reference<'w>(
     target: &ReferenceTarget,
     root: &Path,
 ) -> Result<bool> {
-    if !target.include_declaration
-        && key == target.path
-        && source.range(candidate.name()) == target.range
-    {
-        return Ok(false);
+    let exclude_primary = !target.include_declaration && key == target.path;
+    let interfaces = target.related.get(key);
+    if exclude_primary || interfaces.is_some() {
+        let range = source.range(candidate.name());
+        if (exclude_primary && range == target.range)
+            || interfaces.is_some_and(|ranges| ranges.contains(&range))
+        {
+            return Ok(false);
+        }
     }
     let declaration = resolver.reference_location(package, source, candidate, root)?;
-    Ok(declaration
-        .is_some_and(|(path, range)| range == target.range && path_key(&path) == target.path))
+    Ok(declaration.is_some_and(|(path, range)| {
+        if range != target.range && target.related.is_empty() {
+            return false;
+        }
+        let path = path_key(&path);
+        (range == target.range && path == target.path)
+            || target
+                .related
+                .get(&path)
+                .is_some_and(|ranges| ranges.contains(&range))
+    }))
 }

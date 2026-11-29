@@ -1,8 +1,11 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::Instant;
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, TrySendError, bounded};
+
+use crate::semantic::index::CachedNavigationText;
 
 use super::super::completion::prefilter::Stamp;
 use super::super::*;
@@ -20,11 +23,28 @@ use probe::{PendingProbe, ProbeBatch, ProbeJob};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+impl Engine {
+    pub(crate) fn panic_next_implementation_probe(&mut self) -> thread::JoinHandle<()> {
+        let (queue, jobs) = bounded::<ProbeJob>(1);
+        self.implementation_sources.worker.probe_queue = Some(queue);
+        thread::spawn(move || {
+            let _job = jobs.recv_timeout(Duration::from_secs(10)).unwrap();
+            drop(jobs);
+            panic!("injected Go type spellings worker panic");
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum PackageProbeKey {
     Implementations(Vec<MethodShape>),
     InterfaceMethod(String),
     Interface(Vec<MethodShape>),
+    InterfaceContract {
+        shape: MethodShape,
+        private_owner: Option<String>,
+    },
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -47,7 +67,8 @@ type FileSpellings = HashMap<PathBuf, Option<Arc<InterfaceSpellings>>>;
 type PackageSummaries = HashMap<String, Arc<PackageSpellings>>;
 
 #[derive(Default)]
-struct TypePostings {
+pub(super) struct TypePostings {
+    pub(super) disk_proofs: Arc<HashMap<PathBuf, CachedNavigationText>>,
     package_ids: Vec<String>,
     package_numbers: HashMap<String, usize>,
     receivers: Postings,
@@ -63,15 +84,17 @@ struct TypePostings {
 #[derive(Default)]
 pub(in crate::semantic) struct InterfaceSources {
     files: Arc<FileSpellings>,
+    disk_proofs: Arc<HashMap<PathBuf, CachedNavigationText>>,
     disk_stamps: HashMap<PathBuf, Option<Stamp>>,
     packages: Arc<PackageSummaries>,
     owners: HashMap<PathBuf, Vec<String>>,
     directories: HashMap<PathBuf, Vec<String>>,
     pending: VecDeque<String>,
     partial: Option<PackageSpellings>,
-    postings: Option<TypePostings>,
+    postings: Option<Arc<TypePostings>>,
     build: Option<PendingPostings>,
     probe: Option<PendingProbe>,
+    pub(super) idle_failure: Option<anyhow::Error>,
     worker: PostingsWorker,
     stats: IndexStats,
     #[cfg(test)]
@@ -106,10 +129,12 @@ impl InterfaceSources {
             self.build = None;
             self.probe = None;
             self.postings = None;
+            self.idle_failure = None;
         }
         if self.files.contains_key(key) {
             Arc::make_mut(&mut self.files).remove(key);
         }
+        Arc::make_mut(&mut self.disk_proofs).remove(key);
         self.disk_stamps.remove(key);
         for id in owners.into_iter().flatten() {
             if self.pending.front() == Some(id) {
@@ -122,6 +147,7 @@ impl InterfaceSources {
     }
 
     pub(in crate::semantic) fn retain_workspace(&mut self, workspace: &Workspace) {
+        self.idle_failure = None;
         let stale: Vec<_> = self
             .disk_stamps
             .iter()
@@ -159,6 +185,7 @@ impl InterfaceSources {
                 .push(package.id.clone());
         }
         Arc::make_mut(&mut self.files).retain(|key, _| self.owners.contains_key(key));
+        Arc::make_mut(&mut self.disk_proofs).retain(|key, _| self.owners.contains_key(key));
         self.disk_stamps
             .retain(|key, _| self.owners.contains_key(key));
     }
@@ -168,22 +195,28 @@ impl InterfaceSources {
     }
 
     pub(in crate::semantic) fn ready(&self) -> bool {
-        self.build
-            .as_ref()
-            .is_none_or(|build| build.ready(&self.worker))
+        self.idle_failure.is_some()
+            || self
+                .build
+                .as_ref()
+                .is_none_or(|build| build.ready(&self.worker))
     }
 
     pub(in crate::semantic) fn idle_ready(&self) -> bool {
-        self.ready()
-            && self.probe.as_ref().map_or_else(
-                || {
-                    self.worker
-                        .probe_queue
-                        .as_ref()
-                        .is_none_or(|queue| !queue.is_full())
-                },
-                PendingProbe::ready,
-            )
+        self.idle_failure.is_some()
+            || self.ready()
+                && self.probe.as_ref().map_or_else(
+                    || self.worker.probe_queue.as_ref().is_none_or(send_ready),
+                    PendingProbe::ready,
+                )
+    }
+
+    pub(super) fn postings(&self) -> Option<Arc<TypePostings>> {
+        self.postings.clone()
+    }
+
+    pub(super) fn signal(&self) -> Sender<()> {
+        self.worker.signal.clone()
     }
 
     pub(in crate::semantic) fn wake(&self) -> &Receiver<()> {
@@ -206,6 +239,9 @@ impl InterfaceSources {
         workspace: &Arc<Workspace>,
         resolver: &mut Resolver<'_, '_>,
     ) -> Result<bool> {
+        if let Some(error) = self.idle_failure.take() {
+            return Err(error);
+        }
         self.cancel_probe();
         if !self.pending() {
             return Ok(true);
@@ -246,26 +282,25 @@ impl InterfaceSources {
                                 .disk_index
                                 .get(&key)
                                 .map(|index| index.fingerprint);
-                            let spellings =
-                                resolver.indexes.navigation_text(file, &key).ok().and_then(
-                                    |(text, read)| {
-                                        if read {
-                                            self.stats.read(text.len());
-                                        }
-                                        if disk.is_some_and(|fingerprint| {
-                                            fingerprint != text_fingerprint(&text)
-                                        }) {
-                                            return None;
-                                        }
-                                        interface_spellings(&text)
-                                    },
-                                );
+                            let input = resolver.indexes.navigation_text(file, &key);
+                            let spellings = input.as_ref().ok().and_then(|(text, read)| {
+                                if *read {
+                                    self.stats.read(text.len());
+                                }
+                                if disk.is_some_and(|fingerprint| {
+                                    fingerprint != text_fingerprint(text)
+                                }) {
+                                    return None;
+                                }
+                                interface_spellings(text)
+                            });
                             if !resolver.indexes.has_overlay(&key) {
-                                let stamp = resolver
-                                    .indexes
-                                    .navigation_texts
-                                    .get(&key)
-                                    .and_then(|text| text.stamp);
+                                let proof = resolver.indexes.navigation_texts.get(&key);
+                                let stamp = proof.and_then(|text| text.stamp);
+                                if let Some(proof) = proof.filter(|_| input.is_ok()) {
+                                    Arc::make_mut(&mut self.disk_proofs)
+                                        .insert(key.clone(), proof.clone());
+                                }
                                 self.disk_stamps.insert(key.clone(), stamp);
                             }
                             spellings
@@ -292,6 +327,9 @@ impl InterfaceSources {
         graph_generation: u64,
         resolver: &Resolver<'_, '_>,
     ) -> Result<bool> {
+        if let Some(error) = self.idle_failure.take() {
+            return Err(error);
+        }
         if !self.pending() || !self.idle_ready() {
             return Ok(!self.pending());
         }
@@ -299,8 +337,15 @@ impl InterfaceSources {
             return self.advance_build(workspace);
         }
         self.stats.begin();
-        if let Some(probe) = self.probe.take() {
-            probe.consume(self, workspace, graph_generation, resolver)?;
+        if let Some(mut probe) = self.probe.take() {
+            match probe.consume(self, workspace, graph_generation, resolver) {
+                Ok(true) => {}
+                Ok(false) => self.probe = Some(probe),
+                Err(error) => {
+                    self.worker.probe_queue = None;
+                    return Err(error);
+                }
+            }
         } else {
             ProbeBatch::capture(self, workspace, graph_generation, resolver).submit(self)?;
         }
@@ -319,7 +364,12 @@ impl InterfaceSources {
             self.cancel_build();
         }
         let build = self.build.get_or_insert_with(|| {
-            PendingPostings::new(workspace.clone(), self.packages.clone(), self.files.clone())
+            PendingPostings::new(
+                workspace.clone(),
+                self.packages.clone(),
+                self.files.clone(),
+                self.worker.signal.clone(),
+            )
         });
         let phase = if build.job.is_some() {
             "submit"
@@ -330,6 +380,7 @@ impl InterfaceSources {
             Ok(result) => result,
             Err(error) => {
                 self.cancel_build();
+                self.worker.queue = None;
                 return Err(error);
             }
         };
@@ -337,8 +388,9 @@ impl InterfaceSources {
             self.stats.add_duration(result.duration);
             self.stats.ready(self.packages.len(), self.files.len());
         }
-        let measurement = result.map(|result| {
-            self.postings = Some(result.index);
+        let measurement = result.map(|mut result| {
+            result.index.disk_proofs = self.disk_proofs.clone();
+            self.postings = Some(Arc::new(result.index));
             self.build = None;
             (result.duration, result.finished)
         });
@@ -407,6 +459,50 @@ struct PostingsWorker {
     wake: Receiver<()>,
 }
 
+pub(super) fn recv_ready<T>(receiver: &Receiver<T>) -> bool {
+    let mut select = Select::new();
+    select.recv(receiver);
+    select.try_ready().is_ok()
+}
+
+pub(super) fn send_ready<T>(sender: &Sender<T>) -> bool {
+    let mut select = Select::new();
+    select.send(sender);
+    select.try_ready().is_ok()
+}
+
+pub(super) struct JobResponse<T> {
+    result: Option<Sender<T>>,
+    wake: Sender<()>,
+}
+
+impl<T> JobResponse<T> {
+    pub(super) fn new(wake: Sender<()>) -> (Self, Receiver<T>) {
+        let (sender, receiver) = bounded(1);
+        (
+            Self {
+                result: Some(sender),
+                wake,
+            },
+            receiver,
+        )
+    }
+
+    pub(super) fn send(&mut self, result: T) {
+        if let Some(sender) = self.result.take() {
+            let _ = sender.try_send(result);
+        }
+    }
+}
+
+impl<T> Drop for JobResponse<T> {
+    fn drop(&mut self) {
+        // Publish the result or disconnect before waking the event loop.
+        drop(self.result.take());
+        let _ = self.wake.try_send(());
+    }
+}
+
 impl Default for PostingsWorker {
     fn default() -> Self {
         let (signal, wake) = bounded(1);
@@ -429,8 +525,7 @@ impl PostingsWorker {
                 .spawn(move || {
                     while let Ok(job) = jobs.recv() {
                         let _ = signal.try_send(());
-                        job.run();
-                        let _ = signal.try_send(());
+                        let _ = catch_unwind(AssertUnwindSafe(|| job.run()));
                     }
                 })
                 .context("starting Go type postings worker")?;
@@ -448,8 +543,7 @@ impl PostingsWorker {
                 .spawn(move || {
                     while let Ok(job) = jobs.recv() {
                         let _ = signal.try_send(());
-                        job.run();
-                        let _ = signal.try_send(());
+                        let _ = catch_unwind(AssertUnwindSafe(|| job.run()));
                     }
                 })
                 .context("starting Go type spellings worker")?;
@@ -464,7 +558,7 @@ struct PostingsJob {
     packages: Arc<PackageSummaries>,
     files: Arc<FileSpellings>,
     cancelled: Arc<AtomicBool>,
-    done: Sender<PostingsResult>,
+    done: JobResponse<PostingsResult>,
 }
 
 struct PostingsResult {
@@ -474,7 +568,7 @@ struct PostingsResult {
 }
 
 impl PostingsJob {
-    fn run(self) {
+    fn run(mut self) {
         let started = Instant::now();
         let index = TypePostings::build(
             &self.workspace,
@@ -489,7 +583,7 @@ impl PostingsJob {
         if let Some(index) = index
             && !self.cancelled.load(Relaxed)
         {
-            let _ = self.done.send(PostingsResult {
+            self.done.send(PostingsResult {
                 index,
                 duration,
                 finished: Instant::now(),
@@ -510,8 +604,9 @@ impl PendingPostings {
         workspace: Arc<Workspace>,
         packages: Arc<PackageSummaries>,
         files: Arc<FileSpellings>,
+        wake: Sender<()>,
     ) -> Self {
-        let (done, result) = bounded(1);
+        let (done, result) = JobResponse::new(wake);
         let cancelled = Arc::new(AtomicBool::new(false));
         Self {
             job: Some(PostingsJob {
@@ -529,9 +624,9 @@ impl PendingPostings {
 
     fn ready(&self, worker: &PostingsWorker) -> bool {
         if self.job.is_some() {
-            return worker.queue.as_ref().is_none_or(|queue| !queue.is_full());
+            return worker.queue.as_ref().is_none_or(send_ready);
         }
-        !self.result.is_empty()
+        recv_ready(&self.result)
     }
 
     fn poll(&mut self, worker: &mut PostingsWorker) -> Result<Option<PostingsResult>> {
@@ -776,13 +871,17 @@ impl TypePostings {
     fn shape_matches(&self, shape: &MethodShape) -> impl Iterator<Item = &TypeKey> {
         let arity = Some((shape.parameters, shape.results, shape.variadic));
         Self::matching(&self.receivers, &shape.name, arity)
-            .chain(Self::matching(&self.interfaces, &shape.name, arity))
-            .chain(
-                (shape.name == "Error" && arity == Some((0, 1, false)))
-                    .then_some(&self.implicit_error)
-                    .into_iter()
-                    .flatten(),
-            )
+            .chain(self.interface_shape_matches(shape))
+    }
+
+    fn interface_shape_matches(&self, shape: &MethodShape) -> impl Iterator<Item = &TypeKey> {
+        let arity = Some((shape.parameters, shape.results, shape.variadic));
+        Self::matching(&self.interfaces, &shape.name, arity).chain(
+            (shape.name == "Error" && arity == Some((0, 1, false)))
+                .then_some(&self.implicit_error)
+                .into_iter()
+                .flatten(),
+        )
     }
 }
 
@@ -810,20 +909,31 @@ impl CandidatePackages {
     pub(super) fn collect(
         &mut self,
         workspace: &Workspace,
-        sources: &InterfaceSources,
+        index: &TypePostings,
         groups: &[usize],
     ) {
-        let index = sources.postings.as_ref().expect("completed index");
         let in_group = |number| {
             workspace
                 .package(index.package_id(number))
                 .is_some_and(|p| groups.iter().any(|group| p.groups().contains(group)))
         };
+        let in_scope = |number| {
+            in_group(number)
+                && match &self.key {
+                    PackageProbeKey::InterfaceContract {
+                        private_owner: Some(owner),
+                        ..
+                    } => workspace
+                        .package(index.package_id(number))
+                        .is_some_and(|p| p.private_name_owner() == owner),
+                    _ => true,
+                }
+        };
         self.eligible = index
             .uncertain
             .iter()
             .copied()
-            .filter(|&number| in_group(number))
+            .filter(|&number| in_scope(number))
             .map(|number| index.package_id(number).to_owned())
             .collect();
         let mut seeds = Vec::new();
@@ -843,13 +953,7 @@ impl CandidatePackages {
             }
             PackageProbeKey::Interface(shapes) => {
                 for shape in shapes {
-                    let arity = Some((shape.parameters, shape.results, shape.variadic));
-                    seeds.extend(
-                        TypePostings::matching(&index.interfaces, &shape.name, arity).cloned(),
-                    );
-                    if shape.name == "Error" && arity == Some((0, 1, false)) {
-                        seeds.extend(index.implicit_error.iter().cloned());
-                    }
+                    seeds.extend(index.interface_shape_matches(shape).cloned());
                 }
             }
             PackageProbeKey::InterfaceMethod(name) => {
@@ -858,15 +962,21 @@ impl CandidatePackages {
                     seeds.extend(index.implicit_error.iter().cloned());
                 }
             }
+            PackageProbeKey::InterfaceContract { shape, .. } => {
+                seeds.extend(index.interface_shape_matches(shape).cloned());
+            }
         }
         seeds.extend(index.unknown_seeds());
-        let forward = matches!(self.key, PackageProbeKey::Implementations(_));
+        let filter_types = matches!(
+            self.key,
+            PackageProbeKey::Implementations(_) | PackageProbeKey::InterfaceContract { .. }
+        );
         for ty in index.inherited(seeds.into_iter().filter(|ty| in_group(ty.package))) {
-            if !in_group(ty.package) {
+            if !in_scope(ty.package) {
                 continue;
             }
             let id = index.package_id(ty.package);
-            if forward {
+            if filter_types {
                 if let Some(files) = index.declarations.get(&ty) {
                     let types = self.types.entry(id.to_owned()).or_default();
                     types.names.insert(ty.name);
