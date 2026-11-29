@@ -132,55 +132,15 @@ code --profile 'rs-gopls Demo' --install-extension zsol.vscode-glspc
 
 Trust the example workspace when prompted. In `client/client.go`, press **F12** on `Bonus` to jump to its declaration, or press **F2** and rename it to `Award` to update three files. To try a rejected rename, open `Capture` in `api/api.go` and rename `result` to `total`. The server reports the reference whose binding would change. Run `go test ./...` in the example's terminal to check your edits.
 
-## Test in Zed on Windows
+## Use rs-gopls in Zed
 
-The extension uses Zed's existing Go language mode and registers `rs-gopls` as an opt-in language server. It accepts the worktree environment, including Go toolchain and GOPATH settings.
-
-The release launcher opens the ready-to-test example using a separate Zed profile:
+Build the server using the configured Cargo output directory.
 
 ```powershell
-.\tools\test_zed.ps1
-```
-
-In that window, trust the example project if Zed shows Restricted Mode. Open `main.go` from the project tree and use **Go to Definition** on `Hello`. The target is `greeting/greeting.go`. The separate Zed profile uses `rs-gopls` for `.go` files and disables language servers for `go.mod` and `go.work`.
-
-To rebuild both artifacts using the configured Cargo output directory:
-
-```powershell
-rustup target add wasm32-wasip2
 cargo build -p rs-gopls --release --locked
-cargo build -p rs-gopls-zed --release --locked --target wasm32-wasip2
-.\tools\test_zed.ps1
 ```
 
-Use `-PrepareOnly` to stage a new server build in the isolated profile without opening a window. The launcher stages each build under a versioned filename so Zed can switch while an older binary is running. To use your own Go project, open its folder in the same test profile. In a different Zed profile with the extension installed, explicitly opt in to `rs-gopls` in that profile's user settings:
-
-```json
-{
-  "languages": {
-    "Go": { "language_servers": ["rs-gopls"] }
-  }
-}
-```
-
-### Configure the Go environment in Zed
-
-With the opt-in extension enabled, set `lsp.rs-gopls.initialization_options.env` in the project's `.zed/settings.json`. Replace the placeholders with absolute paths. The example sets two GOPATH entries using the Windows path list separator.
-
-```json
-{
-  "lsp": {
-    "rs-gopls": {
-      "binary": { "path": "<RS_GOPLS_BINARY>" },
-      "initialization_options": {
-        "env": { "GOPATH": "<WORKSPACE>\\serverbase;<WORKSPACE>\\server" }
-      }
-    }
-  }
-}
-```
-
-To use Zed's built-in Go adapter, select `gopls` for Go and point `lsp.gopls.binary.path` at the `rs-gopls` executable. Keep the Go environment under `lsp.gopls.initialization_options.env`.
+In your project's `.zed/settings.json`, select Zed's built-in `gopls` adapter for Go and set `lsp.gopls.binary.path` to the absolute path of the `rs-gopls` executable. Set any project-specific Go environment under `lsp.gopls.initialization_options.env`. The optional `GOPATH` example uses the Windows path list separator.
 
 ```json
 {
@@ -198,4 +158,4 @@ To use Zed's built-in Go adapter, select `gopls` for Go and point `lsp.gopls.bin
 }
 ```
 
-`binary.env` contributes to the server's startup environment. The session's `initialization_options.env` overrides matching startup values. With the opt-in extension, set `lsp.rs-gopls.settings.env` to update the environment and reload the package graph without restarting the server. Each supplied `env` object replaces the entire session override. Set `env` to `{}` to restore the startup environment, or omit `env` to keep the current override. Empty strings are passed to Go as supplied, so `"GOWORK": ""` overrides an inherited value and lets Go discover its workspace.
+`binary.env` contributes to the server's startup environment. The session's `initialization_options.env` overrides matching startup values. Empty strings are passed to Go as supplied, so `"GOWORK": ""` overrides an inherited value and lets Go discover its workspace.
