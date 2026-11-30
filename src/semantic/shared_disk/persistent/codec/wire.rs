@@ -51,6 +51,7 @@ pub(super) struct Writer<'a> {
     ids: HashMap<&'a str, usize>,
     string_bytes: usize,
     depth: usize,
+    limit: usize,
 }
 
 pub(super) struct Reader<'a> {
@@ -65,15 +66,31 @@ pub(super) struct Reader<'a> {
 }
 
 pub(super) fn encode<T: Wire>(value: &T) -> Option<Vec<u8>> {
-    let mut out = Writer::new();
-    out.item(value)?;
-    let mut table = Writer::new();
-    table.count(out.strings.len())?;
-    for string in out.strings {
-        table.blob(string.as_bytes())?;
-    }
-    table.raw(&out.bytes)?;
-    Some(table.bytes)
+    let mut bytes = Vec::new();
+    append(value, &mut bytes, &mut Vec::new())?;
+    Some(bytes)
+}
+
+pub(super) fn append<T: Wire>(value: &T, bytes: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Option<()> {
+    let limit = MAX_RECORD_BYTES.checked_sub(bytes.len())?;
+    let mut out = Writer::new(std::mem::take(scratch), limit);
+    out.bytes.clear();
+    let result = out.item(value).and_then(|()| {
+        // Keep the existing string-table-first format, writing the table
+        // and item bytes directly into the final output.
+        let mut table = Writer::new(std::mem::take(bytes), MAX_RECORD_BYTES);
+        let result = (|| {
+            table.count(out.strings.len())?;
+            for string in out.strings {
+                table.blob(string.as_bytes())?;
+            }
+            table.raw(&out.bytes)
+        })();
+        *bytes = table.bytes;
+        result
+    });
+    *scratch = out.bytes;
+    result
 }
 
 pub(super) fn decode<T: Wire>(bytes: &[u8], source_len: Option<u64>) -> Option<T> {
@@ -106,20 +123,21 @@ pub(super) fn decode<T: Wire>(bytes: &[u8], source_len: Option<u64>) -> Option<T
 }
 
 impl<'a> Writer<'a> {
-    fn new() -> Self {
+    fn new(bytes: Vec<u8>, limit: usize) -> Self {
         Self {
             signature_ids: HashMap::new(),
             inline_ids: HashMap::new(),
-            bytes: Vec::new(),
+            bytes,
             strings: Vec::new(),
             ids: HashMap::new(),
             string_bytes: 0,
             depth: 0,
+            limit,
         }
     }
 
     pub(super) fn raw(&mut self, bytes: &[u8]) -> Option<()> {
-        if bytes.len() > MAX_RECORD_BYTES - self.bytes.len() - self.string_bytes {
+        if bytes.len() > self.limit - self.bytes.len() - self.string_bytes {
             return None;
         }
         self.bytes.extend(bytes);
@@ -155,7 +173,7 @@ impl<'a> Writer<'a> {
             id
         } else {
             if self.strings.len() == MAX_COLLECTION_ITEMS
-                || value.len() > MAX_RECORD_BYTES - self.bytes.len() - self.string_bytes
+                || value.len() > self.limit - self.bytes.len() - self.string_bytes
             {
                 return None;
             }

@@ -1,8 +1,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::io;
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +34,7 @@ mod foreground;
 mod package_views;
 mod parsing;
 mod persistent;
+pub(super) use persistent::defer_writes as defer_stub_writes;
 pub(crate) use persistent::{enabled as stub_cache_enabled, flush as flush_stub_cache};
 mod presentation;
 mod queue;
@@ -42,7 +44,9 @@ pub(super) use declarations::SharedDeclarations;
 use foreground::CacheLock;
 pub(crate) use foreground::QueryReadMemo;
 pub(super) use foreground::{DiskSourceRev, QueryReadLimit};
-pub(in crate::semantic) use package_views::{LivePackageKey, PackageViewFile, PackageViewStart};
+pub(in crate::semantic) use package_views::{
+    LivePackageKey, PackageIndexProof, PackageInputObservation, PackageViewFile, PackageViewStart,
+};
 pub(super) use presentation::SharedPresentation;
 use queue::{LoadSlot, QueueWake};
 use trace::{
@@ -74,6 +78,8 @@ const MAX_LOAD_THREADS: usize = 8;
 const SOURCE_FLIGHTS: usize = LOAD_QUEUE + MAX_LOAD_THREADS;
 const CANCELLATION_INTERVAL: Duration = Duration::from_millis(5);
 const INVALIDATION_HISTORY: usize = 128;
+// A single edit can retire projections, package views, and type postings.
+const OVERLAY_RETIREMENT_QUEUE: usize = 3;
 
 // A subscriber's cancellation does not cancel the shared producer.
 static SHARED_LOAD: AtomicBool = AtomicBool::new(false);
@@ -133,6 +139,89 @@ fn diagnostic_cold_parse(path: &Path) {
 
 type LoadJob = Box<dyn FnOnce(&mut Parser) + Send>;
 
+enum RetiredOverlay {
+    Projections {
+        _ordinary: Option<(ContentKey, DeclarationProjection)>,
+        _large: Option<(ContentKey, DeclarationProjection)>,
+        _presentation: Option<(ContentKey, Arc<SharedPresentation>)>,
+    },
+    Packages {
+        _views: package_views::RetiredPackageViews,
+    },
+    ImplementationPostings {
+        _index: Arc<super::implementation::TypePostings>,
+    },
+    #[cfg(test)]
+    Fence(Sender<()>),
+}
+
+struct OverlayReclaimer {
+    worker: Mutex<Option<(Sender<RetiredOverlay>, thread::JoinHandle<()>)>>,
+}
+
+impl OverlayReclaimer {
+    fn new() -> Self {
+        let (sender, receiver) = bounded(OVERLAY_RETIREMENT_QUEUE);
+        let worker = thread::Builder::new()
+            .name("rs-gopls-overlay-reclaimer".into())
+            .spawn(move || {
+                for retired in receiver {
+                    #[cfg(test)]
+                    if let RetiredOverlay::Fence(done) = retired {
+                        let _ = done.send(());
+                        continue;
+                    }
+                    drop(retired);
+                }
+            })
+            .ok()
+            .map(|worker| (sender, worker));
+        Self {
+            worker: Mutex::new(worker),
+        }
+    }
+
+    fn retire(&self, retired: RetiredOverlay) {
+        let worker = self.worker.lock().unwrap();
+        if let Some((sender, _)) = worker.as_ref() {
+            // Normally the receiver frees the revision as soon as it arrives.
+            // A burst beyond the queue's capacity frees locally, outside the locks.
+            let result = sender.try_send(retired);
+            drop(worker);
+            drop(result);
+        }
+    }
+
+    fn finish(&self) {
+        let worker = self.worker.lock().unwrap().take();
+        if let Some((sender, worker)) = worker {
+            drop(sender);
+            let _ = worker.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait(&self) {
+        let sender = self
+            .worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(sender, _)| sender.clone());
+        if let Some(sender) = sender {
+            let (done, wait) = bounded(1);
+            sender.send(RetiredOverlay::Fence(done)).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+}
+
+impl Drop for OverlayReclaimer {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct SharedDiskCache {
     files: Arc<CacheLock<Files>>,
@@ -142,9 +231,9 @@ pub(super) struct SharedDiskCache {
     presentation: Arc<CacheLock<presentation::PresentationCache>>,
     queue_wake: Arc<QueueWake>,
     builtin_paths: Arc<CacheLock<foreground::BuiltinPaths>>,
-    package_indexes: Arc<CacheLock<Lru<Arc<PackageDeclKey>, Arc<PackageDeclIndex>>>>,
     package_views: Arc<CacheLock<package_views::PackageViews>>,
     reference_identifiers: Arc<CacheLock<Lru<ContentKey, Arc<ReferenceIdentifiers>>>>,
+    overlay_reclaimer: Arc<OverlayReclaimer>,
     wake: (Sender<()>, Receiver<()>),
     #[cfg(test)]
     checks: Arc<Mutex<TestChecks>>,
@@ -303,31 +392,137 @@ struct FileLoad {
     declarations: Option<foreground::InlineDeclarations>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OverlayRevision {
+    open: u64,
+    content: u64,
+    syntax: u64,
+}
+
+impl OverlayRevision {
+    fn new(source: &IndexedSource) -> Self {
+        Self {
+            open: source.open_generation,
+            content: source.content_revision,
+            syntax: source.syntax_revision,
+        }
+    }
+}
+
+#[derive(Default)]
+// Each projection pool keeps admission and revocation under its own lock.
+struct ActiveOverlays(HashMap<Arc<Path>, OverlayRevision>);
+
+impl ActiveOverlays {
+    fn update(&mut self, path: &Path, current: Option<&IndexedSource>) -> Option<ContentKey> {
+        let Some(source) = current else {
+            return self
+                .0
+                .remove_entry(path)
+                .map(|(path, revision)| ContentKey::Overlay { path, revision });
+        };
+        let source_path = source.overlay_path.as_ref().expect("open document path");
+        debug_assert_eq!(source_path.as_ref(), path);
+        let revision = OverlayRevision::new(source);
+        if let Some(previous) = self.0.get_mut(path) {
+            return Some(ContentKey::Overlay {
+                path: source_path.clone(),
+                revision: std::mem::replace(previous, revision),
+            });
+        }
+        self.0.insert(source_path.clone(), revision);
+        None
+    }
+
+    fn admits(&self, key: &ContentKey) -> bool {
+        match key {
+            ContentKey::Disk { .. } => true,
+            ContentKey::Overlay { path, revision } => self.0.get(path) == Some(revision),
+        }
+    }
+}
+
 #[derive(Clone)]
-struct ContentKey {
-    fingerprint: u64,
-    text: Arc<String>,
-    overlay_syntax: Option<u64>,
+enum ContentKey {
+    Disk {
+        fingerprint: u64,
+        text: Arc<String>,
+    },
+    Overlay {
+        path: Arc<Path>,
+        revision: OverlayRevision,
+    },
 }
 
 impl ContentKey {
     fn new(text: &NavigationText) -> Self {
-        Self {
-            fingerprint: text
-                .read_ticket
-                .as_ref()
-                .map_or_else(|| text_fingerprint(&text.text), |ticket| ticket.fingerprint),
-            text: text.text.clone(),
-            overlay_syntax: None,
+        let fingerprint = text
+            .read_ticket
+            .as_ref()
+            .map_or_else(|| text_fingerprint(&text.text), |ticket| ticket.fingerprint);
+        Self::disk(fingerprint, text.text.clone())
+    }
+
+    fn disk(fingerprint: u64, text: Arc<String>) -> Self {
+        Self::Disk { fingerprint, text }
+    }
+
+    fn for_source(source: &IndexedSource) -> Self {
+        match &source.overlay_path {
+            Some(path) => Self::Overlay {
+                path: path.clone(),
+                revision: OverlayRevision::new(source),
+            },
+            None => Self::disk(source.fingerprint(), source.text.clone()),
+        }
+    }
+
+    fn fingerprint(&self) -> u64 {
+        match self {
+            Self::Disk { fingerprint, .. } => *fingerprint,
+            Self::Overlay { .. } => unreachable!("disk source fingerprint"),
+        }
+    }
+
+    fn disk_text(&self) -> &Arc<String> {
+        match self {
+            Self::Disk { text, .. } => text,
+            Self::Overlay { .. } => unreachable!("disk source text"),
+        }
+    }
+
+    fn source_capacity(&self) -> usize {
+        match self {
+            Self::Disk { text, .. } => text.capacity(),
+            Self::Overlay { .. } => 0,
         }
     }
 }
 
 impl PartialEq for ContentKey {
     fn eq(&self, other: &Self) -> bool {
-        self.fingerprint == other.fingerprint
-            && self.overlay_syntax == other.overlay_syntax
-            && (Arc::ptr_eq(&self.text, &other.text) || self.text == other.text)
+        match (self, other) {
+            (
+                Self::Disk { fingerprint, text },
+                Self::Disk {
+                    fingerprint: other_fingerprint,
+                    text: other_text,
+                },
+            ) => {
+                fingerprint == other_fingerprint
+                    && (Arc::ptr_eq(text, other_text) || text == other_text)
+            }
+            (
+                Self::Overlay { path, revision },
+                Self::Overlay {
+                    path: other_path,
+                    revision: other_revision,
+                },
+            ) => {
+                revision == other_revision && (Arc::ptr_eq(path, other_path) || path == other_path)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -335,9 +530,14 @@ impl Eq for ContentKey {}
 
 impl Hash for ContentKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.fingerprint.hash(state);
-        self.text.len().hash(state);
-        self.overlay_syntax.hash(state);
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Disk { fingerprint, text } => {
+                fingerprint.hash(state);
+                text.len().hash(state);
+            }
+            Self::Overlay { revision, .. } => revision.syntax.hash(state),
+        }
     }
 }
 
@@ -389,6 +589,7 @@ struct Parsed {
     cached: Lru<ContentKey, Arc<IndexedSourceRevision>>,
     declarations: DeclarationCache,
     loading: HashMap<ContentKey, SourceFlights>,
+    overlays: ActiveOverlays,
 }
 
 struct DeclarationCache {
@@ -419,15 +620,16 @@ impl DeclarationCache {
         self.ordinary.peek(key).or_else(|| self.large.peek(key))
     }
 
-    fn remove(&mut self, key: &ContentKey) -> Option<DeclarationProjection> {
-        self.ordinary.remove(key).or_else(|| self.large.remove(key))
+    fn remove_entry(&mut self, key: &ContentKey) -> Option<(ContentKey, DeclarationProjection)> {
+        self.ordinary
+            .remove_entry(key)
+            .or_else(|| self.large.remove_entry(key))
     }
 
     fn retained_key(&self, key: &ContentKey) -> Option<&ContentKey> {
         self.ordinary
-            .entries
             .get_key_value(key)
-            .or_else(|| self.large.entries.get_key_value(key))
+            .or_else(|| self.large.get_key_value(key))
             .map(|(retained, _)| retained)
     }
 }
@@ -509,7 +711,7 @@ impl Parsed {
         })
     }
 
-    fn retire_flights(&mut self, key: &ContentKey) {
+    fn retire_flights(&mut self, key: &ContentKey) -> Option<(ContentKey, SourceFlights)> {
         if self.loading.get(key).is_some_and(|loads| {
             loads.declarations.is_none()
                 && loads
@@ -517,7 +719,9 @@ impl Parsed {
                     .as_ref()
                     .is_none_or(|full| full.finished.load(Ordering::Acquire))
         }) {
-            self.loading.remove(key);
+            self.loading.remove_entry(key)
+        } else {
+            None
         }
     }
 }
@@ -556,6 +760,7 @@ impl SharedDiskCache {
                     cached: Lru::new(parse_entries, parse_bytes),
                     declarations: DeclarationCache::default(),
                     loading: HashMap::new(),
+                    overlays: ActiveOverlays::default(),
                 },
                 &wake.0,
             )),
@@ -567,12 +772,12 @@ impl SharedDiskCache {
             )),
             queue_wake: QueueWake::register(&wake.0),
             builtin_paths: Arc::new(CacheLock::new(foreground::BuiltinPaths::default(), &wake.0)),
-            package_indexes: Arc::new(CacheLock::registry(Lru::new(256, PACKAGE_INDEX_BYTES))),
             package_views: Arc::new(CacheLock::registry(package_views::PackageViews::default())),
             reference_identifiers: Arc::new(CacheLock::registry(Lru::new(
                 REFERENCE_INDEX_ENTRIES,
                 REFERENCE_INDEX_BYTES,
             ))),
+            overlay_reclaimer: Arc::new(OverlayReclaimer::new()),
             wake,
             #[cfg(test)]
             checks: Arc::default(),
@@ -587,63 +792,55 @@ impl SharedDiskCache {
             .map_or(true, |files| files.loading.contains_key(key))
     }
 
-    pub(super) fn has_package_index(&self, package_id: &str) -> bool {
-        self.package_indexes
-            .try_lock()
-            .is_ok_and(|indexes| indexes.entries.keys().any(|key| key.id == package_id))
-    }
-
-    pub(super) fn package_index(
-        &self,
-        key: PackageDeclKey,
-        files: &[PackageDeclFile],
-        package_name: &str,
-        populate: bool,
-        cancelled: &AtomicBool,
-    ) -> Result<Option<Arc<PackageDeclIndex>>> {
-        let mut indexes = if populate {
-            self.package_indexes.lock().unwrap()
-        } else if let Ok(indexes) = self.package_indexes.try_lock() {
-            indexes
-        } else {
-            return Ok(None);
-        };
-        check_cancelled(cancelled)?;
-        if let Some(index) = indexes.get(&key) {
-            return Ok(Some(index.clone()));
-        }
-        if !populate {
-            return Ok(None);
-        }
-        drop(indexes);
-        let index = Arc::new(PackageDeclIndex::collect(files, package_name, cancelled)?);
-        check_cancelled(cancelled)?;
-        let key_bytes = key.cache_weight();
-        let index_bytes = index.cache_weight();
-        let weight = key_bytes + index_bytes;
-        let mut indexes = self.package_indexes.lock().unwrap();
-        if let Some(index) = indexes.get(&key) {
-            return Ok(Some(index.clone()));
-        }
-        if weight <= PACKAGE_INDEX_ITEM_BYTES {
-            let retired = indexes.insert(Arc::new(key), index.clone(), weight);
-            drop(indexes);
-            retired.report(CacheKind::PackageIndexes);
-        } else {
-            drop(indexes);
-            trace::oversized_package(
-                CacheKind::PackageIndexes,
-                &key.id,
-                files.len(),
-                index_bytes,
-                key_bytes,
-            );
-        }
-        Ok(Some(index))
-    }
-
     pub(super) fn wake(&self) -> &Receiver<()> {
         &self.wake.1
+    }
+
+    pub(super) fn set_overlay(&self, path: &Path, source: Option<&IndexedSource>, closed: bool) {
+        let (ordinary, large) = {
+            let mut parsed = self.parsed.lock().unwrap();
+            if let Some(previous) = parsed.overlays.update(path, source) {
+                (
+                    parsed.declarations.ordinary.remove_entry(&previous),
+                    parsed.declarations.large.remove_entry(&previous),
+                )
+            } else {
+                (None, None)
+            }
+        };
+        let presentation = self.presentation.lock().unwrap().set_overlay(path, source);
+        let reason = if closed {
+            Removal::Closed
+        } else {
+            Removal::Modified
+        };
+        reason.report(CacheKind::Declarations, usize::from(ordinary.is_some()));
+        reason.report(CacheKind::LargeDeclarations, usize::from(large.is_some()));
+        reason.report(CacheKind::Presentation, usize::from(presentation.is_some()));
+        if ordinary.is_some() || large.is_some() || presentation.is_some() {
+            self.overlay_reclaimer.retire(RetiredOverlay::Projections {
+                _ordinary: ordinary,
+                _large: large,
+                _presentation: presentation,
+            });
+        }
+    }
+
+    pub(super) fn finish_overlay_retirement(&self) {
+        self.overlay_reclaimer.finish();
+    }
+
+    pub(super) fn retire_implementation_postings(
+        &self,
+        postings: Arc<super::implementation::TypePostings>,
+    ) {
+        self.overlay_reclaimer
+            .retire(RetiredOverlay::ImplementationPostings { _index: postings });
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_overlay_retirement(&self) {
+        self.overlay_reclaimer.wait();
     }
 
     pub(super) fn invalidate(&self, key: &Path) {
@@ -660,7 +857,7 @@ impl SharedDiskCache {
     }
 
     fn invalidate_key(&self, key: &Path, known_only: bool, reason: Removal) {
-        let (text, names, _loading) = {
+        let (text, names, _loading, _stub, _packages) = {
             let mut files = self.files.lock().unwrap();
             if known_only
                 && files.cached.peek(key).is_none()
@@ -670,19 +867,21 @@ impl SharedDiskCache {
             {
                 return;
             }
-            files.stubs.invalidate(key);
+            let stub = files.stubs.invalidate(key);
             files.generation += 1;
             if files.invalidations.len() == INVALIDATION_HISTORY {
                 files.invalidations.pop_front();
             }
             files.invalidations.push_back(key.to_owned());
-            self.invalidate_package_path(key, false);
+            let packages = self.take_package_path(key, false);
             self.disk_generation
                 .store(files.generation, Ordering::Release);
             (
                 files.cached.remove(key),
                 files.package_names.remove(key),
                 files.loading.remove(key),
+                stub,
+                packages,
             )
         };
         reason.report(CacheKind::Text, usize::from(text.is_some()));
@@ -714,11 +913,7 @@ impl SharedDiskCache {
             .try_lock()
             .ok()?
             .cached
-            .peek(&ContentKey {
-                fingerprint: text.fingerprint,
-                text: text.text.text.clone(),
-                overlay_syntax: None,
-            })
+            .peek(&ContentKey::disk(text.fingerprint, text.text.text.clone()))
             .cloned()?;
         trace::lookup(Artifact::FullAst, telemetry::DiskLookup::Hit, None);
         Some(revision)
@@ -758,11 +953,7 @@ impl SharedDiskCache {
             if summary.observation.stamp != stamp {
                 return None;
             }
-            ContentKey {
-                fingerprint: summary.fingerprint,
-                text: summary.text.upgrade()?,
-                overlay_syntax: None,
-            }
+            ContentKey::disk(summary.fingerprint, summary.text.upgrade()?)
         };
         let declarations = self
             .parsed
@@ -902,7 +1093,7 @@ impl SharedDiskCache {
             revision,
             path,
             text.clone(),
-            key.fingerprint,
+            key.fingerprint(),
         ))
     }
 
@@ -948,16 +1139,15 @@ impl SharedDiskCache {
             .saturating_add(size_of::<(PathBuf, FileReadTicket, Arc<SharedDeclarations>)>())
             .saturating_add(ticket.key.capacity().saturating_mul(2));
         if weight <= CAPTURED_LARGE_DECLARATION_ITEM_BYTES {
-            self.parsed
-                .lock()
-                .unwrap()
-                .declarations
-                .captured_large
-                .insert_untracked(
+            let retired = {
+                let mut parsed = self.parsed.lock().unwrap();
+                parsed.declarations.captured_large.insert_untracked(
                     ticket.key.clone(),
                     (ticket.clone(), declarations.clone()),
                     weight,
-                );
+                )
+            };
+            drop(retired);
         }
     }
 
@@ -1090,17 +1280,13 @@ impl SharedDiskCache {
     }
 
     fn remember_package_names(&self, key: &Path, text: &TextRevision, generation: u64) {
-        let content = ContentKey {
-            fingerprint: text.fingerprint,
-            text: text.text.text.clone(),
-            overlay_syntax: None,
-        };
+        let content = ContentKey::disk(text.fingerprint, text.text.text.clone());
         let weak_text = {
             let parsed = self.parsed.lock().unwrap();
             let Some(retained) = parsed.declarations.retained_key(&content) else {
                 return;
             };
-            Arc::downgrade(&retained.text)
+            Arc::downgrade(retained.disk_text())
         };
         let weight = key
             .as_os_str()
@@ -1116,7 +1302,7 @@ impl SharedDiskCache {
             if !current
                 || files.package_names.get(key).is_some_and(|saved| {
                     saved.observation == text.observation
-                        && saved.fingerprint == content.fingerprint
+                        && saved.fingerprint == text.fingerprint
                         && Weak::ptr_eq(&saved.text, &weak_text)
                 })
             {
@@ -1126,7 +1312,7 @@ impl SharedDiskCache {
                 key.to_owned(),
                 PackageNames {
                     observation: text.observation,
-                    fingerprint: content.fingerprint,
+                    fingerprint: text.fingerprint,
                     text: weak_text,
                 },
                 weight,
@@ -1141,14 +1327,7 @@ impl SharedDiskCache {
         cancelled: &AtomicBool,
     ) -> Result<Arc<ReferenceIdentifiers>> {
         check_cancelled(cancelled)?;
-        let key = ContentKey {
-            fingerprint: text
-                .read_ticket
-                .as_ref()
-                .map_or_else(|| text_fingerprint(&text.text), |ticket| ticket.fingerprint),
-            text: Arc::clone(&text.text),
-            overlay_syntax: None,
-        };
+        let key = ContentKey::new(text);
         if let Some(identifiers) = self.reference_identifiers.lock().unwrap().get(&key) {
             return Ok(Arc::clone(identifiers));
         }
@@ -1169,11 +1348,7 @@ impl SharedDiskCache {
         &self,
         text: &NavigationText,
     ) -> Option<Arc<ReferenceIdentifiers>> {
-        let key = ContentKey {
-            fingerprint: text.read_ticket.as_ref()?.fingerprint,
-            text: text.text.clone(),
-            overlay_syntax: None,
-        };
+        let key = ContentKey::disk(text.read_ticket.as_ref()?.fingerprint, text.text.clone());
         self.reference_identifiers
             .lock()
             .unwrap()
@@ -1436,7 +1611,7 @@ impl SharedDiskCache {
         flight: &Arc<ReadFlight>,
         result: Result<Option<Arc<TextRevision>>>,
     ) {
-        let (retired, names_removed, text_removed) = {
+        let (retired, names_removed, text_removed, _loading, _packages) = {
             let mut files = self.files.lock().unwrap();
             if files
                 .loading
@@ -1447,42 +1622,55 @@ impl SharedDiskCache {
                     Ok(Some(text)) => Some((text.observation, text.fingerprint)),
                     _ => None,
                 };
-                self.observe_package_revision(key, revision);
+                let known_change = files.cached.peek(key).is_some_and(|previous| {
+                    revision != Some((previous.observation, previous.fingerprint))
+                });
+                let packages = self.observe_package_revision(key, revision, known_change);
                 let (retired, names_removed, text_removed) = match &result {
                     Ok(Some(text)) => {
-                        let names_removed = files.package_names.peek(key).is_some_and(|cached| {
+                        let names_changed = files.package_names.peek(key).is_some_and(|cached| {
                             cached.observation != text.observation
                                 || cached.fingerprint != text.fingerprint
-                        }) && files.package_names.remove(key).is_some();
+                        });
                         (
                             Some(files.cached.insert(
                                 key.to_owned(),
                                 text.clone(),
                                 text.text.text.len(),
                             )),
-                            names_removed,
+                            names_changed
+                                .then(|| files.package_names.remove_entry(key))
+                                .flatten(),
                             None,
                         )
                     }
                     _ => (
                         None,
-                        files.package_names.remove(key).is_some(),
-                        files.cached.remove(key),
+                        files.package_names.remove_entry(key),
+                        files.cached.remove_entry(key),
                     ),
                 };
                 flight.finish(result);
-                files.loading.remove(key);
-                (retired, names_removed, text_removed)
+                (
+                    retired,
+                    names_removed,
+                    text_removed,
+                    files.loading.remove(key),
+                    Some(packages),
+                )
             } else {
                 // An invalidation or a newer observation replaced this flight.
                 flight.finish(Ok(None));
-                (None, false, None)
+                (None, None, None, None, None)
             }
         };
         if let Some(retired) = retired {
             retired.report(CacheKind::Text);
         }
-        Removal::Validation.report(CacheKind::PackageNames, usize::from(names_removed));
+        Removal::Validation.report(
+            CacheKind::PackageNames,
+            usize::from(names_removed.is_some()),
+        );
         Removal::Validation.report(CacheKind::Text, usize::from(text_removed.is_some()));
     }
 
@@ -1713,75 +1901,289 @@ fn clone_load_error(error: Arc<anyhow::Error>) -> anyhow::Error {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LruSlot(NonZeroUsize);
+
+impl LruSlot {
+    fn new(index: usize) -> Self {
+        Self(NonZeroUsize::new(index + 1).unwrap())
+    }
+
+    fn index(self) -> usize {
+        self.0.get() - 1
+    }
+}
+
+struct LruEntry<K, V> {
+    key: K,
+    value: V,
+    bytes: usize,
+    hash: u64,
+    prev: Option<LruSlot>,
+    next: Option<LruSlot>,
+}
+
+enum LruCell<K, V> {
+    Occupied(LruEntry<K, V>),
+    Vacant(Option<LruSlot>),
+}
+
 pub(super) struct Lru<K, V> {
-    entries: HashMap<K, (u64, usize, V)>,
-    age: BTreeMap<u64, K>,
-    clock: u64,
+    slots: Vec<LruCell<K, V>>,
+    buckets: Vec<Option<LruSlot>>,
+    hasher: RandomState,
+    free: Option<LruSlot>,
+    mru: Option<LruSlot>,
+    lru: Option<LruSlot>,
+    len: usize,
     bytes: usize,
     entry_limit: usize,
     byte_limit: usize,
 }
 
-impl<K: Clone + Eq + Hash, V> Lru<K, V> {
+impl<K: Eq + Hash, V> Lru<K, V> {
     pub(super) fn new(entry_limit: usize, byte_limit: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            age: BTreeMap::new(),
-            clock: 0,
+            slots: Vec::new(),
+            buckets: Vec::new(),
+            hasher: RandomState::new(),
+            free: None,
+            mru: None,
+            lru: None,
+            len: 0,
             bytes: 0,
             entry_limit,
             byte_limit,
         }
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&K, usize, &V)> + Clone {
+        self.slots.iter().filter_map(|slot| match slot {
+            LruCell::Occupied(entry) => Some((&entry.key, entry.bytes, &entry.value)),
+            LruCell::Vacant(_) => None,
+        })
+    }
+
+    fn entry(&self, slot: LruSlot) -> &LruEntry<K, V> {
+        match &self.slots[slot.index()] {
+            LruCell::Occupied(entry) => entry,
+            LruCell::Vacant(_) => unreachable!("cache index points to a vacant slot"),
+        }
+    }
+
+    fn entry_mut(&mut self, slot: LruSlot) -> &mut LruEntry<K, V> {
+        match &mut self.slots[slot.index()] {
+            LruCell::Occupied(entry) => entry,
+            LruCell::Vacant(_) => unreachable!("cache index points to a vacant slot"),
+        }
+    }
+
+    fn find<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<(usize, LruSlot)>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        if self.len == 0 {
+            return None;
+        }
+        self.find_hashed(key, self.hasher.hash_one(key))
+    }
+
+    fn find_hashed<Q: Eq + Hash + ?Sized>(&self, key: &Q, hash: u64) -> Option<(usize, LruSlot)>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let mask = self.buckets.len() - 1;
+        let mut bucket = hash as usize & mask;
+        while let Some(slot) = self.buckets[bucket] {
+            let entry = self.entry(slot);
+            if entry.hash == hash && entry.key.borrow() == key {
+                return Some((bucket, slot));
+            }
+            bucket = (bucket + 1) & mask;
+        }
+        None
+    }
+
+    pub(super) fn get_key_value<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let (_, slot) = self.find(key)?;
+        let entry = self.entry(slot);
+        Some((&entry.key, &entry.value))
+    }
+
+    #[cfg(test)]
+    pub(super) fn weight<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<usize>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let (_, slot) = self.find(key)?;
+        Some(self.entry(slot).bytes)
+    }
+
     pub(super) fn peek<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: std::borrow::Borrow<Q>,
     {
-        self.entries.get(key).map(|(_, _, value)| value)
+        self.get_key_value(key).map(|(_, value)| value)
     }
 
     pub(super) fn get<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&V>
     where
         K: std::borrow::Borrow<Q>,
     {
-        let (age, _, value) = self.entries.get_mut(key)?;
-        if *age == self.clock {
-            return Some(value);
+        let (_, slot) = self.find(key)?;
+        if self.mru != Some(slot) {
+            self.unlink(slot);
+            self.link_as_mru(slot);
         }
-        self.clock += 1;
-        let key = self.age.remove(age).expect("cache entry has an age");
-        *age = self.clock;
-        self.age.insert(*age, key);
-        Some(value)
+        Some(&self.entry(slot).value)
+    }
+
+    fn unlink(&mut self, slot: LruSlot) {
+        let entry = self.entry(slot);
+        let (prev, next) = (entry.prev, entry.next);
+        if let Some(prev) = prev {
+            self.entry_mut(prev).next = next;
+        } else {
+            self.mru = next;
+        }
+        if let Some(next) = next {
+            self.entry_mut(next).prev = prev;
+        } else {
+            self.lru = prev;
+        }
+    }
+
+    fn link_as_mru(&mut self, slot: LruSlot) {
+        let mru = self.mru.replace(slot);
+        let entry = self.entry_mut(slot);
+        entry.prev = None;
+        entry.next = mru;
+        if let Some(mru) = mru {
+            self.entry_mut(mru).prev = Some(slot);
+        } else {
+            self.lru = Some(slot);
+        }
     }
 
     pub(super) fn remove<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<V>
     where
         K: std::borrow::Borrow<Q>,
     {
-        let (age, bytes, value) = self.entries.remove(key)?;
-        self.age.remove(&age);
-        self.bytes -= bytes;
-        Some(value)
+        self.remove_entry(key).map(|(_, value)| value)
     }
 
-    fn insert(&mut self, key: K, value: V, bytes: usize) -> Retired<V> {
+    pub(super) fn remove_entry<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let (bucket, slot) = self.find(key)?;
+        Some(self.remove_at(bucket, slot))
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) -> Vec<(K, V)> {
+        let mut removed = Vec::new();
+        let mut current = self.lru;
+        while let Some(slot) = current {
+            let entry = self.entry(slot);
+            current = entry.prev;
+            if !keep(&entry.key, &entry.value) {
+                let bucket = self.bucket_for_slot(slot, entry.hash);
+                removed.push(self.remove_at(bucket, slot));
+            }
+        }
+        removed
+    }
+
+    fn remove_at(&mut self, bucket: usize, slot: LruSlot) -> (K, V) {
+        // Shift any entries whose probe sequence crossed the gap. With no
+        // tombstones, misses and insertions stay cheap after many replacements.
+        let mask = self.buckets.len() - 1;
+        let mut gap = bucket;
+        let mut probe = (gap + 1) & mask;
+        while let Some(neighbor) = self.buckets[probe] {
+            let home = self.entry(neighbor).hash as usize & mask;
+            let gap_distance = gap.wrapping_sub(home) & mask;
+            let probe_distance = probe.wrapping_sub(home) & mask;
+            if gap_distance < probe_distance {
+                self.buckets[gap] = Some(neighbor);
+                gap = probe;
+            }
+            probe = (probe + 1) & mask;
+        }
+        self.buckets[gap] = None;
+
+        self.unlink(slot);
+        let LruCell::Occupied(entry) =
+            std::mem::replace(&mut self.slots[slot.index()], LruCell::Vacant(self.free))
+        else {
+            unreachable!("cache index points to a vacant slot");
+        };
+        self.free = Some(slot);
+        self.len -= 1;
+        self.bytes -= entry.bytes;
+        (entry.key, entry.value)
+    }
+
+    fn bucket_for_slot(&self, slot: LruSlot, hash: u64) -> usize {
+        let mask = self.buckets.len() - 1;
+        let mut bucket = hash as usize & mask;
+        while self.buckets[bucket] != Some(slot) {
+            debug_assert!(self.buckets[bucket].is_some());
+            bucket = (bucket + 1) & mask;
+        }
+        bucket
+    }
+
+    fn remove_oldest(&mut self) -> (K, V) {
+        let slot = self.lru.expect("cache is over capacity");
+        self.remove_at(self.bucket_for_slot(slot, self.entry(slot).hash), slot)
+    }
+
+    fn insert_bucket(buckets: &mut [Option<LruSlot>], hash: u64, slot: LruSlot) {
+        let mask = buckets.len() - 1;
+        let mut bucket = hash as usize & mask;
+        while buckets[bucket].is_some() {
+            bucket = (bucket + 1) & mask;
+        }
+        buckets[bucket] = Some(slot);
+    }
+
+    fn grow_buckets(&mut self) {
+        let mut buckets = vec![None; (self.buckets.len() * 2).max(4)];
+        for slot in self.buckets.iter().flatten().copied() {
+            Self::insert_bucket(&mut buckets, self.entry(slot).hash, slot);
+        }
+        self.buckets = buckets;
+    }
+
+    fn insert(&mut self, key: K, value: V, bytes: usize) -> Retired<K, V> {
         self.insert_with_counts(key, value, bytes, telemetry::enabled())
     }
 
-    pub(super) fn insert_untracked(&mut self, key: K, value: V, bytes: usize) {
-        self.insert_with_counts(key, value, bytes, false);
+    pub(super) fn insert_untracked(&mut self, key: K, value: V, bytes: usize) -> Retired<K, V> {
+        self.insert_with_counts(key, value, bytes, false)
     }
 
-    fn insert_with_counts(&mut self, key: K, value: V, bytes: usize, count: bool) -> Retired<V> {
+    fn insert_with_counts(&mut self, key: K, value: V, bytes: usize, count: bool) -> Retired<K, V> {
         let mut retired = Retired::empty();
-        retired.values.extend(self.remove(&key));
-        if count {
-            retired.record(Removal::Replacement, retired.values.len());
+        let hash = self.hasher.hash_one(&key);
+        if self.len != 0
+            && let Some((bucket, slot)) = self.find_hashed(&key, hash)
+        {
+            retired.entries.push(self.remove_at(bucket, slot));
+            if count {
+                retired.record(Removal::Replacement, 1);
+            }
         }
         if self.entry_limit == 0 || bytes > self.byte_limit {
-            retired.values.push(value);
+            retired.entries.push((key, value));
             if count {
                 let reason = if bytes > self.byte_limit {
                     Removal::OversizedReject
@@ -1792,10 +2194,10 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
             }
             return retired;
         }
-        while self.entries.len() >= self.entry_limit || self.bytes + bytes > self.byte_limit {
+        while self.len() >= self.entry_limit || self.bytes > self.byte_limit - bytes {
             if count {
-                let entries = self.entries.len() >= self.entry_limit;
-                let bytes = self.bytes + bytes > self.byte_limit;
+                let entries = self.len() >= self.entry_limit;
+                let bytes = self.bytes > self.byte_limit - bytes;
                 let reason = match (entries, bytes) {
                     (true, true) => Removal::Both,
                     (true, false) => Removal::Entries,
@@ -1803,15 +2205,36 @@ impl<K: Clone + Eq + Hash, V> Lru<K, V> {
                 };
                 retired.record(reason, 1);
             }
-            let (_, oldest) = self.age.pop_first().expect("cache is over capacity");
-            if let Some(old) = self.remove(&oldest) {
-                retired.values.push(old);
-            }
+            retired.entries.push(self.remove_oldest());
         }
-        self.clock += 1;
+        // Leave at least one empty bucket and grow above a 75% load factor.
+        if self.len() >= self.buckets.len() - self.buckets.len() / 4 {
+            self.grow_buckets();
+        }
+        let entry = LruCell::Occupied(LruEntry {
+            key,
+            value,
+            bytes,
+            hash,
+            prev: None,
+            next: None,
+        });
+        let slot = if let Some(slot) = self.free {
+            let LruCell::Vacant(next) = std::mem::replace(&mut self.slots[slot.index()], entry)
+            else {
+                unreachable!("free cache slot is occupied");
+            };
+            self.free = next;
+            slot
+        } else {
+            let slot = LruSlot::new(self.slots.len());
+            self.slots.push(entry);
+            slot
+        };
+        Self::insert_bucket(&mut self.buckets, hash, slot);
+        self.link_as_mru(slot);
+        self.len += 1;
         self.bytes += bytes;
-        self.age.insert(self.clock, key.clone());
-        self.entries.insert(key, (self.clock, bytes, value));
         retired
     }
 }
@@ -1841,6 +2264,7 @@ pub(crate) enum CacheEvent {
     WaitDeclarations,
     DeclarationBuild,
     PresentationBuild,
+    PackageIndexCollected,
 }
 
 #[cfg(test)]
@@ -1997,12 +2421,179 @@ mod tests {
         lru.insert_with_counts(1, "original", 5, true);
         let replaced = lru.insert_with_counts(1, "newer", 5, true);
         assert_eq!(replaced.counts, [0, 0, 0, 0, 1]);
-        assert_eq!(replaced.values, ["original"]);
+        assert_eq!(replaced.entries, [(1, "original")]);
         let rejected = lru.insert_with_counts(1, "too large", 10, true);
         assert_eq!(rejected.counts, [0, 0, 0, 1, 1]);
-        assert_eq!(rejected.values, ["newer", "too large"]);
+        assert_eq!(rejected.entries, [(1, "newer"), (1, "too large")]);
         lru.insert_with_counts(1, "unobserved", 5, false);
         assert_eq!(lru.insert_with_counts(2, "second", 5, false).counts, [0; 5]);
+    }
+
+    #[test]
+    fn lru_holds_one_key_and_reuses_vacant_slots() {
+        #[derive(PartialEq, Eq, Hash)]
+        struct Key(Arc<usize>);
+
+        let mut lru = Lru::new(4, 4);
+        let key = Arc::new(4);
+        lru.insert_untracked(Key(key.clone()), (), 1);
+        assert_eq!(Arc::strong_count(&key), 2);
+        let id = lru.mru.unwrap().index();
+        let (removed, ()) = lru.remove_entry(&Key(key.clone())).unwrap();
+        assert_eq!(Arc::strong_count(&key), 2);
+        drop(removed);
+        assert_eq!(Arc::strong_count(&key), 1);
+        for next in 5..1000 {
+            let key = Key(Arc::new(next));
+            lru.insert_untracked(key, (), 1);
+            assert_eq!(lru.mru.unwrap().index(), id);
+            assert_eq!(lru.remove(&Key(Arc::new(next))), Some(()));
+        }
+        assert_eq!((lru.slots.len(), lru.buckets.len()), (1, 4));
+        assert_eq!((lru.len(), lru.bytes), (0, 0));
+    }
+
+    #[test]
+    fn lru_matches_weighted_eviction_with_collisions_and_replacements() {
+        #[derive(PartialEq, Eq)]
+        struct Key(u64);
+
+        impl Hash for Key {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                (self.0 % 3).hash(state);
+            }
+        }
+
+        let (entry_limit, byte_limit) = (9, 25);
+        let mut lru = Lru::new(entry_limit, byte_limit);
+        let mut model = Vec::<(u64, usize, u64)>::new();
+        let mut seed = 36_u64;
+        for step in 0..1500 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let key = (seed >> 32) % 17;
+            let found = model.iter().position(|entry| entry.0 == key);
+            match (seed >> 16) % 5 {
+                0 => {
+                    let expected = found.map(|index| model[index].2);
+                    assert_eq!(lru.peek(&Key(key)).copied(), expected);
+                }
+                1 => {
+                    let expected = found.map(|index| {
+                        let entry = model.remove(index);
+                        model.push(entry);
+                        entry.2
+                    });
+                    assert_eq!(lru.get(&Key(key)).copied(), expected);
+                }
+                2 => {
+                    let expected = found.map(|index| model.remove(index).2);
+                    assert_eq!(lru.remove(&Key(key)), expected);
+                }
+                _ => {
+                    let weight = ((seed >> 48) % 29) as usize;
+                    let mut expected = Vec::new();
+                    if let Some(index) = found {
+                        expected.push((key, model.remove(index).2));
+                    }
+                    if weight > byte_limit {
+                        expected.push((key, step));
+                    } else {
+                        while model.len() == entry_limit
+                            || model.iter().map(|entry| entry.1).sum::<usize>() + weight
+                                > byte_limit
+                        {
+                            let (key, _, value) = model.remove(0);
+                            expected.push((key, value));
+                        }
+                        model.push((key, weight, step));
+                    }
+                    let retired = lru.insert_untracked(Key(key), step, weight);
+                    assert_eq!(retired.counts, [0; 5]);
+                    assert_eq!(
+                        retired
+                            .entries
+                            .into_iter()
+                            .map(|(key, value)| (key.0, value))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+            }
+            assert_eq!(lru.len(), model.len());
+            assert_eq!(lru.bytes, model.iter().map(|entry| entry.1).sum::<usize>());
+            let mut oldest = lru.lru;
+            for &(key, weight, value) in &model {
+                let entry = lru.entry(oldest.unwrap());
+                assert_eq!(
+                    (entry.key.0, entry.bytes, entry.value),
+                    (key, weight, value)
+                );
+                oldest = entry.prev;
+            }
+            assert!(oldest.is_none());
+        }
+    }
+
+    #[test]
+    fn lru_honors_zero_budget_and_large_weights() {
+        let mut no_entries = Lru::new(0, 0);
+        assert_eq!(no_entries.insert_untracked(1, 0, 0).entries, [(1, 0)]);
+        assert_eq!(no_entries.len(), 0);
+        let mut no_bytes = Lru::new(1, 0);
+        assert!(no_bytes.insert_untracked(1, 0, 0).entries.is_empty());
+        assert_eq!(no_bytes.insert_untracked(1, 1, 1).entries, [(1, 0), (1, 1)]);
+        assert_eq!(no_bytes.len(), 0);
+        let mut huge = Lru::new(2, usize::MAX);
+        assert!(huge.insert_untracked(1, 0, usize::MAX).entries.is_empty());
+        assert_eq!(huge.insert_untracked(2, 0, 1).entries, [(1, 0)]);
+    }
+
+    #[test]
+    fn lru_retirements_keep_keys_and_values_alive_until_unlock() {
+        struct Value {
+            id: usize,
+            cache: Weak<CacheLock<Lru<Arc<str>, Value>>>,
+            dropped: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                if let Some(cache) = self.cache.upgrade() {
+                    assert!(cache.try_lock().is_ok());
+                }
+                self.dropped.lock().unwrap().push(self.id);
+            }
+        }
+
+        let cache = Arc::new(CacheLock::registry(Lru::new(2, 10)));
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let value = |id| Value {
+            id,
+            cache: Arc::downgrade(&cache),
+            dropped: dropped.clone(),
+        };
+        let key: Arc<str> = "first".into();
+        let retired = {
+            let mut cache = cache.lock().unwrap();
+            cache.insert_untracked(key.clone(), value(1), 5);
+            cache.insert_untracked("second".into(), value(2), 5);
+            assert_eq!(cache.peek("first").map(|value| value.id), Some(1));
+            let retired = cache.insert_untracked("third".into(), value(3), 5);
+            assert_eq!(Arc::strong_count(&key), 2);
+            assert!(dropped.lock().unwrap().is_empty());
+            retired
+        };
+        drop(retired);
+        assert_eq!(Arc::strong_count(&key), 1);
+        assert_eq!(*dropped.lock().unwrap(), [1]);
+        let removed = {
+            let mut cache = cache.lock().unwrap();
+            assert_eq!(cache.get("second").map(|value| value.id), Some(2));
+            cache.retain(|_, _| false)
+        };
+        assert_eq!(*dropped.lock().unwrap(), [1]);
+        drop(removed);
+        assert_eq!(*dropped.lock().unwrap(), [1, 3, 2]);
     }
 
     #[test]
@@ -2289,12 +2880,13 @@ mod tests {
         ));
         assert_eq!(cache.projection_counts(&file), (1, 1));
 
-        cache
+        let retired = cache
             .parsed
             .lock()
             .unwrap()
             .declarations
-            .remove(&ContentKey::new(&text));
+            .remove_entry(&ContentKey::new(&text));
+        drop(retired);
         assert!(cache.cached_declarations(&text).is_none());
         let refilled = cache
             .source_declarations(&source, Some(&cancelled))

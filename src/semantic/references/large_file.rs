@@ -190,6 +190,7 @@ impl ReferenceWorkerSnapshot {
         let indexes = IndexReader {
             workspace: &self.workspace,
             package_view: None,
+            captured_package_epoch: Some(None),
             parser,
             shared_disk: &self.shared_disk,
             foreground: None,

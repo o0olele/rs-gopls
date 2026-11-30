@@ -32,7 +32,7 @@ pub(super) mod method_sets;
 pub(super) mod stats;
 mod worker;
 
-pub(super) use candidates::InterfaceSources;
+pub(super) use candidates::{InterfaceSources, TypePostings};
 use candidates::{CandidatePackages, CandidateTypes, PackageProbeKey};
 use interface_index::{IndexedInterface, InterfaceIndex};
 use lexical_scope::ImplementationScope;

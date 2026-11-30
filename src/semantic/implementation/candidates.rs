@@ -67,7 +67,7 @@ type FileSpellings = HashMap<PathBuf, Option<Arc<InterfaceSpellings>>>;
 type PackageSummaries = HashMap<String, Arc<PackageSpellings>>;
 
 #[derive(Default)]
-pub(super) struct TypePostings {
+pub(in crate::semantic) struct TypePostings {
     pub(super) disk_proofs: Arc<HashMap<PathBuf, CachedNavigationText>>,
     package_ids: Vec<String>,
     package_numbers: HashMap<String, usize>,
@@ -121,6 +121,14 @@ impl InterfaceSources {
     }
 
     pub(in crate::semantic) fn invalidate(&mut self, key: &Path) {
+        self.invalidate_with(key, None);
+    }
+
+    pub(in crate::semantic) fn invalidate_after_edit(&mut self, key: &Path, cache: &SharedDiskCache) {
+        self.invalidate_with(key, Some(cache));
+    }
+
+    fn invalidate_with(&mut self, key: &Path, reclaimer: Option<&SharedDiskCache>) {
         let owners = self
             .owners
             .get(key)
@@ -128,7 +136,16 @@ impl InterfaceSources {
         if owners.is_some() {
             self.build = None;
             self.probe = None;
-            self.postings = None;
+            if let Some(mut retired) = self.postings.take()
+                && let Some(cache) = reclaimer
+                && let Some(postings) = Arc::get_mut(&mut retired)
+            {
+                // The current proof map can stay uniquely owned through the edit.
+                if Arc::ptr_eq(&postings.disk_proofs, &self.disk_proofs) {
+                    postings.disk_proofs = Arc::default();
+                }
+                cache.retire_implementation_postings(retired);
+            }
             self.idle_failure = None;
         }
         if self.files.contains_key(key) {

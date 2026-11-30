@@ -24,8 +24,9 @@ pub(super) struct PackageDeclFile {
 #[derive(Eq, Hash, PartialEq)]
 pub(super) struct PackageDeclKey {
     pub(super) id: String,
-    directory: PathBuf,
-    name: String,
+    pub(super) directory: PathBuf,
+    pub(super) name: String,
+    pub(super) origin: PackageDeclOrigin,
     private_name_owner: String,
     for_test: Option<String>,
     load_error: bool,
@@ -34,7 +35,14 @@ pub(super) struct PackageDeclKey {
     environment: Arc<BTreeMap<OsString, OsString>>,
     allows_module_auto: bool,
     imports: BTreeMap<String, Option<String>>,
-    files: Vec<(PathBuf, PackageFileRevision)>,
+    pub(super) files: Vec<(PathBuf, PackageFileRevision)>,
+    file_spellings: Vec<(usize, PathBuf)>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) enum PackageDeclOrigin {
+    Disk,
+    Overlay(Option<u64>),
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -57,6 +65,7 @@ impl PackageDeclKey {
         package: &Package,
         files: &[PackageDeclFile],
         revisions: Vec<(PathBuf, PackageFileRevision)>,
+        origin: PackageDeclOrigin,
     ) -> Self {
         let (directory, name) = package.directory_and_name();
         let imports = package.diagnostic_import_paths().chain(
@@ -72,10 +81,17 @@ impl PackageDeclKey {
             })
             .collect();
         let environment = workspace.build_environment();
+        let file_spellings = files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.path != file.key)
+            .map(|(ordinal, file)| (ordinal, file.path.clone()))
+            .collect();
         Self {
             id: package.id.clone(),
             directory: directory.to_owned(),
             name: name.to_owned(),
+            origin,
             private_name_owner: package.private_name_owner().to_owned(),
             for_test: package.test_of().map(str::to_owned),
             load_error: package.load_error,
@@ -85,6 +101,7 @@ impl PackageDeclKey {
             allows_module_auto: environment.allows_module_auto(),
             imports,
             files: revisions,
+            file_spellings,
         }
     }
 
@@ -113,6 +130,12 @@ impl PackageDeclKey {
                 .files
                 .iter()
                 .map(|(path, _)| path.capacity())
+                .sum::<usize>()
+            + self.file_spellings.capacity() * size_of::<(usize, PathBuf)>()
+            + self
+                .file_spellings
+                .iter()
+                .map(|(_, path)| path.capacity())
                 .sum::<usize>()
     }
 }
@@ -440,6 +463,31 @@ mod tests {
             .unwrap()
     }
 
+    fn index_by_id(engine: &mut Engine, id: &str) -> Arc<PackageDeclIndex> {
+        let mut snapshot = engine.snapshot();
+        let workspace = snapshot.workspace().unwrap();
+        snapshot
+            .diagnostic_resolver(workspace, None)
+            .indexes
+            .prepare_package_index(workspace.package(id).unwrap())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn replace(engine: &mut Engine, path: &Path, text: &str, version: i32) {
+        engine
+            .edit(
+                path,
+                &[TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: text.into(),
+                }],
+                version,
+            )
+            .unwrap();
+    }
+
     fn lookup(
         engine: &mut Engine,
         id: &str,
@@ -673,6 +721,142 @@ mod tests {
     }
 
     #[test]
+    fn exact_overlay_indexes_follow_selected_files_and_preserve_disk_variants() {
+        let project = TestProject::new();
+        let source_text = "package sample\nvar Production int\n";
+        let internal_text = "package sample\nvar Internal int\n";
+        let external_text = "package sample_test\nvar External int\n";
+        let source = project.write("a.go", source_text);
+        let internal = project.write("a_test.go", internal_text);
+        let external = project.write("e_test.go", external_text);
+        let production = "example.test/sample";
+        let tests = "example.test/sample [example.test/sample.test]";
+        let external_tests = "example.test/sample_test [example.test/sample.test]";
+        let listing = [
+            json!({"Dir": project.root, "ImportPath": production, "Name": "sample", "GoFiles": ["a.go"]}),
+            json!({"Dir": project.root, "ImportPath": tests, "Name": "sample", "ForTest": production, "GoFiles": ["a.go", "a_test.go"]}),
+            json!({"Dir": project.root, "ImportPath": external_tests, "Name": "sample_test", "ForTest": production, "GoFiles": ["e_test.go"]}),
+        ].map(|package| package.to_string()).join("\n");
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, true),
+        ));
+        let ids = [production, tests, external_tests];
+        let disk = ids.map(|id| index_by_id(&mut engine, id));
+        let cache = engine.state.shared_disk.clone();
+        assert_eq!(cache.overlay_package_index_count(), 0);
+
+        for (path, text) in [
+            (&source, source_text),
+            (&internal, internal_text),
+            (&external, external_text),
+        ] {
+            engine
+                .open(path.clone(), text.replace("int", "string"), 1)
+                .unwrap();
+        }
+        let [prod_overlay, test_overlay, external_overlay] =
+            ids.map(|id| index_by_id(&mut engine, id));
+        assert_eq!(cache.overlay_package_index_count(), 3);
+        let retired_test = Arc::downgrade(&test_overlay);
+        drop(test_overlay);
+
+        replace(
+            &mut engine,
+            &internal,
+            "package sample\nvar Updated int\n",
+            2,
+        );
+        assert_eq!(cache.overlay_package_index_count(), 2);
+        cache.wait_for_overlay_retirement();
+        assert!(retired_test.upgrade().is_none());
+        assert!(Arc::ptr_eq(
+            &prod_overlay,
+            &index_by_id(&mut engine, production)
+        ));
+        assert!(Arc::ptr_eq(
+            &external_overlay,
+            &index_by_id(&mut engine, external_tests)
+        ));
+        index_by_id(&mut engine, tests);
+
+        let draft = project.root.join("draft.go");
+        engine
+            .open(draft.clone(), "package sample\nvar Draft int\n".into(), 1)
+            .unwrap();
+        assert_eq!(cache.overlay_package_index_count(), 1);
+        assert!(Arc::ptr_eq(
+            &external_overlay,
+            &index_by_id(&mut engine, external_tests)
+        ));
+        for id in [production, tests] {
+            assert_eq!(
+                index_by_id(&mut engine, id)
+                    .candidates(PackageLookup::Symbol("Draft", None))
+                    .len(),
+                1
+            );
+        }
+        engine.close(&draft);
+        assert_eq!(cache.overlay_package_index_count(), 1);
+        replace(&mut engine, &internal, internal_text, 3);
+        replace(&mut engine, &source, source_text, 2);
+        assert!(Arc::ptr_eq(&disk[0], &index_by_id(&mut engine, production)));
+        assert!(Arc::ptr_eq(&disk[1], &index_by_id(&mut engine, tests)));
+        assert_eq!(cache.overlay_package_index_count(), 1);
+
+        for path in [&source, &internal, &external] {
+            engine.close(path);
+        }
+        assert_eq!(cache.overlay_package_index_count(), 0);
+        for (id, disk) in ids.into_iter().zip(disk) {
+            assert!(Arc::ptr_eq(&disk, &index_by_id(&mut engine, id)));
+        }
+    }
+
+    #[test]
+    fn exact_overlay_reclamation_preserves_another_build_group() {
+        let project = TestProject::new();
+        let module = "module example.test/sample\n\ngo 1.22\n";
+        project.write("one/go.mod", module);
+        project.write("two/go.mod", module);
+        let text = "package sample\nvar Value int\n";
+        let first = project.write("one/api.go", text);
+        let second = project.write("two/api.go", text);
+        let roots = ["one", "two"].map(|dir| project.root.join(dir));
+        let workspace = Workspace::load_roots(&roots, false).unwrap();
+        assert_ne!(
+            workspace.package_of_file(&first).unwrap().group_id(),
+            workspace.package_of_file(&second).unwrap().group_id(),
+        );
+        let mut engine = Engine::with_roots(roots.into());
+        assert!(engine.install_workspace(engine.workspace_load(), workspace));
+        let first_disk = index(&mut engine, &first);
+        let second_disk = index(&mut engine, &second);
+        for path in [&first, &second] {
+            engine
+                .open(path.clone(), text.replace("int", "string"), 1)
+                .unwrap();
+        }
+        let first_overlay = Arc::downgrade(&index(&mut engine, &first));
+        let second_overlay = index(&mut engine, &second);
+        let cache = engine.state.shared_disk.clone();
+        assert_eq!(cache.overlay_package_index_count(), 2);
+
+        engine.close(&first);
+        assert_eq!(cache.overlay_package_index_count(), 1);
+        cache.wait_for_overlay_retirement();
+        assert!(first_overlay.upgrade().is_none());
+        assert!(Arc::ptr_eq(&first_disk, &index(&mut engine, &first)));
+        assert!(Arc::ptr_eq(&second_overlay, &index(&mut engine, &second)));
+
+        replace(&mut engine, &second, text, 2);
+        assert_eq!(cache.overlay_package_index_count(), 0);
+        assert!(Arc::ptr_eq(&second_disk, &index(&mut engine, &second)));
+    }
+
+    #[test]
     fn diagnostic_snapshot_reuses_exact_indexes_without_a_live_view() {
         let project = TestProject::new();
         let origin = project.write("a.go", "package sample\ntype Shape struct {}\n");
@@ -753,7 +937,7 @@ mod tests {
 
         engine.open(path.clone(), declaration.into(), 1).unwrap();
         let overlay = index(&mut engine, &path);
-        assert!(!Arc::ptr_eq(&disk, &overlay));
+        assert!(Arc::ptr_eq(&disk, &overlay));
         let moved = "package sample\n\n/*😀*/ type Shape struct { Field int }\n\
                      func (Shape) Method() { _ = 1 }\n";
         engine

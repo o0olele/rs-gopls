@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::go_environment::GoEnvironment;
 use crate::semantic::index::{IndexedSourceRevision, overlay_revision};
 use crate::semantic::open_overlay::PendingOpen;
-use crate::semantic::shared_disk::SharedDiskCache;
+use crate::semantic::shared_disk::{SharedDiskCache, defer_stub_writes};
 use crate::semantic::source::check_cancelled;
 use crate::semantic::{Engine, EngineState, GraphChanges, QueryProgress, SharedLoadPending};
 use crate::workspace::{CancelToken, Workspace, WorkspaceLoad, path_key};
@@ -365,6 +365,7 @@ impl WorkerCaches {
             QueryProgress::Ready(response) => response,
             QueryProgress::Pending(load) => return Ok(CompletionOutcome::NeedWorkspace(load)),
             QueryProgress::Searching(mut task) => {
+                let _deferred_writes = defer_stub_writes();
                 loop {
                     check_cancelled(cancelled)?;
                     if !task.search.is_ready(&self.imports) {

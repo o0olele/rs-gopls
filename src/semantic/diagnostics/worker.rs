@@ -1052,6 +1052,32 @@ mod tests {
     }
 
     #[test]
+    fn close_releases_the_delivered_preview_while_captured_diagnostics_keep_their_snapshot() {
+        let project = TestProject::new();
+        let before = "package sample\nfunc f(){ _ = missing }\n";
+        let path = project.write("sample.go", before);
+        let mut engine = Engine::new(project.root.clone());
+        file(&mut engine, &path, before);
+        let visible = deliver(&mut engine, &path);
+        let key = path_key(&path);
+        let old_text = Arc::downgrade(&engine.state.documents[&key].text);
+
+        edit(&mut engine, &path, 2, "package sample\nfunc f() {}\n");
+        assert!(old_text.upgrade().is_some());
+        let current = engine.diagnostic_key(&path).unwrap();
+        let captured = engine.capture_diagnostics(&path, current);
+        engine.close(&path);
+        assert!(!engine.diagnostics_cache.has_reports_for(&key));
+        assert!(old_text.upgrade().is_some());
+
+        file(&mut engine, &path, before);
+        engine.mark_diagnostic_report_delivered(&visible.snapshot);
+        assert!(engine.diagnostics_cache.delivered(&key).is_none());
+        drop(captured);
+        assert!(old_text.upgrade().is_none());
+    }
+
+    #[test]
     fn cancelling_shared_read_and_parse_waits_releases_both_subscribers() {
         for (flight, waiting) in [
             (CacheEvent::Read, CacheEvent::WaitRead),

@@ -537,6 +537,7 @@ fn handle_request(connection: &Connection, state: &mut State, request: Request) 
         )),
         (State::Running(running), Shutdown::METHOD) => {
             running.scheduler.shutdown(connection)?;
+            running.engine.finish_overlay_retirement();
             *state = State::Shutdown;
             Ok(Value::Null)
         }

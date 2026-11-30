@@ -1,6 +1,6 @@
 use super::persistent::{Digest, read_package_stub};
 use super::*;
-use crate::semantic::package_index::PackageLookup;
+use crate::semantic::package_index::{PackageDeclOrigin, PackageLookup};
 use crate::semantic::resolver::is_predeclared_type;
 use crate::symbols::{SymbolKind, TypeRef, TypeRefKind};
 use telemetry::PackageOutcome;
@@ -21,6 +21,7 @@ pub(in crate::semantic) struct PackageViewFile {
 pub(in crate::semantic) struct LivePackageView {
     key: LivePackageKey,
     directory: PathBuf,
+    name: String,
     files: Arc<[PackageViewFile]>,
     index: Arc<PackageDeclIndex>,
     pub(super) valid: AtomicBool,
@@ -33,12 +34,14 @@ impl LivePackageView {
     fn new(
         key: LivePackageKey,
         directory: PathBuf,
+        name: String,
         files: Arc<[PackageViewFile]>,
         index: Arc<PackageDeclIndex>,
     ) -> Self {
         Self {
             key,
             directory,
+            name,
             files,
             index,
             valid: AtomicBool::new(true),
@@ -101,10 +104,217 @@ struct BuildingPackageView {
 struct CapturedPackageView {
     index: Arc<PackageDeclIndex>,
     files: Vec<PackageViewFile>,
+    directory: PathBuf,
+    name: String,
+    overlay: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::semantic) struct PackageInputObservation {
+    pub(in crate::semantic) disk: Option<(FileObservation, u64)>,
+    pub(in crate::semantic) fingerprint: u64,
+}
+
+pub(in crate::semantic) struct PackageIndexProof {
+    pub(in crate::semantic) epoch: Option<u64>,
+    pub(in crate::semantic) observations: Vec<PackageInputObservation>,
+    pub(in crate::semantic) verify_for_live_view: bool,
+}
+
+impl PackageIndexProof {
+    fn disk_is_current(&self, files: &[PackageDeclFile]) -> bool {
+        files.len() == self.observations.len()
+            && files.iter().zip(&self.observations).all(|(file, proof)| {
+                proof.disk.is_none_or(|(observation, _)| {
+                    FileObservation::read(&file.path).ok() == Some(observation)
+                })
+            })
+    }
+}
+
+pub(in crate::semantic) struct PreparedPackageIndex {
+    pub(in crate::semantic) index: Arc<PackageDeclIndex>,
+    pub(in crate::semantic) current: bool,
+}
+
+struct ExactPackageIndex {
+    index: Arc<PackageDeclIndex>,
+    observations: Vec<PackageInputObservation>,
+}
+
+type ExactKey = Arc<PackageDeclKey>;
+type ExactEntries = Vec<(ExactKey, ExactPackageIndex)>;
+type ExactLinks = HashMap<PathBuf, Vec<Weak<PackageDeclKey>>>;
+
+#[derive(Default)]
+pub(super) struct RetiredPackageViews {
+    _live: Vec<Arc<LivePackageView>>,
+    _exact: ExactEntries,
+    _captured: Vec<(LivePackageKey, Arc<CapturedPackageView>)>,
+}
+
+struct ExactPackageIndexes {
+    cached: Lru<ExactKey, ExactPackageIndex>,
+    paths: ExactLinks,
+    directories: ExactLinks,
+    active: HashMap<PathBuf, Option<(u64, u64)>>,
+    changes: VecDeque<(u64, PackageChange)>,
+    history_floor: u64,
+}
+
+impl Default for ExactPackageIndexes {
+    fn default() -> Self {
+        Self {
+            cached: Lru::new(256, PACKAGE_INDEX_BYTES),
+            paths: HashMap::new(),
+            directories: HashMap::new(),
+            active: HashMap::new(),
+            changes: VecDeque::new(),
+            history_floor: 0,
+        }
+    }
+}
+
+enum SelectionChange {
+    None,
+    Directory,
+    Drafts([Option<Box<str>>; 2]),
+}
+
+struct PackageChange {
+    path: PathBuf,
+    selection: SelectionChange,
+}
+
+impl PackageChange {
+    fn changes_selection(&self, directory: &Path, name: &str) -> bool {
+        self.path.parent() == Some(directory)
+            && match &self.selection {
+                SelectionChange::None => false,
+                SelectionChange::Directory => true,
+                SelectionChange::Drafts(names) => names
+                    .iter()
+                    .flatten()
+                    .any(|changed| changed.as_ref() == name),
+            }
+    }
+
+    fn affects(&self, key: &PackageDeclKey) -> bool {
+        self.changes_selection(&key.directory, &key.name)
+            || key.files.iter().any(|(path, _)| *path == self.path)
+    }
+}
+
+impl ExactPackageIndexes {
+    fn current(&self, key: &PackageDeclKey, epoch: Option<u64>) -> bool {
+        if key.origin == PackageDeclOrigin::Disk {
+            return true;
+        }
+        epoch.is_some_and(|epoch| {
+            epoch >= self.history_floor
+                && !self
+                    .changes
+                    .iter()
+                    .rev()
+                    .take_while(|(changed, _)| *changed > epoch)
+                    .any(|(_, change)| change.affects(key))
+                && key
+                    .files
+                    .iter()
+                    .all(|(path, proof)| self.active.get(path).copied() == proof.overlay.map(Some))
+        })
+    }
+
+    fn note_change(&mut self, epoch: u64, change: PackageChange) {
+        if self.changes.len() == INVALIDATION_HISTORY
+            && let Some((forgotten, _)) = self.changes.pop_front()
+        {
+            self.history_floor = forgotten;
+        }
+        self.changes.push_back((epoch, change));
+    }
+
+    fn affected(&self, change: &PackageChange) -> Vec<ExactKey> {
+        let mut keys = self
+            .paths
+            .get(&change.path)
+            .into_iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        if !matches!(change.selection, SelectionChange::None)
+            && let Some(directory) = change.path.parent()
+            && let Some(entries) = self.directories.get(directory)
+        {
+            keys.extend(
+                entries
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|key| change.changes_selection(&key.directory, &key.name)),
+            );
+        }
+        keys
+    }
+
+    fn remove(&mut self, keys: Vec<ExactKey>) -> ExactEntries {
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = self.cached.remove_entry(key.as_ref()) {
+                self.forget(&entry.0);
+                removed.push(entry);
+            }
+        }
+        removed
+    }
+
+    fn forget(&mut self, key: &ExactKey) {
+        fn unlink(links: &mut ExactLinks, path: &Path, key: &Weak<PackageDeclKey>) {
+            if let Some(keys) = links.get_mut(path) {
+                keys.retain(|link| !link.ptr_eq(key));
+                if keys.is_empty() {
+                    links.remove(path);
+                }
+            }
+        }
+        if key.origin != PackageDeclOrigin::Disk {
+            let target = Arc::downgrade(key);
+            unlink(&mut self.directories, &key.directory, &target);
+            for (path, _) in &key.files {
+                unlink(&mut self.paths, path, &target);
+            }
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: ExactKey,
+        value: ExactPackageIndex,
+        weight: usize,
+    ) -> Retired<ExactKey, ExactPackageIndex> {
+        if key.origin != PackageDeclOrigin::Disk {
+            let weak = Arc::downgrade(&key);
+            self.directories
+                .entry(key.directory.clone())
+                .or_default()
+                .push(weak.clone());
+            for (path, _) in &key.files {
+                self.paths
+                    .entry(path.clone())
+                    .or_default()
+                    .push(weak.clone());
+            }
+        }
+        let retired = self.cached.insert(key, value, weight);
+        for (key, _) in &retired.entries {
+            self.forget(key);
+        }
+        retired
+    }
 }
 
 pub(super) struct PackageViews {
     epoch: u64,
+    exact: ExactPackageIndexes,
     cached: Lru<LivePackageKey, Arc<LivePackageView>>,
     captured: Lru<LivePackageKey, Arc<CapturedPackageView>>,
     building: HashMap<LivePackageKey, BuildingPackageView>,
@@ -119,6 +329,7 @@ impl Default for PackageViews {
     fn default() -> Self {
         Self {
             epoch: 0,
+            exact: ExactPackageIndexes::default(),
             cached: Lru::new(256, PACKAGE_INDEX_BYTES),
             captured: Lru::new(64, PACKAGE_INDEX_BYTES / 2),
             building: HashMap::new(),
@@ -132,7 +343,37 @@ impl Default for PackageViews {
 }
 
 impl PackageViews {
-    fn revoke(&mut self, views: Views) {
+    fn invalidate(&mut self, change: PackageChange) -> RetiredPackageViews {
+        self.epoch += 1;
+        let mut affected = self.paths.remove(&change.path).unwrap_or_default();
+        if !matches!(change.selection, SelectionChange::None)
+            && let Some(directory) = change.path.parent()
+            && let Some(views) = self.directories.get(directory)
+        {
+            affected.extend(views.iter().filter_map(|weak| {
+                let view = weak.upgrade()?;
+                change
+                    .changes_selection(&view.directory, &view.name)
+                    .then(|| weak.clone())
+            }));
+        }
+        let live = self.revoke(affected);
+        let exact = self.exact.remove(self.exact.affected(&change));
+        let captured = self.captured.retain(|_, view| {
+            !view.overlay
+                || (!change.changes_selection(&view.directory, &view.name)
+                    && !view.files.iter().any(|file| file.key == change.path))
+        });
+        self.exact.note_change(self.epoch, change);
+        RetiredPackageViews {
+            _live: live,
+            _exact: exact,
+            _captured: captured,
+        }
+    }
+
+    fn revoke(&mut self, views: Views) -> Vec<Arc<LivePackageView>> {
+        let mut retired = Vec::with_capacity(views.len());
         for view in views.iter().filter_map(Weak::upgrade) {
             view.valid.store(false, Ordering::Release);
             if self
@@ -143,7 +384,9 @@ impl PackageViews {
             {
                 self.prune(&removed);
             }
+            retired.push(view);
         }
+        retired
     }
 
     fn prune(&mut self, view: &Arc<LivePackageView>) {
@@ -174,7 +417,11 @@ impl PackageViews {
         }
     }
 
-    fn insert(&mut self, view: Arc<LivePackageView>, weight: usize) {
+    fn insert(
+        &mut self,
+        view: Arc<LivePackageView>,
+        weight: usize,
+    ) -> Retired<LivePackageKey, Arc<LivePackageView>> {
         let weak = Arc::downgrade(&view);
         self.directories
             .entry(view.directory.clone())
@@ -191,35 +438,370 @@ impl PackageViews {
                 .push(weak.clone());
         }
         let retired = self.cached.insert(view.key.clone(), view, weight);
-        for view in &retired.values {
+        for (_, view) in &retired.entries {
             self.prune(view);
         }
-        retired.report(CacheKind::LivePackageIndexes);
+        retired
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::semantic::package_index::{DeclarationIdentity, PackageFileRevision};
+    use crate::test_support::TestProject;
+
+    #[test]
+    fn invalidated_overlay_exact_indexes_cannot_publish_after_collection() {
+        for background in [false, true] {
+            for change in [
+                "overlay declaration",
+                "selection",
+                "unwatched disk declaration",
+                "unwatched disk equivalent to overlay",
+            ] {
+                let equivalent_disk = change == "unwatched disk equivalent to overlay";
+                if equivalent_disk && !background {
+                    continue;
+                }
+                let project = TestProject::new();
+                let path = project.write("a.go", "package sample\nvar Old int\n");
+                let disk = project.write("b.go", "package sample\nvar Disk int\n");
+                let key = path_key(&path);
+                let disk_key = path_key(&disk);
+                let draft = path_key(&project.root.join("draft.go"));
+                let workspace = project.workspace(&["a.go", "b.go"], false);
+                let package = workspace.package_of_file(&path).unwrap();
+                let cache = SharedDiskCache::default();
+                let mut parser = Parser::new();
+                parser
+                    .set_language(&tree_sitter_go::LANGUAGE.into())
+                    .unwrap();
+                let parser_source = cache.load(&mut parser, &path, None, None).unwrap();
+                let source = parser_source.into_indexed();
+                let declarations =
+                    Arc::new(SharedDeclarations::collect(&source, &SHARED_LOAD).unwrap());
+                let fingerprint = source.fingerprint();
+                let equivalent_proof = equivalent_disk
+                    .then(|| (FileObservation::read(&path).unwrap(), fingerprint));
+                let disk_source = cache
+                    .load(&mut parser, &disk, None, None)
+                    .unwrap()
+                    .into_indexed();
+                let disk_declarations =
+                    Arc::new(SharedDeclarations::collect(&disk_source, &SHARED_LOAD).unwrap());
+                let disk_fingerprint = disk_source.fingerprint();
+                let disk_proof = Some((FileObservation::read(&disk).unwrap(), disk_fingerprint));
+                let files = vec![
+                    PackageDeclFile {
+                        path,
+                        key: key.clone(),
+                        declarations,
+                    },
+                    PackageDeclFile {
+                        path: disk,
+                        key: disk_key.clone(),
+                        declarations: disk_declarations,
+                    },
+                ];
+                cache.overlay_package_changed(&key, Some(Some((1, 1))), None, None, false);
+                let epoch = cache.package_view_epoch().unwrap();
+                let exact = PackageDeclKey::new(
+                    &workspace,
+                    package,
+                    &files,
+                    [
+                        (key.clone(), (!equivalent_disk).then_some((1, 1))),
+                        (disk_key.clone(), None),
+                    ]
+                        .into_iter()
+                        .map(|(key, overlay)| {
+                            (
+                                key,
+                                PackageFileRevision {
+                                    overlay,
+                                    reliable_declarations: true,
+                                    reliable_package_scope: true,
+                                    content: DeclarationIdentity::Source([1; 32]),
+                                },
+                            )
+                        })
+                        .collect(),
+                    if equivalent_disk {
+                        PackageDeclOrigin::Disk
+                    } else {
+                        PackageDeclOrigin::Overlay(Some(1))
+                    },
+                );
+                let proof = PackageIndexProof {
+                    epoch: Some(epoch),
+                    verify_for_live_view: false,
+                    observations: vec![
+                        PackageInputObservation {
+                            disk: equivalent_proof,
+                            fingerprint,
+                        },
+                        PackageInputObservation {
+                            disk: disk_proof,
+                            fingerprint: disk_fingerprint,
+                        },
+                    ],
+                };
+                let live = LivePackageKey {
+                    graph: 1,
+                    id: package.id.clone(),
+                };
+                let (entered, blocked) = bounded(1);
+                let (resume, released) = bounded(1);
+                let timeout = Duration::from_secs(5);
+                cache.set_hook(Some(Arc::new(move |_, event| {
+                    if event == CacheEvent::PackageIndexCollected {
+                        entered.send(()).unwrap();
+                        released.recv_timeout(timeout).unwrap();
+                    }
+                })));
+                let mutate = || {
+                    blocked.recv_timeout(timeout).unwrap();
+                    match change {
+                        "selection" => cache.overlay_package_changed(
+                            &draft,
+                            Some(Some((2, 1))),
+                            None,
+                            Some("sample"),
+                            false,
+                        ),
+                        "overlay declaration" => cache.overlay_package_changed(
+                            &key,
+                            Some(Some((1, 2))),
+                            None,
+                            None,
+                            false,
+                        ),
+                        "unwatched disk equivalent to overlay" => {
+                            project.write("a.go", "package sample\nvar ChangedOnDisk string\n");
+                        }
+                        _ => {
+                            project.write("b.go", "package sample\nvar ChangedOnDisk string\n");
+                        }
+                    }
+                    resume.send(()).unwrap();
+                };
+
+                if background {
+                    let revisions = vec![
+                        PackageViewFile {
+                            key: key.clone(),
+                            overlay: Some((1, 1)),
+                            disk: None,
+                            fingerprint,
+                        },
+                        PackageViewFile {
+                            key: disk_key,
+                            overlay: None,
+                            disk: disk_proof,
+                            fingerprint: disk_fingerprint,
+                        },
+                    ];
+                    let err = cache
+                        .build_package_view(
+                            epoch,
+                            live.clone(),
+                            package.directory_and_name().0.to_owned(),
+                            files,
+                            revisions,
+                            exact,
+                            proof,
+                            None,
+                        )
+                        .err()
+                        .expect("background build should be deferred");
+                    let pending = err.downcast::<SharedLoadPending>().unwrap();
+                    mutate();
+                    let deadline = Instant::now() + timeout;
+                    while !pending.ready() && Instant::now() < deadline {
+                        let _ = cache.wake().recv_timeout(Duration::from_millis(10));
+                    }
+                    assert!(pending.ready());
+                } else {
+                    thread::scope(|scope| {
+                        let cache = &cache;
+                        let worker = scope.spawn(move || {
+                            cache
+                                .package_index(exact, &files, proof, true, &SHARED_LOAD)
+                                .unwrap()
+                                .unwrap()
+                        });
+                        mutate();
+                        let result = worker.join().unwrap();
+                        assert!(!result.current, "{change}");
+                        assert_eq!(
+                            result.index.candidates(PackageLookup::Symbol("Old", None)),
+                            [0]
+                        );
+                        let weak = Arc::downgrade(&result.index);
+                        drop(result);
+                        assert!(weak.upgrade().is_none());
+                    });
+                }
+                assert_eq!(cache.overlay_package_index_count(), 0);
+                if equivalent_disk {
+                    assert_eq!(cache.package_views.lock().unwrap().exact.cached.len(), 0);
+                }
+                assert!(cache.live_package_index(&live, None).is_none());
+            }
+        }
     }
 }
 
 impl SharedDiskCache {
+    pub(in crate::semantic) fn has_package_index(&self, package_id: &str) -> bool {
+        self.package_views.try_lock().is_ok_and(|views| {
+            views
+                .exact
+                .cached
+                .iter()
+                .any(|(key, _, _)| key.id == package_id)
+        })
+    }
+
+    pub(in crate::semantic) fn package_index(
+        &self,
+        key: PackageDeclKey,
+        files: &[PackageDeclFile],
+        proof: PackageIndexProof,
+        populate: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<PreparedPackageIndex>> {
+        {
+            let mut views = if populate {
+                self.package_views.lock().unwrap()
+            } else if let Ok(views) = self.package_views.try_lock() {
+                views
+            } else {
+                return Ok(None);
+            };
+            check_cancelled(cancelled)?;
+            if views.exact.current(&key, proof.epoch)
+                && let Some(entry) = views.exact.cached.get(&key)
+            {
+                let index = entry.index.clone();
+                drop(views);
+                return Ok(Some(PreparedPackageIndex {
+                    index,
+                    current: !proof.verify_for_live_view || proof.disk_is_current(files),
+                }));
+            }
+            if !populate {
+                return Ok(None);
+            }
+        }
+
+        let index = Arc::new(PackageDeclIndex::collect(files, &key.name, cancelled)?);
+        check_cancelled(cancelled)?;
+        #[cfg(test)]
+        if let Some((path, _)) = key.files.first() {
+            self.test_event(path, CacheEvent::PackageIndexCollected);
+        }
+        let overlay = key.origin != PackageDeclOrigin::Disk;
+        if (overlay || proof.verify_for_live_view) && !proof.disk_is_current(files) {
+            return Ok(Some(PreparedPackageIndex {
+                index,
+                current: false,
+            }));
+        }
+        let mut key_bytes = key.cache_weight();
+        if overlay {
+            // Charge reverse-map paths and weak links to their dependents.
+            let link_weight = |path: &PathBuf| {
+                size_of::<(PathBuf, Vec<Weak<PackageDeclKey>>)>()
+                    + path.capacity()
+                    + size_of::<Weak<PackageDeclKey>>()
+            };
+            key_bytes += size_of::<ExactPackageIndex>()
+                + proof.observations.capacity() * size_of::<PackageInputObservation>()
+                + key
+                    .files
+                    .iter()
+                    .map(|(path, _)| link_weight(path))
+                    .sum::<usize>()
+                + link_weight(&key.directory);
+        }
+        let index_bytes = index.cache_weight();
+        let weight = key_bytes + index_bytes;
+        let mut views = self.package_views.lock().unwrap();
+        if !views.exact.current(&key, proof.epoch) {
+            return Ok(Some(PreparedPackageIndex {
+                index,
+                current: false,
+            }));
+        }
+        if let Some(entry) = views.exact.cached.get(&key) {
+            return Ok(Some(PreparedPackageIndex {
+                index: entry.index.clone(),
+                current: true,
+            }));
+        }
+        if weight <= PACKAGE_INDEX_ITEM_BYTES {
+            let observations = if overlay {
+                proof.observations
+            } else {
+                Vec::new()
+            };
+            let retired = views.exact.insert(
+                Arc::new(key),
+                ExactPackageIndex {
+                    index: index.clone(),
+                    observations,
+                },
+                weight,
+            );
+            drop(views);
+            retired.report(CacheKind::PackageIndexes);
+        } else {
+            drop(views);
+            trace::oversized_package(
+                CacheKind::PackageIndexes,
+                &key.id,
+                files.len(),
+                index_bytes,
+                key_bytes,
+            );
+        }
+        Ok(Some(PreparedPackageIndex {
+            index,
+            current: true,
+        }))
+    }
+
+    #[cfg(test)]
+    pub(in crate::semantic) fn overlay_package_index_count(&self) -> usize {
+        self.package_views
+            .lock()
+            .unwrap()
+            .exact
+            .cached
+            .iter()
+            .filter(|(key, _, _)| key.origin != PackageDeclOrigin::Disk)
+            .count()
+    }
+
     #[cfg(test)]
     pub(in crate::semantic) fn package_index_weights(
         &self,
         key: &LivePackageKey,
         index: &Arc<PackageDeclIndex>,
     ) -> (Option<usize>, Option<usize>) {
-        let exact = self
-            .package_indexes
-            .lock()
-            .unwrap()
-            .entries
-            .values()
-            .find_map(|(_, bytes, entry)| Arc::ptr_eq(entry, index).then_some(*bytes));
-        let live = self
-            .package_views
-            .lock()
-            .unwrap()
+        let views = self.package_views.lock().unwrap();
+        let exact = views
+            .exact
             .cached
-            .entries
-            .get(key)
-            .and_then(|(_, bytes, view)| Arc::ptr_eq(&view.index, index).then_some(*bytes));
+            .iter()
+            .find_map(|(_, bytes, entry)| Arc::ptr_eq(&entry.index, index).then_some(bytes));
+        let live = views
+            .cached
+            .peek(key)
+            .filter(|view| Arc::ptr_eq(&view.index, index))
+            .and_then(|_| views.cached.weight(key));
         (exact, live)
     }
 
@@ -254,25 +836,39 @@ impl SharedDiskCache {
         &self,
         epoch: u64,
         key: LivePackageKey,
+        directory: PathBuf,
+        name: String,
+        overlay: bool,
         files: Vec<PackageViewFile>,
         index: Arc<PackageDeclIndex>,
     ) {
         let bytes = index.cache_weight()
             + size_of::<CapturedPackageView>()
             + key.id.capacity()
+            + directory.capacity()
+            + name.capacity()
             + files.capacity() * size_of::<PackageViewFile>()
             + files.iter().map(|file| file.key.capacity()).sum::<usize>();
         if bytes > PACKAGE_INDEX_ITEM_BYTES {
             return;
         }
-        let mut views = self.package_views.lock().unwrap();
-        if epoch == views.epoch {
-            views.captured.insert_untracked(
-                key,
-                Arc::new(CapturedPackageView { index, files }),
-                bytes,
-            );
-        }
+        let retired = {
+            let mut views = self.package_views.lock().unwrap();
+            (epoch == views.epoch).then(|| {
+                views.captured.insert_untracked(
+                    key,
+                    Arc::new(CapturedPackageView {
+                        index,
+                        files,
+                        directory,
+                        name,
+                        overlay,
+                    }),
+                    bytes,
+                )
+            })
+        };
+        drop(retired);
     }
 
     pub(in crate::semantic) fn has_fresh_package_type_locations(
@@ -323,12 +919,15 @@ impl SharedDiskCache {
         epoch: u64,
         key: LivePackageKey,
         directory: PathBuf,
+        name: String,
         files: Arc<[PackageViewFile]>,
         index: Arc<PackageDeclIndex>,
         stub_key: Option<Digest>,
     ) -> Option<Arc<LivePackageView>> {
-        let view =
-            self.install_package_view(epoch, LivePackageView::new(key, directory, files, index))?;
+        let view = self.install_package_view(
+            epoch,
+            LivePackageView::new(key, directory, name, files, index),
+        )?;
         if let Some(locator) = stub_key {
             self.enqueue_package_stub(locator, &view, &view.index, &view.files);
         }
@@ -344,6 +943,7 @@ impl SharedDiskCache {
         let proof_bytes = size_of::<LivePackageView>()
             + 2 * view.key.id.capacity()
             + view.directory.capacity()
+            + view.name.capacity()
             + view.files.len() * size_of::<PackageViewFile>()
             + view
                 .files
@@ -369,7 +969,9 @@ impl SharedDiskCache {
             return None;
         }
         let view = Arc::new(view);
-        views.insert(view.clone(), weight);
+        let retired = views.insert(view.clone(), weight);
+        drop(views);
+        retired.report(CacheKind::LivePackageIndexes);
         Some(view)
     }
 
@@ -381,10 +983,12 @@ impl SharedDiskCache {
         files: Vec<PackageDeclFile>,
         revisions: Vec<PackageViewFile>,
         exact_key: PackageDeclKey,
-        package_name: String,
+        mut exact_proof: PackageIndexProof,
         stub_key: Option<Digest>,
     ) -> Result<Option<Arc<PackageDeclIndex>>> {
         let revisions: Arc<[PackageViewFile]> = revisions.into();
+        let name = exact_key.name.clone();
+        exact_proof.verify_for_live_view = true;
         let (flight, slot) = {
             let mut views = self.package_views.lock().unwrap();
             if let Some(view) = views.cached.get(&key) {
@@ -419,19 +1023,17 @@ impl SharedDiskCache {
             None,
             Box::new(move |_| {
                 let mut abort = abort;
-                if let Ok(Some(index)) =
-                    cache.package_index(exact_key, &files, &package_name, true, &SHARED_LOAD)
-                    && files.iter().zip(revisions.iter()).all(|(file, revision)| {
-                        revision.disk.is_none_or(|(observation, _)| {
-                            FileObservation::read(&file.path).ok() == Some(observation)
-                        })
-                    })
+                if let Ok(Some(prepared)) =
+                    cache.package_index(exact_key, &files, exact_proof, true, &SHARED_LOAD)
+                    && prepared.current
                 {
+                    let index = prepared.index;
                     let stub_key = stub_key.filter(|_| index.current_type_sites(&files));
                     cache.publish_package_view(
                         epoch,
                         key.clone(),
                         directory,
+                        name,
                         revisions,
                         index,
                         stub_key,
@@ -455,6 +1057,7 @@ impl SharedDiskCache {
         key: &LivePackageKey,
         locator: Digest,
         directory: &Path,
+        name: &str,
         paths: &[PathBuf],
         memo: &QueryReadMemo,
         lookup: Option<PackageLookup<&str>>,
@@ -489,6 +1092,7 @@ impl SharedDiskCache {
         let pending = SharedLoadPending::new(flight.finished.clone());
         let key = key.clone();
         let directory = directory.to_owned();
+        let name = name.to_owned();
         let paths = paths.to_owned();
         let cache = self.clone();
         if matches!(lookup, Some(PackageLookup::TypeLocation(_))) {
@@ -518,7 +1122,8 @@ impl SharedDiskCache {
                     }
                     let publish = trace::verbose_now();
                     if let Some((files, index, revision)) = record {
-                        let mut view = LivePackageView::new(key.clone(), directory, files, index);
+                        let mut view =
+                            LivePackageView::new(key.clone(), directory, name, files, index);
                         view.persistent = OnceLock::from((locator, revision));
                         view.loaded_from_record = true;
                         view.load_timing =
@@ -619,15 +1224,19 @@ impl SharedDiskCache {
         {
             views.epoch += 1;
         }
-        if let Some(affected) = views.contents.get(&fingerprint).cloned() {
+        let retired = if let Some(affected) = views.contents.get(&fingerprint).cloned() {
             for view in affected.iter().filter_map(Weak::upgrade) {
                 view.valid.store(false, Ordering::Release);
                 if let Some(&(key, revision)) = view.persistent.get() {
                     super::persistent::invalidate_package_stub(key, revision);
                 }
             }
-            views.revoke(affected);
-        }
+            views.revoke(affected)
+        } else {
+            Vec::new()
+        };
+        drop(views);
+        drop(retired);
     }
 
     fn finish_package_view(&self, key: &LivePackageKey, flight: &Arc<Flight<()>>) {
@@ -644,32 +1253,87 @@ impl SharedDiskCache {
 
     pub(in crate::semantic) fn clear_package_views(&self) {
         let mut views = self.package_views.lock().unwrap();
-        for view in views
+        let live = views
             .directories
             .values()
             .flatten()
             .filter_map(Weak::upgrade)
-        {
+            .collect::<Vec<_>>();
+        for view in &live {
             view.valid.store(false, Ordering::Release);
         }
         let epoch = views.epoch + 1;
-        *views = PackageViews {
-            epoch,
-            ..PackageViews::default()
-        };
+        let mut exact = std::mem::take(&mut views.exact);
+        let retired = exact
+            .cached
+            .retain(|key, _| key.origin == PackageDeclOrigin::Disk);
+        exact.paths.clear();
+        exact.directories.clear();
+        exact.changes.clear();
+        exact.history_floor = epoch;
+        let previous = std::mem::replace(
+            &mut *views,
+            PackageViews {
+                epoch,
+                exact,
+                ..PackageViews::default()
+            },
+        );
+        drop(views);
+        drop((previous, live, retired));
     }
 
     pub(in crate::semantic) fn invalidate_package_path(&self, key: &Path, directory: bool) {
+        drop(self.take_package_path(key, directory));
+    }
+
+    pub(super) fn take_package_path(&self, key: &Path, directory: bool) -> RetiredPackageViews {
+        self.package_views
+            .lock()
+            .unwrap()
+            .invalidate(PackageChange {
+                path: key.to_owned(),
+                selection: if directory {
+                    SelectionChange::Directory
+                } else {
+                    SelectionChange::None
+                },
+            })
+    }
+
+    pub(in crate::semantic) fn overlay_package_changed(
+        &self,
+        key: &Path,
+        revision: Option<Option<(u64, u64)>>,
+        old_draft: Option<&str>,
+        new_draft: Option<&str>,
+        pending_selection: bool,
+    ) {
         let mut views = self.package_views.lock().unwrap();
-        views.epoch += 1;
-        if let Some(affected) = views.paths.remove(key) {
-            views.revoke(affected);
+        if let Some(revision) = revision {
+            if let Some(active) = views.exact.active.get_mut(key) {
+                *active = revision;
+            } else {
+                views.exact.active.insert(key.to_owned(), revision);
+            }
+        } else {
+            views.exact.active.remove(key);
         }
-        if directory
-            && let Some(dir) = key.parent()
-            && let Some(affected) = views.directories.remove(dir)
-        {
-            views.revoke(affected);
+        let selection = if pending_selection {
+            SelectionChange::Directory
+        } else if old_draft != new_draft {
+            SelectionChange::Drafts([old_draft.map(Into::into), new_draft.map(Into::into)])
+        } else {
+            SelectionChange::None
+        };
+        let retired = views.invalidate(PackageChange {
+            path: key.to_owned(),
+            selection,
+        });
+        drop(views);
+        if !retired._exact.is_empty() || !retired._live.is_empty() || !retired._captured.is_empty() {
+            self.overlay_reclaimer
+                .retire(RetiredOverlay::Packages { _views: retired });
         }
     }
 
@@ -677,7 +1341,8 @@ impl SharedDiskCache {
         &self,
         key: &Path,
         revision: Option<(FileObservation, u64)>,
-    ) {
+        known_change: bool,
+    ) -> RetiredPackageViews {
         let mut views = self.package_views.lock().unwrap();
         let different = |files: &[PackageViewFile]| {
             files
@@ -692,17 +1357,79 @@ impl SharedDiskCache {
             .filter(|view| view.upgrade().is_some_and(|view| different(&view.files)))
             .cloned()
             .collect::<Vec<_>>();
-        if !affected.is_empty() || views.building.values().any(|build| different(&build.files)) {
+        let exact = views
+            .exact
+            .paths
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .filter(|exact| {
+                views
+                    .exact
+                    .cached
+                    .peek(exact.as_ref())
+                    .is_some_and(|entry| {
+                        exact.files.iter().zip(&entry.observations).any(
+                            |((path, proof), observed)| {
+                                path == key && proof.overlay.is_none() && observed.disk != revision
+                            },
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        if known_change
+            || !exact.is_empty()
+            || !affected.is_empty()
+            || views.building.values().any(|build| different(&build.files))
+        {
             views.epoch += 1;
-            views.revoke(affected);
+            let epoch = views.epoch;
+            views.exact.note_change(
+                epoch,
+                PackageChange {
+                    path: key.to_owned(),
+                    selection: SelectionChange::None,
+                },
+            );
+        }
+        RetiredPackageViews {
+            _exact: views.exact.remove(exact),
+            _live: views.revoke(affected),
+            _captured: views
+                .captured
+                .retain(|_, view| !view.overlay || !different(&view.files)),
         }
     }
 
-    pub(super) fn invalidate_package_content(&self, fingerprint: u64) {
+    pub(super) fn invalidate_package_content(&self, fingerprint: u64) -> RetiredPackageViews {
         let mut views = self.package_views.lock().unwrap();
         views.epoch += 1;
-        if let Some(affected) = views.contents.remove(&fingerprint) {
-            views.revoke(affected);
+        views.exact.history_floor = views.epoch;
+        let keys = views
+            .exact
+            .cached
+            .iter()
+            .filter(|(_, _, entry)| {
+                entry
+                    .observations
+                    .iter()
+                    .any(|proof| proof.fingerprint == fingerprint)
+            })
+            .map(|(key, _, _)| key.clone())
+            .collect();
+        let exact = views.exact.remove(keys);
+        let affected = views.contents.remove(&fingerprint).unwrap_or_default();
+        RetiredPackageViews {
+            _exact: exact,
+            _live: views.revoke(affected),
+            _captured: views.captured.retain(|_, view| {
+                !view.overlay
+                    || !view
+                        .files
+                        .iter()
+                        .any(|file| file.fingerprint == fingerprint)
+            }),
         }
     }
 }

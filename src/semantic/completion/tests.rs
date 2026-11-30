@@ -1862,6 +1862,9 @@ fn parallel_scan_hands_off_text_and_keeps_the_graphs_first_declaration() {
 
 #[test]
 fn declaration_parse_preserves_signatures_initializers_and_source_ranges() {
+    use super::sdk_names::{scan_function_bodies, scan_function_bodies_cancellable, scan_names};
+    use std::sync::atomic::AtomicBool;
+
     let (_, mut engine, path) = engine();
     let text = concat!(
         "package sample\n",
@@ -1872,15 +1875,30 @@ fn declaration_parse_preserves_signatures_initializers_and_source_ranges() {
         "}\n",
         "var Initial = func() int { return 7 }\n",
         "func (Receiver) F(x int) { _ = x }\n",
+        "func Empty() {}\n",
         "type Receiver int\n",
     );
-    let names = super::sdk_names::scan_names(text).unwrap();
-    assert_eq!(names.bodies.len(), 2);
-    assert!(text[names.bodies[0].clone()].contains("return struct"));
-    assert!(!text[names.bodies[0].clone()].contains("Initial"));
+    let bodies = scan_function_bodies(text).unwrap();
+    assert_eq!(
+        bodies
+            .iter()
+            .map(|body| &text[body.clone()])
+            .collect::<Vec<_>>(),
+        [
+            "\n    _ = `foo { } // quote`\n    return struct{ Field T }{x}\n",
+            " _ = x "
+        ]
+    );
+    let active = AtomicBool::new(false);
+    assert_eq!(
+        scan_function_bodies_cancellable(text, Some(&active)).unwrap(),
+        Some(bodies.clone())
+    );
+    let cancelled = AtomicBool::new(true);
+    assert!(scan_function_bodies_cancellable(text, Some(&cancelled)).is_err());
     let parser = &mut engine.state.parser;
     let (indexed, elided) =
-        Source::parse_declarations(parser, path.clone(), text.into(), &names.bodies).unwrap();
+        Source::parse_declarations(parser, path.clone(), text.into(), &bodies).unwrap();
     let full = Source::parse(parser, path, text.into(), None).unwrap();
     assert!(elided);
     let make = |source: &Source| {
@@ -1905,10 +1923,12 @@ fn declaration_parse_preserves_signatures_initializers_and_source_ranges() {
     for bad in [
         "package sample\nvar (Foo int\n",
         "package sample\nfunc (Bad int] LooksLikeMethod() {}\n",
+        "package sample\nfunc Open() {\n",
         "package sample\nvar Text = `unclosed\n",
         "package sample\nvar A = \"unclosed\n",
     ] {
-        assert!(super::sdk_names::scan_names(bad).is_none());
+        assert!(scan_names(bad).is_none());
+        assert!(scan_function_bodies(bad).is_none());
     }
 }
 

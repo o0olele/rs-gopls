@@ -445,6 +445,39 @@ mod tests {
     }
 
     #[test]
+    fn prefilter_retains_only_top_level_names_and_defers_on_unclosed_bodies() {
+        let project = TestProject::new();
+        let text = format!(
+            concat!(
+                "package p\r\n",
+                "type localType int\r\n",
+                "var Table = []string{{\"{}\", `func Decoy() {{}}`}}\r\n",
+                "func Exported() {{\r\n    var BodyOnly int\r\n}}\r\n",
+            ),
+            "x".repeat(4096)
+        );
+        let path = project.write("names.go", &text);
+        let broken = project.write("broken.go", "package p\nfunc Unclosed() {\n");
+        let disk = SharedDiskCache::default();
+        let text = disk.read(&path, None, None).unwrap();
+        let names = FileNames::from_read(&text, None).unwrap().unwrap();
+        assert!(names.may_export(|name| name == "Exported", None));
+        assert!(names.may_declare("Table"));
+        assert!(names.may_declare("localType"));
+        assert!(names.may_declare_type("localType"));
+        assert!(!names.may_declare_type("Table"));
+        assert!(!names.may_declare("Decoy"));
+        assert!(!names.may_declare("BodyOnly"));
+        let cancelled = AtomicBool::new(true);
+        assert!(FileNames::from_read(&text, Some(&cancelled)).is_err());
+
+        let text = disk.read(&broken, None, None).unwrap();
+        let names = FileNames::from_read(&text, None).unwrap().unwrap();
+        assert!(names.names.is_none());
+        assert!(names.may_export(|_| false, None));
+    }
+
+    #[test]
     fn cancelled_prefilter_detaches_from_a_shared_read() {
         let project = TestProject::new();
         let path = project.write("package.go", "package p\nvar Exported int\n");

@@ -642,11 +642,7 @@ impl SharedDiskCache {
         generation: u64,
         output: &InlineDeclarations,
     ) -> Result<()> {
-        let key = ContentKey {
-            fingerprint: text.fingerprint,
-            text: text.text.text.clone(),
-            overlay_syntax: None,
-        };
+        let key = ContentKey::disk(text.fingerprint, text.text.text.clone());
         let producer = DeclarationProducer::Stub;
         // This job was admitted with the text stage.
         let request =
@@ -796,7 +792,7 @@ impl SharedDiskCache {
             revision,
             path,
             text,
-            key.fingerprint,
+            key.fingerprint(),
         ))
     }
 
@@ -845,7 +841,7 @@ impl SharedDiskCache {
         source: &IndexedSource,
         memo: &QueryReadMemo,
     ) -> Result<Arc<SharedPresentation>> {
-        let key = Self::presentation_source_key(source);
+        let key = ContentKey::for_source(source);
         self.project_presentation_foreground(&source.path, &key, memo, Some(source))
     }
 
@@ -932,7 +928,7 @@ impl SharedDiskCache {
             self.validate_artifact(path, &text, memo, ParsedArtifact::Declarations, persist)?;
         }
         let declarations = result?;
-        let prepared = PreparedDeclarations::from_text(path, declarations, text, key.fingerprint);
+        let prepared = PreparedDeclarations::from_text(path, declarations, text, key.fingerprint());
         if projected_by_worker || cold_text {
             self.enqueue_file_stub(&prepared);
         }
@@ -993,14 +989,7 @@ impl SharedDiskCache {
         if let Some(declarations) = source.cached_overlay_declarations() {
             return Ok(declarations.clone());
         }
-        // Open documents already have a unique immutable syntax revision. Key
-        // their exact overlays without hashing the document on the main loop.
-        let overlay_syntax = source.document_version.map(|_| source.syntax_revision);
-        let key = ContentKey {
-            fingerprint: overlay_syntax.map_or_else(|| source.fingerprint(), |_| 0),
-            text: source.text.clone(),
-            overlay_syntax,
-        };
+        let key = ContentKey::for_source(source);
         let declarations =
             self.declarations_foreground(&source.path, &key, memo, None, Some(source))?;
         source.remember_file_index(declarations.index.clone());

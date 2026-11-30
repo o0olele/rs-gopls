@@ -21,6 +21,7 @@ type PresentationFlight = Flight<Arc<SharedPresentation>>;
 pub(super) struct PresentationCache {
     cached: Lru<ContentKey, Arc<SharedPresentation>>,
     loading: HashMap<ContentKey, Arc<PresentationFlight>>,
+    overlays: ActiveOverlays,
 }
 
 impl Default for PresentationCache {
@@ -28,11 +29,21 @@ impl Default for PresentationCache {
         Self {
             cached: Lru::new(PRESENTATION_ENTRIES, PRESENTATION_BYTES),
             loading: HashMap::new(),
+            overlays: ActiveOverlays::default(),
         }
     }
 }
 
 impl PresentationCache {
+    pub(super) fn set_overlay(
+        &mut self,
+        path: &Path,
+        source: Option<&IndexedSource>,
+    ) -> Option<(ContentKey, Arc<SharedPresentation>)> {
+        let previous = self.overlays.update(path, source)?;
+        self.cached.remove_entry(&previous)
+    }
+
     pub(super) fn request(
         &mut self,
         key: &ContentKey,
@@ -61,20 +72,23 @@ impl PresentationCache {
         &mut self,
         key: ContentKey,
         result: Result<Arc<SharedPresentation>>,
-    ) -> Retired<Arc<SharedPresentation>> {
+    ) -> (
+        Retired<ContentKey, Arc<SharedPresentation>>,
+        Arc<PresentationFlight>,
+    ) {
         let flight = self
             .loading
             .remove(&key)
             .expect("registered display flight");
         let retired = match &result {
-            Ok(display) => {
-                let weight = display.cache_weight() + key.text.capacity();
+            Ok(display) if self.overlays.admits(&key) => {
+                let weight = display.cache_weight().saturating_add(key.source_capacity());
                 self.cached.insert(key, display.clone(), weight)
             }
-            Err(_) => Retired::empty(),
+            _ => Retired::empty(),
         };
         flight.finish(result);
-        retired
+        (retired, flight)
     }
 }
 
@@ -116,7 +130,7 @@ impl SharedDiskCache {
         parser: &mut Parser,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Arc<SharedPresentation>> {
-        let key = Self::presentation_source_key(source);
+        let key = ContentKey::for_source(source);
         self.project_presentation(parser, &source.path, &key, Some(source), cancelled)
     }
 
@@ -128,15 +142,6 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Arc<SharedPresentation>> {
         self.project_presentation(parser, path, &ContentKey::new(text), None, cancelled)
-    }
-
-    pub(super) fn presentation_source_key(source: &IndexedSource) -> ContentKey {
-        let overlay_syntax = source.document_version.map(|_| source.syntax_revision);
-        ContentKey {
-            fingerprint: overlay_syntax.map_or_else(|| source.fingerprint(), |_| 0),
-            text: source.text.clone(),
-            overlay_syntax,
-        }
     }
 
     fn project_presentation(
@@ -199,7 +204,7 @@ impl SharedDiskCache {
         move |parser| {
             let mut abort = abort;
             let result = cache.build_presentation(parser, &path, &key, overlay, trace);
-            let retired = cache.presentation.lock().unwrap().finish(key, result);
+            let (retired, _flight) = cache.presentation.lock().unwrap().finish(key, result);
             abort.0.take();
             retired.report(CacheKind::Presentation);
         }
@@ -225,11 +230,11 @@ impl SharedDiskCache {
             Some(source) => (source.into_indexed(), false),
             None => {
                 let (source, recovered) = trace::measure(trace, FlightPhase::Parse, None, || {
-                    if let Some(bodies) = scan_function_bodies(&key.text)
+                    if let Some(bodies) = scan_function_bodies(key.disk_text())
                         && let Some(source) = Source::try_parse_dependency_declarations(
                             parser,
                             path,
-                            key.text.clone(),
+                            key.disk_text().clone(),
                             &bodies,
                             &SHARED_LOAD,
                         )?
@@ -237,7 +242,7 @@ impl SharedDiskCache {
                     {
                         return Ok((source, false));
                     }
-                    Source::parse_cancellable(parser, path, key.text.clone(), &SHARED_LOAD)
+                    Source::parse_cancellable(parser, path, key.disk_text().clone(), &SHARED_LOAD)
                         .map(|source| (source, true))
                 })?;
                 let source = IndexedSource::new(source, None);
@@ -458,8 +463,271 @@ fn collect_member_names<'tree>(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
+    use lsp_types::{Position, TextDocumentContentChangeEvent};
+
     use super::*;
+    use crate::semantic::{Engine, source::LARGE_OPEN_BYTES};
     use crate::test_support::TestProject;
+
+    fn edit_overlay(engine: &mut Engine, path: &Path, version: i32, text: String) {
+        engine
+            .edit(
+                path,
+                &[TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text,
+                }],
+                version,
+            )
+            .unwrap();
+    }
+
+    fn has_projection(cache: &SharedDiskCache, key: &ContentKey) -> (bool, bool, bool) {
+        let (ordinary, large) = {
+            let parsed = cache.parsed.lock().unwrap();
+            (
+                parsed.declarations.ordinary.peek(key).is_some(),
+                parsed.declarations.large.peek(key).is_some(),
+            )
+        };
+        let presentation = cache
+            .presentation
+            .lock()
+            .unwrap()
+            .cached
+            .peek(key)
+            .is_some();
+        (ordinary, large, presentation)
+    }
+
+    #[test]
+    fn overlay_comment_and_body_edits_keep_one_projection_and_current_utf16_docs() {
+        let project = TestProject::new();
+        let path = project.root.join("p.go");
+        let key = path_key(&path);
+        let mut engine = Engine::new(project.root.clone());
+        let cache = engine.state.shared_disk.clone();
+        let mut parser = super::super::tests::parser();
+        let text = |comment: i32, body: i32| {
+            format!(
+                "package p\n{}// Value has revision {comment}.\nvar Value = \"😀\"; var Tail = 1\n\
+                 func F() int {{ local{body} := {body}; return local{body} }}\n",
+                "\n".repeat((comment % 2) as usize)
+            )
+        };
+        engine.open(path.clone(), text(0, 0), 1).unwrap();
+        let declaration_revision = engine.state.documents[&key].declaration_revision;
+        for i in 0..=60 {
+            let comment = (i + 1) / 2;
+            let source = &engine.state.documents[&key];
+            assert_eq!(source.declaration_revision, declaration_revision);
+            let projection_key = ContentKey::for_source(source);
+            let declarations = cache.source_declarations(source, None).unwrap();
+            let display = cache
+                .source_presentation(source, &mut parser, None)
+                .unwrap();
+            let value = declarations.index.symbols.declaration("Value").unwrap();
+            let tail = declarations.index.symbols.declaration("Tail").unwrap();
+            assert_eq!(
+                value.range.start,
+                Position::new((2 + comment % 2) as u32, 4)
+            );
+            assert_eq!(
+                tail.range.start,
+                Position::new(
+                    value.range.start.line,
+                    "var Value = \"😀\"; var ".encode_utf16().count() as u32
+                )
+            );
+            assert_eq!(
+                display.presentation[&value.range].documentation.as_deref(),
+                Some(format!("Value has revision {comment}.").as_str())
+            );
+            assert_eq!(has_projection(&cache, &projection_key), (true, false, true));
+            {
+                let parsed = cache.parsed.lock().unwrap();
+                assert_eq!(parsed.declarations.ordinary.len(), 1);
+                assert_eq!(
+                    parsed.declarations.ordinary.bytes,
+                    declarations.cache_weight()
+                );
+            }
+            assert_eq!(cache.presentation.lock().unwrap().cached.len(), 1);
+            let old_text = Arc::downgrade(&source.text);
+            let old_declarations = Arc::downgrade(&declarations);
+            let old_display = Arc::downgrade(&display);
+            drop(declarations);
+            drop(display);
+            if i == 60 {
+                edit_overlay(
+                    &mut engine,
+                    &path,
+                    62,
+                    "package p\nvar =\n\n// Value is recovered.\nvar Value int\n".to_owned(),
+                );
+            } else {
+                edit_overlay(&mut engine, &path, i + 2, text((i + 2) / 2, (i + 1) / 2));
+            }
+            assert_eq!(
+                has_projection(&cache, &projection_key),
+                (false, false, false)
+            );
+            cache.wait_for_overlay_retirement();
+            assert!(old_text.upgrade().is_none());
+            assert!(old_declarations.upgrade().is_none());
+            assert!(old_display.upgrade().is_none());
+        }
+        let source = &engine.state.documents[&key];
+        let recovered = cache.source_declarations(source, None).unwrap();
+        let display = cache
+            .source_presentation(source, &mut parser, None)
+            .unwrap();
+        let value = recovered.index.symbols.declaration("Value").unwrap();
+        assert!(!recovered.reliable_package_scope);
+        assert_eq!(value.range.start, Position::new(4, 4));
+        assert_eq!(
+            display.presentation[&value.range].documentation.as_deref(),
+            Some("Value is recovered.")
+        );
+        let projection_key = ContentKey::for_source(source);
+        engine.close(&path);
+        assert_eq!(
+            has_projection(&cache, &projection_key),
+            (false, false, false)
+        );
+    }
+
+    #[test]
+    fn late_overlay_flights_complete_for_subscribers_after_reopen() {
+        let project = TestProject::new();
+        let path = project.root.join("p.go");
+        let key = path_key(&path);
+        let mut engine = Engine::new(project.root.clone());
+        let cache = engine.state.shared_disk.clone();
+        let mut parser = super::super::tests::parser();
+        engine
+            .open(path.clone(), "package p\nvar Old int\n".to_owned(), 1)
+            .unwrap();
+        let old = engine.state.documents[&key].revision();
+        let old = old.into_indexed();
+        let old_key = ContentKey::for_source(&old);
+        let old_text = Arc::downgrade(&old.text);
+        let memo = QueryReadMemo::default();
+        engine.track_query_overlay(&memo, &path);
+        assert!(engine.query_overlays_current(&memo));
+        let producer = DeclarationProducer::Stub;
+        let SourceRequest::Produce(declarations_flight) = cache
+            .parsed
+            .lock()
+            .unwrap()
+            .request_declarations(&old_key, &cache.wake.0, producer, || Ok(()))
+        else {
+            panic!("first overlay declaration request must produce");
+        };
+        let SourceRequest::Produce(presentation_flight) = cache
+            .presentation
+            .lock()
+            .unwrap()
+            .request(&old_key, &cache.wake.0, || Ok(()))
+        else {
+            panic!("first overlay presentation request must produce");
+        };
+        let presentation =
+            cache.presentation_job(&path, &old_key, Some(&old), presentation_flight.trace);
+        engine.close(&path);
+        engine
+            .open(path.clone(), "package p\nvar New int\n".to_owned(), 1)
+            .unwrap();
+
+        let current = &engine.state.documents[&key];
+        let current_key = ContentKey::for_source(current);
+        cache.source_declarations(current, None).unwrap();
+        cache
+            .source_presentation(current, &mut parser, None)
+            .unwrap();
+        let declarations = cache.collect_declarations(&path, &old);
+        cache.publish_declarations(
+            &path,
+            &old_key,
+            producer,
+            declarations,
+            declarations_flight.trace,
+        );
+        presentation(&mut parser);
+        drop(old);
+        assert!(old_text.upgrade().is_none());
+
+        let declarations = declarations_flight.wait(None).unwrap();
+        let display = presentation_flight.wait(None).unwrap();
+        let old = declarations.index.symbols.declaration("Old").unwrap();
+        assert!(display.presentation.contains_key(&old.range));
+        assert!(!engine.query_overlays_current(&memo));
+        assert_eq!(has_projection(&cache, &old_key), (false, false, false));
+        assert_eq!(has_projection(&cache, &current_key), (true, false, true));
+    }
+
+    #[test]
+    fn pending_large_reopen_retires_old_projections_and_admits_only_the_committed_parse() {
+        let project = TestProject::new();
+        let path = project.root.join("p.go");
+        let key = path_key(&path);
+        let mut engine = Engine::new(project.root.clone());
+        let cache = engine.state.shared_disk.clone();
+        let mut parser = super::super::tests::parser();
+        let mut generated = "package p\n".to_owned();
+        for i in 0..5000 {
+            writeln!(generated, "var Symbol{i} int").unwrap();
+        }
+        assert!(generated.len() < LARGE_OPEN_BYTES);
+        engine.open(path.clone(), generated, 1).unwrap();
+        let old = &engine.state.documents[&key];
+        let old_key = ContentKey::for_source(old);
+        cache.source_declarations(old, None).unwrap();
+        cache.source_presentation(old, &mut parser, None).unwrap();
+        assert_eq!(has_projection(&cache, &old_key), (false, true, true));
+
+        engine
+            .open(
+                path.clone(),
+                format!("package p\n/*{}*/\n", " ".repeat(LARGE_OPEN_BYTES)),
+                2,
+            )
+            .unwrap();
+        assert!(engine.document_parse_pending(&path));
+        assert_eq!(has_projection(&cache, &old_key), (false, false, false));
+        edit_overlay(
+            &mut engine,
+            &path,
+            3,
+            "package p\nvar Latest int\n".to_owned(),
+        );
+        let result = engine
+            .open_parse_wake()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(engine.complete_open_parse(result).unwrap(), None);
+        let result = engine
+            .open_parse_wake()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            engine.complete_open_parse(result).unwrap(),
+            Some(path.clone())
+        );
+        let current = &engine.state.documents[&key];
+        let current_key = ContentKey::for_source(current);
+        let declarations = cache.source_declarations(current, None).unwrap();
+        assert!(declarations.index.symbols.declaration("Latest").is_some());
+        cache
+            .source_presentation(current, &mut parser, None)
+            .unwrap();
+        assert_eq!(has_projection(&cache, &current_key), (true, false, true));
+        engine.close(&path);
+        assert_eq!(has_projection(&cache, &current_key), (false, false, false));
+    }
 
     #[test]
     fn core_load_defers_display_and_concurrent_subscribers_share_it() {
@@ -534,7 +802,7 @@ mod tests {
         let display = cache
             .presentation_snapshot(&mut parser, &files[0], &texts[0], None)
             .unwrap();
-        let weight = display.cache_weight() + keys[0].text.capacity();
+        let weight = display.cache_weight() + keys[0].source_capacity();
         for (entries, bytes) in [(2, usize::MAX), (usize::MAX, 2 * weight)] {
             cache.presentation.lock().unwrap().cached = Lru::new(entries, bytes);
             for ordinal in [0, 1, 0, 2] {

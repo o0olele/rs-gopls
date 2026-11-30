@@ -19,6 +19,9 @@ pub(in crate::semantic) const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"RSGOSTUB";
 const PREFIX_SIZE: usize = 16;
 const HEADER_SIZE: usize = PREFIX_SIZE + 32;
+const METADATA_LENGTH: usize = HEADER_SIZE + 2 * size_of::<Digest>();
+const METADATA_START: usize = METADATA_LENGTH + size_of::<u32>();
+const RETAINED_BUFFER_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::semantic) enum RecordKind {
@@ -43,34 +46,121 @@ fn checksum(prefix: &[u8], payload: &[u8]) -> Digest {
     hash.finalize().into()
 }
 
-pub(in crate::semantic) fn encode_record(
+#[derive(Default)]
+pub(super) struct RecordBuffers {
+    record: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl RecordBuffers {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.record
+    }
+
+    pub(super) fn capacities(&self) -> (usize, usize) {
+        (self.record.capacity(), self.scratch.capacity())
+    }
+
+    pub(super) fn reset(&mut self) {
+        reset_buffer(&mut self.record);
+        self.reset_scratch();
+    }
+
+    pub(super) fn reset_scratch(&mut self) {
+        reset_buffer(&mut self.scratch);
+    }
+
+    fn begin(&mut self, kind: RecordKind, key: &Digest, revision: &Digest) {
+        self.record.clear();
+        self.record.extend(MAGIC);
+        self.record.extend(SCHEMA_VERSION.to_le_bytes());
+        self.record.extend([kind as u8, 0]);
+        self.record.resize(HEADER_SIZE, 0);
+        self.record.extend(key);
+        self.record.extend(revision);
+        self.record.resize(METADATA_START, 0);
+    }
+
+    fn finish(&mut self, metadata_len: usize) {
+        let payload_len = (self.record.len() - HEADER_SIZE) as u32;
+        self.record[12..PREFIX_SIZE].copy_from_slice(&payload_len.to_le_bytes());
+        self.record[METADATA_LENGTH..METADATA_START]
+            .copy_from_slice(&(metadata_len as u32).to_le_bytes());
+        let hash = checksum(&self.record[..PREFIX_SIZE], &self.record[HEADER_SIZE..]);
+        self.record[PREFIX_SIZE..HEADER_SIZE].copy_from_slice(&hash);
+    }
+
+    pub(super) fn file(
+        &mut self,
+        key: &Digest,
+        revision: &Digest,
+        source: super::SourceRevision,
+        fingerprint: u64,
+        spellings: &Option<InterfaceSpellings>,
+        declarations: &SharedDeclarations,
+    ) -> Option<()> {
+        self.begin(RecordKind::File, key, revision);
+        super::encode_revision(&mut self.record, source, fingerprint);
+        wire::append(spellings, &mut self.record, &mut self.scratch)?;
+        let metadata_len = self.record.len() - METADATA_START;
+        wire::append(declarations, &mut self.record, &mut self.scratch)?;
+        self.finish(metadata_len);
+        Some(())
+    }
+
+    pub(super) fn package(
+        &mut self,
+        key: &Digest,
+        revision: &Digest,
+        metadata: impl FnOnce(&mut Vec<u8>) -> Option<()>,
+        index: &PackageDeclIndex,
+    ) -> Option<()> {
+        self.begin(RecordKind::Package, key, revision);
+        metadata(&mut self.record)?;
+        let metadata_len = self.record.len() - METADATA_START;
+        wire::append(index, &mut self.record, &mut self.scratch)?;
+        self.finish(metadata_len);
+        Some(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw(
+        &mut self,
+        kind: RecordKind,
+        key: &Digest,
+        revision: &Digest,
+        metadata: &[u8],
+        body: &[u8],
+    ) -> Option<()> {
+        if metadata.len().checked_add(body.len())? > MAX_RECORD_BYTES - METADATA_START {
+            return None;
+        }
+        self.begin(kind, key, revision);
+        self.record.extend_from_slice(metadata);
+        self.record.extend_from_slice(body);
+        self.finish(metadata.len());
+        Some(())
+    }
+}
+
+fn reset_buffer(buffer: &mut Vec<u8>) {
+    buffer.clear();
+    if buffer.capacity() > RETAINED_BUFFER_BYTES {
+        *buffer = Vec::new();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn encode_record(
     kind: RecordKind,
     key: &Digest,
     revision: &Digest,
     metadata: &[u8],
     body: &[u8],
 ) -> Option<Vec<u8>> {
-    let payload_size = 68usize
-        .checked_add(metadata.len())?
-        .checked_add(body.len())?;
-    let size = HEADER_SIZE.checked_add(payload_size)?;
-    if size > MAX_RECORD_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(size);
-    bytes.extend(MAGIC);
-    bytes.extend(SCHEMA_VERSION.to_le_bytes());
-    bytes.extend([kind as u8, 0]);
-    bytes.extend(u32::try_from(payload_size).ok()?.to_le_bytes());
-    bytes.resize(HEADER_SIZE, 0);
-    bytes.extend(key);
-    bytes.extend(revision);
-    bytes.extend(u32::try_from(metadata.len()).ok()?.to_le_bytes());
-    bytes.extend(metadata);
-    bytes.extend(body);
-    let hash = checksum(&bytes[..PREFIX_SIZE], &bytes[HEADER_SIZE..]);
-    bytes[PREFIX_SIZE..HEADER_SIZE].copy_from_slice(&hash);
-    Some(bytes)
+    let mut buffers = RecordBuffers::default();
+    buffers.raw(kind, key, revision, metadata, body)?;
+    Some(buffers.record)
 }
 
 pub(in crate::semantic) fn decode_record<'a>(
@@ -114,7 +204,8 @@ pub(in crate::semantic) fn decode_file(
     wire::decode(bytes, Some(source_len))
 }
 
-pub(in crate::semantic) fn encode_package(value: &PackageDeclIndex) -> Option<Vec<u8>> {
+#[cfg(test)]
+fn encode_package(value: &PackageDeclIndex) -> Option<Vec<u8>> {
     wire::encode(value)
 }
 
@@ -141,7 +232,8 @@ impl Wire for (usize, usize, bool) {
     }
 }
 
-pub(super) fn encode_spellings(value: &Option<InterfaceSpellings>) -> Option<Vec<u8>> {
+#[cfg(test)]
+fn encode_spellings(value: &Option<InterfaceSpellings>) -> Option<Vec<u8>> {
     wire::encode(value)
 }
 

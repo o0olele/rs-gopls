@@ -13,6 +13,7 @@ use codec::{RecordKind, sha256};
 pub(super) use stamp::SourceRevision;
 use stamp::{JournalStamp, SourceProbe, Verification};
 pub(super) use store::PersistentStore;
+use store::WriteDeferral;
 
 static STORE: OnceLock<Option<PersistentStore>> = OnceLock::new();
 const STUB_MISS_TTL: Duration = Duration::from_secs(1);
@@ -40,6 +41,10 @@ pub(crate) fn flush() {
     }
 }
 
+pub(in crate::semantic) fn defer_writes() -> Option<WriteDeferral<'static>> {
+    STORE.get()?.as_ref().map(PersistentStore::defer_writes)
+}
+
 pub(super) struct FileStubs {
     toolchain: Option<Digest>,
     checked: Lru<PathBuf, Option<PreparedDeclarations>>,
@@ -65,11 +70,12 @@ impl Default for FileStubs {
 }
 
 impl FileStubs {
-    pub(super) fn invalidate(&mut self, key: &Path) {
-        self.checked.remove(key);
+    pub(super) fn invalidate(&mut self, key: &Path) -> Option<PreparedDeclarations> {
+        let retired = self.checked.remove(key).flatten();
         self.hot_misses.remove(key);
         self.loading.remove(key);
         self.offered.remove(key);
+        retired
     }
 
     pub(super) fn ready(&self, key: &Path) -> Option<PreparedDeclarations> {
@@ -94,15 +100,20 @@ impl SharedDiskCache {
         if toolchain.is_none() && !self.stub_active() {
             return;
         }
-        let mut files = self.files.lock().unwrap();
-        if files.stubs.toolchain != toolchain {
-            files.stubs = FileStubs {
-                toolchain,
-                ..FileStubs::default()
-            };
-        }
-        self.persistent_active
-            .store(toolchain.is_some(), Ordering::Release);
+        let retired = {
+            let mut files = self.files.lock().unwrap();
+            let retired = (files.stubs.toolchain != toolchain).then(|| {
+                let next = FileStubs {
+                    toolchain,
+                    ..FileStubs::default()
+                };
+                std::mem::replace(&mut files.stubs, next)
+            });
+            self.persistent_active
+                .store(toolchain.is_some(), Ordering::Release);
+            retired
+        };
+        drop(retired);
     }
 
     pub(in crate::semantic) fn stub_active(&self) -> bool {
@@ -175,12 +186,10 @@ impl SharedDiskCache {
         {
             files.stubs.loading.remove(&key);
             if files.generation == generation {
-                if prepared
-                    .as_ref()
-                    .is_some_and(|item| files.stubs.disproved.peek(&key) == Some(&item.fingerprint))
-                {
-                    prepared = None;
-                }
+                let disproved = prepared.as_ref().is_some_and(|item| {
+                    files.stubs.disproved.peek(&key) == Some(&item.fingerprint)
+                });
+                let disproved = if disproved { prepared.take() } else { None };
                 if prepared.is_some() {
                     files.stubs.hot_misses.remove(&key);
                 }
@@ -188,8 +197,13 @@ impl SharedDiskCache {
                     + prepared
                         .as_ref()
                         .map_or(0, PreparedDeclarations::stub_weight);
-                files.stubs.checked.insert(key, prepared.clone(), weight);
+                let retired = files
+                    .stubs
+                    .checked
+                    .insert_untracked(key, prepared.clone(), weight);
                 flight.finish(Ok(prepared));
+                drop(files);
+                drop((retired, disproved));
                 return;
             }
         }
@@ -269,7 +283,12 @@ impl SharedDiskCache {
             }
             let weight = key.capacity() + entry.stub_weight();
             files.stubs.hot_misses.remove(&key);
-            files.stubs.checked.insert(key, prepared.clone(), weight);
+            let retired = files
+                .stubs
+                .checked
+                .insert_untracked(key, prepared.clone(), weight);
+            drop(files);
+            drop(retired);
             record(probe, |counts| counts.declaration_hits += 1);
         }
         Ok(prepared)
@@ -288,10 +307,11 @@ impl SharedDiskCache {
             return None;
         }
         let key = &ticket.key;
-        let revision = (ticket.observation, content.fingerprint);
+        let fingerprint = content.fingerprint();
+        let revision = (ticket.observation, fingerprint);
         let (toolchain, checked) = {
             let mut files = self.files.lock().unwrap();
-            if files.stubs.disproved.peek(key) == Some(&content.fingerprint) {
+            if files.stubs.disproved.peek(key) == Some(&fingerprint) {
                 return None;
             }
             let checked = files.stubs.ready(key).filter(|entry| {
@@ -311,7 +331,7 @@ impl SharedDiskCache {
             }
             (files.stubs.toolchain?, checked)
         };
-        let digest = sha256(content.text.as_bytes());
+        let digest = sha256(content.disk_text().as_bytes());
         let checked = checked.filter(|entry| {
             entry
                 .ticket
@@ -338,7 +358,7 @@ impl SharedDiskCache {
         };
         let mut files = self.files.lock().unwrap();
         if files.stubs.toolchain != Some(toolchain)
-            || files.stubs.disproved.peek(key) == Some(&content.fingerprint)
+            || files.stubs.disproved.peek(key) == Some(&fingerprint)
         {
             return None;
         }
@@ -348,25 +368,28 @@ impl SharedDiskCache {
         if files.generation != ticket.generation {
             return None;
         }
-        if let Some(entry) = &prepared {
+        let retired = if let Some(entry) = &prepared {
             files.stubs.hot_misses.remove(key);
-            files.stubs.checked.insert(
+            let retired = files.stubs.checked.insert_untracked(
                 key.clone(),
                 prepared.clone(),
                 key.capacity() + entry.stub_weight(),
             );
-            files.stubs.offered.insert(
-                key.clone(),
-                content.fingerprint,
-                key.capacity() + size_of::<u64>(),
-            );
+            files
+                .stubs
+                .offered
+                .insert(key.clone(), fingerprint, key.capacity() + size_of::<u64>());
+            Some(retired)
         } else {
             let miss = (revision, Instant::now());
             files
                 .stubs
                 .hot_misses
                 .insert(key.clone(), miss, key.capacity() + size_of_val(&miss));
-        }
+            None
+        };
+        drop(files);
+        drop(retired);
         prepared
     }
 
@@ -462,12 +485,17 @@ impl SharedDiskCache {
                 return None;
             }
             drop(files);
-            let mut metadata = Vec::new();
-            encode_revision(&mut metadata, source_revision, fingerprint);
-            let spellings = interface_spellings_cancellable(&text, &SHARED_LOAD);
-            metadata.extend(codec::encode_spellings(&spellings)?);
-            let body = codec::encode_file(&declarations)?;
-            codec::encode_record(RecordKind::File, &locator, &revision, &metadata, &body)
+            Some(move |buffers: &mut codec::RecordBuffers| {
+                let spellings = interface_spellings_cancellable(&text, &SHARED_LOAD);
+                buffers.file(
+                    &locator,
+                    &revision,
+                    source_revision,
+                    fingerprint,
+                    &spellings,
+                    &declarations,
+                )
+            })
         });
         if admitted {
             let weight = key.capacity() + size_of::<u64>();
@@ -535,15 +563,15 @@ impl SharedDiskCache {
         content: &ContentKey,
         source: &IndexedSource,
     ) -> bool {
-        if !self.stub_active() || content.overlay_syntax.is_some() {
+        if !self.stub_active() || matches!(content, ContentKey::Overlay { .. }) {
             return false;
         }
         let key = path_key(path);
         let hydrated = self.files.lock().unwrap().stubs.ready(&key);
         let hydrated = hydrated.filter(|item| {
-            item.fingerprint == content.fingerprint
+            item.fingerprint == content.fingerprint()
                 && item.ticket.as_ref().and_then(FileReadTicket::source_sha256)
-                    == Some(sha256(content.text.as_bytes()))
+                    == Some(sha256(content.disk_text().as_bytes()))
         });
         let projected = hydrated.map(|item| item.declarations).or_else(|| {
             self.parsed
@@ -573,7 +601,7 @@ impl SharedDiskCache {
     }
 
     pub(super) fn disprove_file_stub(&self, path: &Path, content: &ContentKey) {
-        if !self.stub_active() || content.overlay_syntax.is_some() {
+        if !self.stub_active() || matches!(content, ContentKey::Overlay { .. }) {
             return;
         }
         let key = path_key(path);
@@ -581,16 +609,17 @@ impl SharedDiskCache {
         let Some(toolchain) = files.stubs.toolchain else {
             return;
         };
-        let fingerprint = content.fingerprint;
+        let fingerprint = content.fingerprint();
         if files.stubs.disproved.peek(&key) == Some(&fingerprint) {
             return;
         }
-        files.stubs.invalidate(&key);
+        let retired = files.stubs.invalidate(&key);
         files
             .stubs
             .disproved
             .insert(key.clone(), fingerprint, key.capacity() + 8);
         drop(files);
+        drop(retired);
         self.revoke_persistent_package_content(fingerprint);
         if let Some(store) = self.file_store() {
             let locator = file_locator(toolchain, &key);

@@ -26,13 +26,13 @@ use super::navigation_trace::{NavigationProbe, record};
 use super::open_overlay::PendingOpen;
 use super::package_index::{
     self, DeclarationIdentity, PackageDeclFile, PackageDeclIndex, PackageDeclKey,
-    PackageFileRevision, PackageLookup, PackageLookupFiles,
+    PackageDeclOrigin, PackageFileRevision, PackageLookup, PackageLookupFiles,
 };
 use super::references::{DependencySource, ReferenceDependencies};
 use super::shared_disk::{
     BatchReader, DiskSourceRev, FileObservation, FileReadTicket, LivePackageKey, Lru,
-    PackageViewFile, PackageViewStart, PreparedDeclarations, QueryReadMemo, SharedDeclarations,
-    SharedDiskCache, SharedPresentation,
+    PackageIndexProof, PackageInputObservation, PackageViewFile, PackageViewStart,
+    PreparedDeclarations, QueryReadMemo, SharedDeclarations, SharedDiskCache, SharedPresentation,
 };
 use super::source::{
     Import, Source, SourceRevision, TextEditDelta, check_cancelled, check_optional_cancelled,
@@ -93,6 +93,7 @@ pub(super) struct IndexedSource {
     shared_declarations: Arc<OnceLock<Arc<SharedDeclarations>>>,
     declaration_summary: Arc<OnceLock<Option<Arc<DeclarationSummary>>>>,
     reference_identifiers: Arc<OnceLock<Arc<ReferenceIdentifiers>>>,
+    pub(super) overlay_path: Option<Arc<Path>>,
     pub(super) document_version: Option<i32>,
     pub(super) open_generation: u64,
     pub(super) content_revision: u64,
@@ -106,6 +107,7 @@ pub(super) struct IndexedSourceRevision {
     shared_declarations: Arc<OnceLock<Arc<SharedDeclarations>>>,
     declaration_summary: Arc<OnceLock<Option<Arc<DeclarationSummary>>>>,
     reference_identifiers: Arc<OnceLock<Arc<ReferenceIdentifiers>>>,
+    overlay_path: Option<Arc<Path>>,
     document_version: Option<i32>,
     open_generation: u64,
     content_revision: u64,
@@ -120,6 +122,7 @@ impl IndexedSourceRevision {
             shared_declarations: self.shared_declarations,
             declaration_summary: self.declaration_summary,
             reference_identifiers: self.reference_identifiers,
+            overlay_path: self.overlay_path,
             document_version: self.document_version,
             open_generation: self.open_generation,
             content_revision: self.content_revision,
@@ -130,12 +133,14 @@ impl IndexedSourceRevision {
 
 impl IndexedSource {
     pub(super) fn new(source: Source, document_version: Option<i32>) -> Self {
+        let overlay_path = document_version.map(|_| Arc::from(path_key(&source.path)));
         Self {
             source,
             declarations: Arc::default(),
             shared_declarations: Arc::default(),
             declaration_summary: Arc::default(),
             reference_identifiers: Arc::default(),
+            overlay_path,
             document_version,
             open_generation: 0,
             content_revision: 0,
@@ -227,6 +232,7 @@ impl IndexedSource {
             shared_declarations: Arc::clone(&self.shared_declarations),
             declaration_summary: Arc::clone(&self.declaration_summary),
             reference_identifiers: Arc::clone(&self.reference_identifiers),
+            overlay_path: self.overlay_path.clone(),
             document_version: self.document_version,
             open_generation: self.open_generation,
             content_revision: self.content_revision,
@@ -589,6 +595,7 @@ pub(super) fn draft_package<'w>(workspace: &'w Workspace, source: &Source) -> Op
 pub(super) struct IndexReader<'a> {
     pub(super) workspace: &'a Workspace,
     pub(super) package_view: Option<PackageViewInputs<'a>>,
+    pub(super) captured_package_epoch: Option<Option<u64>>,
     pub(super) parser: &'a mut Parser,
     pub(super) shared_disk: &'a Arc<SharedDiskCache>,
     pub(super) foreground: Option<&'a QueryReadMemo>,
@@ -615,7 +622,6 @@ pub(super) struct IndexReader<'a> {
 
 pub(super) struct PackageViewInputs<'a> {
     pub(super) graph: u64,
-    pub(super) captured_epoch: Option<u64>,
     pub(super) changes: &'a super::GraphChanges,
     pub(super) selections: &'a HashMap<PathBuf, DiskPackageSelection>,
     pub(super) disk_changes: &'a HashMap<PathBuf, DiagnosticFileObservation>,
@@ -633,6 +639,9 @@ struct PackageIndexFiles {
     files: Vec<PackageDeclFile>,
     revisions: Vec<(PathBuf, PackageFileRevision)>,
     view_files: Option<Vec<PackageViewFile>>,
+    disk_baseline: bool,
+    observations: Vec<PackageInputObservation>,
+    pending_selection: bool,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -1758,46 +1767,49 @@ impl<'a> IndexReader<'a> {
                 .insert(package.id.clone(), Some(index.clone()));
             return Ok(Some(index));
         }
+        let exact_epoch = self.package_index_epoch();
         let view = self.live_package_key(package).and_then(|key| {
             match self.shared_disk.package_view_start(&key) {
                 PackageViewStart::Vacant(epoch)
                     if self
-                        .package_view
-                        .as_ref()?
-                        .captured_epoch
-                        .is_none_or(|captured| captured == epoch) =>
+                        .captured_package_epoch
+                        .is_none_or(|captured| captured == Some(epoch)) =>
                 {
                     Some((key, epoch))
                 }
                 _ => None,
             }
         });
-        let Some(files) =
+        let Some(mut files) =
             self.package_index_files(package, PackageIndexRead::Prepare, view.is_some())?
         else {
             return Ok(None);
         };
-        let exact = PackageDeclKey::new(self.workspace, package, &files.files, files.revisions);
-        let index = self.shared_disk.package_index(
+        let (exact, proof) = self.exact_package_key(package, &mut files, exact_epoch);
+        let prepared = self.shared_disk.package_index(
             exact,
             &files.files,
-            &package.name,
+            proof,
             true,
             self.cancelled.unwrap_or(&UNCANCELLED),
         )?;
         if let Some(((key, epoch), view_files)) = view.zip(files.view_files)
-            && let Some(index) = &index
+            && let Some(prepared) = &prepared
+            && prepared.current
         {
+            let index = &prepared.index;
             self.shared_disk.publish_package_view(
                 epoch,
                 key,
                 package.directory_and_name().0.to_owned(),
+                package.name.clone(),
                 view_files.into(),
                 index.clone(),
                 self.persistent_package_key(package)
                     .filter(|_| index.current_type_sites(&files.files)),
             );
         }
+        let index = prepared.map(|prepared| prepared.index);
         self.package_indexes
             .insert(package.id.clone(), index.clone());
         Ok(index)
@@ -1819,13 +1831,20 @@ impl<'a> IndexReader<'a> {
             PackageViewStart::Deferred(pending) => return Err(pending.into()),
             PackageViewStart::Unavailable => return Ok(None),
         };
-        let Some(inputs) = self.package_index_files(package, PackageIndexRead::Ready, true)? else {
+        if self
+            .captured_package_epoch
+            .is_some_and(|captured| captured != Some(epoch))
+        {
+            return Ok(None);
+        }
+        let Some(mut inputs) = self.package_index_files(package, PackageIndexRead::Ready, true)?
+        else {
             return Ok(None);
         };
-        let Some(view_files) = inputs.view_files else {
+        let Some(view_files) = inputs.view_files.take() else {
             return Ok(None);
         };
-        let exact = PackageDeclKey::new(self.workspace, package, &inputs.files, inputs.revisions);
+        let (exact, proof) = self.exact_package_key(package, &mut inputs, Some(epoch));
         self.shared_disk.build_package_view(
             epoch,
             key,
@@ -1833,7 +1852,7 @@ impl<'a> IndexReader<'a> {
             inputs.files,
             view_files,
             exact,
-            package.name.clone(),
+            proof,
             self.persistent_package_key(package),
         )
     }
@@ -1887,6 +1906,7 @@ impl<'a> IndexReader<'a> {
                             &key,
                             locator,
                             package.directory_and_name().0,
+                            &package.name,
                             &package.files,
                             memo,
                             lookup,
@@ -1934,7 +1954,7 @@ impl<'a> IndexReader<'a> {
         if package.load_error {
             return Ok(None);
         }
-        let paths = self.files(package).into_owned();
+        let paths = self.files(package);
         let key = self.live_package_key(package);
         if let Some(index) = key
             .as_ref()
@@ -1944,14 +1964,15 @@ impl<'a> IndexReader<'a> {
             return Ok(Some(index));
         }
 
+        let selection_overlay = paths.len() != package.files.len();
         let mut proof = key
             .as_ref()
-            .and_then(|_| self.shared_disk.package_view_epoch())
+            .and_then(|_| self.package_index_epoch())
             .map(|epoch| (epoch, Vec::with_capacity(paths.len())));
         let mut index = PackageDeclIndex::captured(paths.len());
         let cancelled = self.cancelled.unwrap_or(&UNCANCELLED);
         self.record_implementation(|stats| stats.package_index_builds += 1);
-        for file in paths {
+        for file in paths.into_owned() {
             let file_key = path_key(&file);
             self.record_implementation(|stats| stats.package_index_files += 1);
             let declarations = match self.file_index_at(&file, &file_key) {
@@ -1976,8 +1997,16 @@ impl<'a> IndexReader<'a> {
         }
         let index = Arc::new(index);
         if let Some((key, (epoch, files))) = key.zip(proof) {
-            self.shared_disk
-                .remember_captured_package_index(epoch, key, files, index.clone());
+            let overlay = selection_overlay || files.iter().any(|file| file.overlay.is_some());
+            self.shared_disk.remember_captured_package_index(
+                epoch,
+                key,
+                package.directory_and_name().0.to_owned(),
+                package.name.clone(),
+                overlay,
+                files,
+                index.clone(),
+            );
         }
         Ok(Some(index))
     }
@@ -2147,18 +2176,21 @@ impl<'a> IndexReader<'a> {
         // Without a matching view, validate the exact cached declarations.
         let cached = self.diagnostic_observations.is_some()
             && self.shared_disk.has_package_index(&package.id);
+        let epoch = cached.then(|| self.package_index_epoch()).flatten();
         let index = if cached
-            && let Some(files) =
+            && let Some(mut files) =
                 self.package_index_files(package, PackageIndexRead::ValidateCached, false)?
         {
-            let key = PackageDeclKey::new(self.workspace, package, &files.files, files.revisions);
-            self.shared_disk.package_index(
-                key,
-                &files.files,
-                &package.name,
-                false,
-                self.cancelled.unwrap_or(&UNCANCELLED),
-            )?
+            let (key, proof) = self.exact_package_key(package, &mut files, epoch);
+            self.shared_disk
+                .package_index(
+                    key,
+                    &files.files,
+                    proof,
+                    false,
+                    self.cancelled.unwrap_or(&UNCANCELLED),
+                )?
+                .map(|prepared| prepared.index)
         } else {
             None
         };
@@ -2249,18 +2281,26 @@ impl<'a> IndexReader<'a> {
         let cancelled = self.cancelled.unwrap_or(&UNCANCELLED);
         let (directory, _) = package.directory_and_name();
         let paths = self.files(package);
+        // `files` only appends drafts to the installed package selection.
+        let mut disk_baseline = paths.len() == package.files.len();
+        let observe =
+            matches!(read, PackageIndexRead::Ready) || !self.documents.is_empty() || !disk_baseline;
+        let mut observations = if observe {
+            Vec::with_capacity(paths.len())
+        } else {
+            Vec::new()
+        };
         let batch = paths.len() >= 8;
         let mut files = Vec::with_capacity(paths.len());
         let mut revisions = Vec::with_capacity(paths.len());
-        let mut view_files = (verify_view
-            && !paths.is_empty()
-            && !package.load_error
-            && !self.pending_documents.is_some_and(|pending| {
-                pending.keys().any(|key| {
-                    key.parent() == Some(directory) && self.workspace.package_of_file(key).is_none()
-                })
-            }))
-        .then(|| Vec::with_capacity(paths.len()));
+        let pending_selection = self.pending_documents.is_some_and(|pending| {
+            pending.keys().any(|key| {
+                key.parent() == Some(directory) && self.workspace.package_of_file(key).is_none()
+            })
+        });
+        let mut view_files =
+            (verify_view && !paths.is_empty() && !package.load_error && !pending_selection)
+                .then(|| Vec::with_capacity(paths.len()));
         for path in paths.iter() {
             check_cancelled(cancelled)?;
             let key = path_key(path);
@@ -2271,6 +2311,20 @@ impl<'a> IndexReader<'a> {
             };
             let reliable_package = declarations.reliable_package_scope
                 && declarations.index.package_name.as_deref() == Some(&package.name);
+            let mut observed_disk = text
+                .as_ref()
+                .map(|ticket| (ticket.observation(), ticket.fingerprint()));
+            if disk_baseline && revision.overlay.is_some() {
+                observed_disk =
+                    self.equivalent_disk_declarations(path, &key, &declarations, &revision, read);
+                disk_baseline = observed_disk.is_some();
+            }
+            if observe {
+                observations.push(PackageInputObservation {
+                    disk: observed_disk,
+                    fingerprint,
+                });
+            }
             if let Some(current) = view_files.as_mut() {
                 if reliable_package
                     && let Some(disk) = self.package_file_selection(
@@ -2295,7 +2349,7 @@ impl<'a> IndexReader<'a> {
             {
                 return Ok(None);
             }
-            revisions.push((path.clone(), revision));
+            revisions.push((key.clone(), revision));
             files.push(PackageDeclFile {
                 path: path.clone(),
                 key,
@@ -2306,7 +2360,95 @@ impl<'a> IndexReader<'a> {
             files,
             revisions,
             view_files,
+            disk_baseline,
+            observations,
+            pending_selection,
         }))
+    }
+
+    fn package_index_epoch(&self) -> Option<u64> {
+        self.captured_package_epoch
+            .unwrap_or_else(|| self.shared_disk.package_view_epoch())
+    }
+
+    fn exact_package_key(
+        &self,
+        package: &Package,
+        files: &mut PackageIndexFiles,
+        epoch: Option<u64>,
+    ) -> (PackageDeclKey, PackageIndexProof) {
+        let origin = if files.disk_baseline {
+            for (_, revision) in &mut files.revisions {
+                revision.overlay = None;
+            }
+            PackageDeclOrigin::Disk
+        } else {
+            PackageDeclOrigin::Overlay(self.package_view.as_ref().map(|view| view.graph))
+        };
+        (
+            PackageDeclKey::new(
+                self.workspace,
+                package,
+                &files.files,
+                std::mem::take(&mut files.revisions),
+                origin,
+            ),
+            PackageIndexProof {
+                epoch: epoch.filter(|_| !files.pending_selection),
+                observations: std::mem::take(&mut files.observations),
+                verify_for_live_view: false,
+            },
+        )
+    }
+
+    fn equivalent_disk_declarations(
+        &self,
+        path: &Path,
+        key: &Path,
+        declarations: &SharedDeclarations,
+        revision: &PackageFileRevision,
+        read: PackageIndexRead,
+    ) -> Option<(FileObservation, u64)> {
+        let disk_changes = self
+            .package_view
+            .as_ref()
+            .and_then(|view| view.disk_changes.get(key));
+        let stamp = self.workspace.verified_selection_stamp(key, disk_changes)?;
+        let view = self.package_view.as_ref()?;
+        let selection = declarations.index.package_selection.as_ref()?;
+        let baseline = view.selections.get(key)?;
+        if baseline.stamp != stamp || !selection.same_file_selection(&baseline.selection) {
+            return None;
+        }
+        let disk = self
+            .shared_disk
+            .ready_package_declarations(key)
+            .ok()
+            .flatten()?;
+        let ticket = disk.ticket?;
+        if ticket.is_captured()
+            || ticket.observation().stamp != stamp
+            || revision.reliable_declarations != disk.declarations.reliable_declarations
+            || revision.reliable_package_scope != disk.declarations.reliable_package_scope
+        {
+            return None;
+        }
+        let equivalent = match (&declarations.summary, &disk.declarations.summary) {
+            (Some(overlay), Some(disk)) => overlay == disk,
+            (None, None) => {
+                let digest = ticket
+                    .source_sha256()
+                    .or_else(|| Some(disk.declarations.source_digest(&disk.text.as_ref()?.text)))?;
+                DeclarationIdentity::Source(digest) == revision.content
+            }
+            _ => false,
+        };
+        // The ready path checks these observations on the package worker
+        // together with those of the other files before publishing either index.
+        (equivalent
+            && (matches!(read, PackageIndexRead::Ready)
+                || FileObservation::read(path).ok() == Some(ticket.observation())))
+        .then_some((ticket.observation(), ticket.fingerprint()))
     }
 
     fn package_file_selection(
