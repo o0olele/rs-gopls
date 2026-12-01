@@ -76,15 +76,14 @@ impl BatchReader<'_> {
             .map(Some)
     }
 
-    pub(in crate::semantic) fn lookup(
+    pub(in crate::semantic) fn lookup<'p>(
         &self,
-        paths: &[PathBuf],
-        ordinal: usize,
+        mut paths: impl Iterator<Item = &'p Path>,
         key: &Path,
         memo: &QueryReadMemo,
         probe: Option<&NavigationProbe>,
     ) -> Result<Option<PreparedDeclarations>> {
-        let file = &paths[ordinal];
+        let file = paths.next().expect("lookup starts at the requested file");
         let pending_window = memo
             .batch
             .borrow()
@@ -122,28 +121,22 @@ impl BatchReader<'_> {
         };
         let entries = memo.collect_batch_inputs(|| {
             std::iter::once(Entry {
-                path: file.clone(),
+                path: file.to_owned(),
                 key: key.to_owned(),
                 overlay,
                 state: EntryState::Waiting(pending.clone()),
             })
-            .chain(
-                paths
-                    .iter()
-                    .skip(ordinal + 1)
-                    .take(DECLARATION_WINDOW - 1)
-                    .map(|path| {
-                        let key = path_key(path);
-                        let overlay = self.overlay(&key);
-                        let state = EntryState::collect(self.poll_file(path, &key, memo, probe));
-                        Entry {
-                            path: path.clone(),
-                            key,
-                            overlay,
-                            state,
-                        }
-                    }),
-            )
+            .chain(paths.take(DECLARATION_WINDOW - 1).map(|path| {
+                let key = path_key(path);
+                let overlay = self.overlay(&key);
+                let state = EntryState::collect(self.poll_file(path, &key, memo, probe));
+                Entry {
+                    path: path.to_owned(),
+                    key,
+                    overlay,
+                    state,
+                }
+            }))
             .collect()
         });
         let id = {
@@ -277,7 +270,12 @@ mod tests {
         };
         let memo = QueryReadMemo::default();
         let (held, capacity) = cache.queue_wake.hold_test_slots(cache.wake());
-        let initial = reader.lookup(&paths, 0, &path_key(&paths[0]), &memo, None);
+        let initial = reader.lookup(
+            paths.iter().map(PathBuf::as_path),
+            &path_key(&paths[0]),
+            &memo,
+            None,
+        );
         drop(held);
         assert!(capacity.ready());
         let mut pending = initial
@@ -304,7 +302,12 @@ mod tests {
         for (ordinal, path) in paths.iter().enumerate() {
             assert!(
                 reader
-                    .lookup(&paths, ordinal, &path_key(path), &memo, None)
+                    .lookup(
+                        paths.iter().skip(ordinal).map(PathBuf::as_path),
+                        &path_key(path),
+                        &memo,
+                        None
+                    )
                     .unwrap()
                     .is_some()
             );

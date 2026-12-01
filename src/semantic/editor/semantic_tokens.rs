@@ -37,7 +37,7 @@ const DEFAULT_LIBRARY: u32 = 1 << 2;
 const MODIFICATION: u32 = 1 << 3;
 
 pub(super) fn tokens(editor: &Editor<'_>) -> SemanticTokens {
-    let mut absolute = Vec::new();
+    let mut data = Vec::new();
     for node in descendants(editor.root()) {
         let Some(symbol) = editor.symbol(node) else {
             continue;
@@ -69,37 +69,87 @@ pub(super) fn tokens(editor: &Editor<'_>) -> SemanticTokens {
                 .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
             if !content.is_empty() {
                 let start = editor.position(offset);
-                let length = content.encode_utf16().count() as u32;
-                absolute.push((start, length, token_type, modifiers));
+                // Store absolute coordinates until the final delta pass.
+                data.push(SemanticToken {
+                    delta_line: start.line,
+                    delta_start: start.character,
+                    length: content.encode_utf16().count() as u32,
+                    token_type,
+                    token_modifiers_bitset: modifiers,
+                });
             }
             offset += line.len();
         }
     }
-    absolute.sort_by_key(|&(position, _, _, _)| position);
-    let mut data = Vec::with_capacity(absolute.len());
-    let (mut previous_line, mut previous_start, mut previous_end) = (0, 0, 0);
-    for (start, length, token_type, token_modifiers_bitset) in absolute {
-        let delta_line = start.line - previous_line;
-        if delta_line == 0 && start.character < previous_end {
-            continue;
-        }
-        let delta_start = if delta_line == 0 {
-            start.character - previous_start
-        } else {
-            start.character
-        };
-        data.push(SemanticToken {
-            delta_line,
-            delta_start,
-            length,
-            token_type,
-            token_modifiers_bitset,
-        });
-        (previous_line, previous_start, previous_end) =
-            (start.line, start.character, start.character + length);
-    }
+    encode_deltas(&mut data);
     SemanticTokens {
         result_id: None,
         data,
+    }
+}
+
+fn encode_deltas(data: &mut Vec<SemanticToken>) {
+    data.sort_by_key(|token| (token.delta_line, token.delta_start));
+    let (mut previous_line, mut previous_start, mut previous_end) = (0, 0, 0);
+    let mut write = 0;
+    for read in 0..data.len() {
+        let token = data[read];
+        let (line, start) = (token.delta_line, token.delta_start);
+        let delta_line = line - previous_line;
+        if delta_line == 0 && start < previous_end {
+            continue;
+        }
+        let delta_start = if delta_line == 0 {
+            start - previous_start
+        } else {
+            start
+        };
+        data[write] = SemanticToken {
+            delta_line,
+            delta_start,
+            ..token
+        };
+        write += 1;
+        (previous_line, previous_start, previous_end) = (line, start, start + token.length);
+    }
+    data.truncate(write);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_encoding_compacts_in_place_and_keeps_the_first_equal_start() {
+        let token =
+            |delta_line, delta_start, length, token_type, token_modifiers_bitset| SemanticToken {
+                delta_line,
+                delta_start,
+                length,
+                token_type,
+                token_modifiers_bitset,
+            };
+        let mut data = vec![
+            token(5, 1, 2, 5, 8),
+            token(2, 4, 3, 1, 1),
+            token(2, 7, 1, 2, 2),
+            token(2, 4, 8, 3, 4),
+            token(0, 0, 1, 0, 1),
+            token(2, 6, 8, 4, 2),
+        ];
+        let allocation = data.as_ptr();
+
+        encode_deltas(&mut data);
+
+        assert_eq!(data.as_ptr(), allocation);
+        assert_eq!(
+            data,
+            [
+                token(0, 0, 1, 0, 1),
+                token(2, 4, 3, 1, 1),
+                token(0, 3, 1, 2, 2),
+                token(3, 1, 2, 5, 8),
+            ],
+        );
     }
 }

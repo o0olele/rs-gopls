@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -9,7 +9,9 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use tree_sitter::Parser;
 
 use crate::semantic::index::{NavigationText, text_fingerprint};
-use crate::semantic::shared_disk::{FileObservation, SharedDiskCache};
+use crate::semantic::shared_disk::{
+    FileObservation, FileReadTicket, SharedDiskCache, TextAdmission,
+};
 use crate::telemetry;
 pub(in crate::semantic) use crate::workspace::DiagnosticFileStamp as Stamp;
 
@@ -21,32 +23,44 @@ pub(in crate::semantic) const BYTE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(in crate::semantic) struct FileNames {
-    pub(in crate::semantic) stamp: Stamp,
-    observation: Option<FileObservation>,
+    revision: Arc<NamesRevision>,
     pub(in crate::semantic) sdk_generation: Option<u64>,
-    pub(in crate::semantic) fingerprint: u64,
-    pub(in crate::semantic) names: Option<Arc<Names>>,
+}
+
+struct NamesRevision {
+    observed: NamesObservation,
+    fingerprint: u64,
+    names: Option<Names>,
+}
+
+enum NamesObservation {
+    #[cfg(test)]
+    Stamp(Stamp),
+    Disk(FileObservation),
+    Scan(Box<FileReadTicket>),
 }
 
 impl FileNames {
     #[cfg(test)]
     pub(in crate::semantic) fn new(stamp: Stamp, text: &str) -> Self {
         Self {
-            stamp,
-            observation: None,
+            revision: Arc::new(NamesRevision {
+                observed: NamesObservation::Stamp(stamp),
+                fingerprint: text_fingerprint(text),
+                names: scan_names(text),
+            }),
             sdk_generation: None,
-            fingerprint: text_fingerprint(text),
-            names: scan_names(text).map(Arc::new),
         }
     }
 
     pub(super) fn sdk(observation: FileObservation, text: &str, watched: bool) -> Self {
         Self {
-            stamp: observation.stamp,
-            observation: Some(observation),
+            revision: Arc::new(NamesRevision {
+                observed: NamesObservation::Disk(observation),
+                fingerprint: text_fingerprint(text),
+                names: scan_names(text),
+            }),
             sdk_generation: watched.then_some(0),
-            fingerprint: text_fingerprint(text),
-            names: scan_names(text).map(Arc::new),
         }
     }
 
@@ -57,14 +71,52 @@ impl FileNames {
         let Some(ticket) = &text.read_ticket else {
             return Ok(None);
         };
-        let observation = ticket.observation();
+        let observed = if ticket.is_scanned() {
+            NamesObservation::Scan(Box::new(ticket.clone()))
+        } else {
+            NamesObservation::Disk(ticket.observation())
+        };
         Ok(Some(Self {
-            stamp: observation.stamp,
-            observation: Some(observation),
+            revision: Arc::new(NamesRevision {
+                observed,
+                fingerprint: ticket.fingerprint(),
+                names: scan_names_cancellable(&text.text, cancelled)?,
+            }),
             sdk_generation: None,
-            fingerprint: ticket.fingerprint(),
-            names: scan_names_cancellable(&text.text, cancelled)?.map(Arc::new),
         }))
+    }
+
+    pub(in crate::semantic) fn stamp(&self) -> Stamp {
+        match &self.revision.observed {
+            #[cfg(test)]
+            NamesObservation::Stamp(stamp) => *stamp,
+            NamesObservation::Disk(observed) => observed.stamp,
+            NamesObservation::Scan(ticket) => ticket.observation().stamp,
+        }
+    }
+
+    pub(in crate::semantic) fn fingerprint(&self) -> u64 {
+        self.revision.fingerprint
+    }
+
+    pub(super) fn revision_capacity(&self, seen: &mut HashSet<*const ()>) -> usize {
+        if !seen.insert(Arc::as_ptr(&self.revision).cast()) {
+            return 0;
+        }
+        let ticket_bytes = match &self.revision.observed {
+            NamesObservation::Scan(ticket) => size_of::<FileReadTicket>() + ticket.path_capacity(),
+            _ => 0,
+        };
+        let name_bytes = self.revision.names.as_ref().map_or(0, |names| {
+            [&names.exported, &names.private, &names.types]
+                .into_iter()
+                .map(|names| {
+                    names.capacity() * size_of::<String>()
+                        + names.iter().map(String::capacity).sum::<usize>()
+                })
+                .sum()
+        });
+        size_of::<[usize; 2]>() + size_of::<NamesRevision>() + ticket_bytes + name_bytes
     }
 
     pub(in crate::semantic) fn matches_disk(&self, path: &Path) -> bool {
@@ -75,12 +127,19 @@ impl FileNames {
         &self,
         observed: Option<FileObservation>,
     ) -> bool {
-        observed.is_some_and(|observed| {
-            self.observation
-                .map_or(observed.stamp == self.stamp, |expected| {
-                    expected == observed
-                })
+        observed.is_some_and(|observed| match &self.revision.observed {
+            #[cfg(test)]
+            NamesObservation::Stamp(stamp) => observed.stamp == *stamp,
+            NamesObservation::Disk(expected) => observed == *expected,
+            NamesObservation::Scan(ticket) => observed == ticket.observation(),
         })
+    }
+
+    pub(in crate::semantic) fn scan_ticket(&self) -> Option<&FileReadTicket> {
+        match &self.revision.observed {
+            NamesObservation::Scan(ticket) => Some(ticket),
+            _ => None,
+        }
     }
 
     pub(super) fn matches(
@@ -89,7 +148,7 @@ impl FileNames {
         cancelled: Option<&AtomicBool>,
     ) -> bool {
         if matcher.types_only {
-            return self.names.as_ref().is_none_or(|names| {
+            return self.revision.names.as_ref().is_none_or(|names| {
                 names.types.iter().any(|name| {
                     cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
                         || crate::semantic::resolver::is_exported(name)
@@ -105,7 +164,7 @@ impl FileNames {
         matches: impl Fn(&str) -> bool,
         cancelled: Option<&AtomicBool>,
     ) -> bool {
-        self.names.as_ref().is_none_or(|names| {
+        self.revision.names.as_ref().is_none_or(|names| {
             names.exported.iter().any(|name| {
                 cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) || matches(name)
             })
@@ -113,7 +172,7 @@ impl FileNames {
     }
 
     pub(in crate::semantic) fn may_declare_type(&self, name: &str) -> bool {
-        self.names.as_ref().is_none_or(|names| {
+        self.revision.names.as_ref().is_none_or(|names| {
             names
                 .types
                 .binary_search_by(|entry| entry.as_str().cmp(name))
@@ -122,7 +181,7 @@ impl FileNames {
     }
 
     pub(in crate::semantic) fn may_declare(&self, name: &str) -> bool {
-        self.names.as_ref().is_none_or(|names| {
+        self.revision.names.as_ref().is_none_or(|names| {
             let names = if crate::semantic::resolver::is_exported(name) {
                 &names.exported
             } else {
@@ -140,7 +199,7 @@ impl FileNames {
         skipped: &mut HashSet<String>,
         cancelled: Option<&AtomicBool>,
     ) -> bool {
-        let Some(names) = &self.names else {
+        let Some(names) = &self.revision.names else {
             return true;
         };
         let declarations = || names.exported.iter().chain(&names.private);
@@ -160,8 +219,8 @@ impl FileNames {
 }
 
 pub(super) struct Input {
-    pub(super) key: PathBuf,
-    pub(super) path: PathBuf,
+    pub(super) key: Arc<Path>,
+    pub(super) path: Arc<Path>,
     pub(super) project: bool,
     pub(super) observation: Option<FileObservation>,
     // With a cached name match, warm the declaration artifact without rescanning.
@@ -169,7 +228,7 @@ pub(super) struct Input {
 }
 
 pub(super) struct Output {
-    pub(super) key: PathBuf,
+    pub(super) key: Arc<Path>,
     pub(super) project: bool,
     pub(super) read: bool,
     pub(super) names: Option<FileNames>,
@@ -370,8 +429,13 @@ fn scan(input: Input, state: &BatchState, parser: &mut Parser) -> Output {
         &input.path,
         &output.key,
         observation,
-        &state.cancelled,
+        Some(&state.cancelled),
         metadata_ms,
+        if input.matcher.is_some() {
+            TextAdmission::Scan
+        } else {
+            TextAdmission::Interactive
+        },
     );
     output.decision = read
         .ok()
@@ -424,10 +488,10 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn input(path: PathBuf) -> Input {
+    fn input(path: std::path::PathBuf) -> Input {
         Input {
-            key: path_key(&path),
-            path,
+            key: path_key(&path).into(),
+            path: path.into(),
             project: true,
             observation: None,
             matcher: Some(SymbolMatcher::for_test("Exported")),
@@ -442,6 +506,39 @@ mod tests {
             }
         }
         true
+    }
+
+    #[test]
+    fn prefilter_retains_only_top_level_names_and_defers_on_unclosed_bodies() {
+        let project = TestProject::new();
+        let text = format!(
+            concat!(
+                "package p\r\n",
+                "type localType int\r\n",
+                "var Table = []string{{\"{}\", `func Decoy() {{}}`}}\r\n",
+                "func Exported() {{\r\n    var BodyOnly int\r\n}}\r\n",
+            ),
+            "x".repeat(4096)
+        );
+        let path = project.write("names.go", &text);
+        let broken = project.write("broken.go", "package p\nfunc Unclosed() {\n");
+        let disk = SharedDiskCache::default();
+        let text = disk.read(&path, None, None).unwrap();
+        let names = FileNames::from_read(&text, None).unwrap().unwrap();
+        assert!(names.may_export(|name| name == "Exported", None));
+        assert!(names.may_declare("Table"));
+        assert!(names.may_declare("localType"));
+        assert!(names.may_declare_type("localType"));
+        assert!(!names.may_declare_type("Table"));
+        assert!(!names.may_declare("Decoy"));
+        assert!(!names.may_declare("BodyOnly"));
+        let cancelled = AtomicBool::new(true);
+        assert!(FileNames::from_read(&text, Some(&cancelled)).is_err());
+
+        let text = disk.read(&broken, None, None).unwrap();
+        let names = FileNames::from_read(&text, None).unwrap().unwrap();
+        assert!(names.revision.names.is_none());
+        assert!(names.may_export(|_| false, None));
     }
 
     #[test]

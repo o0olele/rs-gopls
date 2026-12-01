@@ -95,7 +95,8 @@ fn malformed_stub_hands_off_to_running_full_parse() {
             cache.parsed.lock().unwrap().declarations.peek(&key),
             Some(DeclarationProjection::FullRecovery(_))
         ));
-        cache.parsed.lock().unwrap().declarations.remove(&key);
+        let retired = cache.parsed.lock().unwrap().declarations.remove_entry(&key);
+        drop(retired);
         let refilled = cache.source_declarations(&full, None).unwrap();
         assert!(!refilled.reliable_declarations);
         assert!(matches!(
@@ -229,10 +230,10 @@ fn large_declaration_pool_keeps_nine_cold_flights_and_reuses_warm_text_after_res
     cold.set_hook(None);
     let (min_weight, max_weight, sum_weight) = {
         let parsed = cold.parsed.lock().unwrap();
-        assert!(parsed.declarations.ordinary.entries.is_empty());
+        assert_eq!(parsed.declarations.ordinary.len(), 0);
         let large = &parsed.declarations.large;
-        assert_eq!(large.entries.len(), 9);
-        let weights = large.entries.values().map(|(_, weight, _)| *weight);
+        assert_eq!(large.len(), 9);
+        let weights = large.iter().map(|(_, weight, _)| weight);
         (
             weights.clone().min().unwrap(),
             weights.max().unwrap(),
@@ -446,10 +447,7 @@ fn large_declaration_pool_evicts_its_oldest_entry_independently() {
             .is_some()
     );
     let parsed = cache.parsed.lock().unwrap();
-    assert_eq!(
-        parsed.declarations.large.entries.len(),
-        LARGE_DECLARATION_ENTRIES
-    );
+    assert_eq!(parsed.declarations.large.len(), LARGE_DECLARATION_ENTRIES);
     assert!(parsed.declarations.large.bytes <= LARGE_DECLARATION_BYTES);
 }
 
@@ -458,11 +456,10 @@ fn registration_defers_new_contents_when_all_slots_are_occupied() {
     let cache = SharedDiskCache::default();
     let mut registered = Vec::new();
     for index in 0..SOURCE_FLIGHTS {
-        let key = ContentKey {
-            fingerprint: index as u64,
-            text: Arc::new(format!("package p\nvar N{index} int\n")),
-            overlay_syntax: None,
-        };
+        let key = ContentKey::disk(
+            index as u64,
+            Arc::new(format!("package p\nvar N{index} int\n")),
+        );
         let flight = Arc::new(Flight::new(Some(cache.wake.0.clone())));
         cache.parsed.lock().unwrap().loading.insert(
             key.clone(),

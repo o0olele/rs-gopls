@@ -71,7 +71,9 @@ impl<'w> PackageErrorContext<'w> {
         let owner_matches = match unpositioned_package(graph, error) {
             Some(owner) => {
                 self.tests != owner.is_production()
-                    && self.package.is_some_and(|package| package.id == owner.id)
+                    && self
+                        .package
+                        .is_some_and(|package| package.id() == owner.id())
             }
             None => {
                 self.tests == tested.is_some()

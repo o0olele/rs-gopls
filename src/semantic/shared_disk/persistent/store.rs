@@ -3,14 +3,19 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-use super::codec::{Digest, MAX_RECORD_BYTES, RecordKind, SCHEMA_VERSION, decode_record, sha256};
+use super::codec::{
+    Digest, MAX_RECORD_BYTES, RecordBuffers, RecordKind, SCHEMA_VERSION, decode_record, sha256,
+};
 
 const MAX_PENDING: usize = 512;
 const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
@@ -31,6 +36,17 @@ pub(in crate::semantic) struct PersistentStore {
     flushers: Sender<Sender<()>>,
     revocations: Sender<Revocation>,
     counts: Arc<Counts>,
+    deferred: Arc<AtomicUsize>,
+}
+
+pub(in crate::semantic) struct WriteDeferral<'a>(&'a PersistentStore);
+
+impl Drop for WriteDeferral<'_> {
+    fn drop(&mut self) {
+        if self.0.deferred.fetch_sub(1, SeqCst) == 1 {
+            let _ = self.0.wake.try_send(());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -136,10 +152,12 @@ impl PersistentStore {
         let (flushers, acknowledge) = bounded(8);
         let (revocations, revoke) = bounded(MAX_PENDING);
         let counts = Arc::new(Counts::default());
+        let deferred = Arc::new(AtomicUsize::new(0));
         let worker = Worker {
             root: root.clone(),
             pending: pending.clone(),
             counts: counts.clone(),
+            deferred: deferred.clone(),
             quota,
         };
         thread::Builder::new()
@@ -153,6 +171,7 @@ impl PersistentStore {
             flushers,
             revocations,
             counts,
+            deferred,
         })
     }
 
@@ -202,20 +221,23 @@ impl PersistentStore {
         }
     }
 
-    pub(in crate::semantic) fn write(
+    pub(super) fn write<E>(
         &self,
         kind: RecordKind,
         key: Digest,
         revision: Digest,
         weight: usize,
-        encode: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
-    ) -> bool {
+        prepare: impl FnOnce() -> Option<E> + Send + 'static,
+    ) -> bool
+    where
+        E: FnOnce(&mut RecordBuffers) -> Option<()> + 'static,
+    {
         self.submit(
             RecordId { kind, key },
             Update::Write(WriteTask {
                 revision,
                 weight,
-                encode: Box::new(encode),
+                prepare: Box::new(move || Some(Box::new(prepare()?))),
             }),
         )
     }
@@ -258,6 +280,11 @@ impl PersistentStore {
         self.pending
             .try_lock()
             .is_ok_and(|mut pending| pending.insert(id, update))
+    }
+
+    pub(super) fn defer_writes(&self) -> WriteDeferral<'_> {
+        self.deferred.fetch_add(1, SeqCst);
+        WriteDeferral(self)
     }
 
     pub(in crate::semantic) fn flush(&self, timeout: Duration) -> bool {
@@ -303,10 +330,18 @@ enum Repair {
     Payload(Digest),
 }
 
+type RecordEncoder = Box<dyn FnOnce(&mut RecordBuffers) -> Option<()>>;
+
 struct WriteTask {
     revision: Digest,
     weight: usize,
-    encode: Box<dyn FnOnce() -> Option<Vec<u8>> + Send>,
+    prepare: Box<dyn FnOnce() -> Option<RecordEncoder> + Send>,
+}
+
+struct PreparedWork {
+    id: RecordId,
+    work: Work,
+    write: Option<(Digest, RecordEncoder)>,
 }
 
 enum Update {
@@ -438,7 +473,16 @@ struct Worker {
     root: Arc<Path>,
     pending: Arc<Mutex<Pending>>,
     counts: Arc<Counts>,
+    deferred: Arc<AtomicUsize>,
     quota: Quota,
+}
+
+#[derive(Default)]
+struct BatchMetrics {
+    encoded_records: usize,
+    peak_encoded_bytes: usize,
+    peak_encoded_capacity: usize,
+    peak_scratch_capacity: usize,
 }
 
 impl Worker {
@@ -448,13 +492,20 @@ impl Worker {
         flushers: Receiver<Sender<()>>,
         revocations: Receiver<Revocation>,
     ) {
-        self.report_error(self.process(Batch::default(), true));
+        let mut buffers = RecordBuffers::default();
+        self.report_error(self.process(Batch::default(), true, &mut buffers, true));
         let mut waiting = Vec::new();
         while wake.recv().is_ok() {
             loop {
                 // One wake can cover work queued while this thread was writing.
                 let _ = wake.try_recv();
                 waiting.extend(flushers.try_iter());
+                // Finish the current batch, then let completion do its source
+                // analysis before taking more background writes. A flush drains
+                // the queue even while a completion still holds the deferral.
+                if waiting.is_empty() && self.deferred.load(SeqCst) != 0 {
+                    break;
+                }
                 let batch = self.pending.lock().expect("stub queue").batch(&revocations);
                 if batch.work.is_empty() && batch.purges.is_empty() {
                     if !waiting.is_empty() {
@@ -465,7 +516,7 @@ impl Worker {
                     }
                     break;
                 }
-                self.report_error(self.process(batch, false));
+                self.report_error(self.process(batch, false, &mut buffers, waiting.is_empty()));
             }
         }
     }
@@ -491,23 +542,43 @@ impl Worker {
         });
     }
 
-    fn process(&self, Batch { work, purges }: Batch, startup: bool) -> io::Result<()> {
-        let batch: Vec<_> = work
+    fn process(
+        &self,
+        Batch { work, purges }: Batch,
+        startup: bool,
+        buffers: &mut RecordBuffers,
+        _background: bool,
+    ) -> io::Result<()> {
+        // Source verification can read source files and take cache locks.
+        // Finish it before taking the cross-process writer lock.
+        let mut work: Vec<_> = work
             .into_iter()
             .map(|(id, mut work)| {
-                let bytes = work.write.take().and_then(|write| {
-                    let bytes = (write.encode)()?;
-                    let decoded = decode_record(&bytes, id.kind, &id.key)?;
-                    let purged = id.kind == RecordKind::Package
-                        && purges.iter().any(|purge| purge(decoded.metadata));
-                    (decoded.revision == &write.revision && !purged).then_some(bytes)
-                });
-                (id, work, bytes)
+                let write = work
+                    .write
+                    .take()
+                    .and_then(|write| Some((write.revision, (write.prepare)()?)));
+                PreparedWork { id, work, write }
             })
             .collect();
-        let _lock = lock_root(&self.root)?;
-        let mut inventory =
-            if startup || !purges.is_empty() || batch.iter().any(|(_, _, bytes)| bytes.is_some()) {
+        let mut metrics = crate::telemetry::verbose().then(BatchMetrics::default);
+        let writes_before = metrics.as_ref().map(|_| self.counts.writes.load(Relaxed));
+        let mut locked = None;
+        // Encoding and writes share CPU and disk bandwidth with source analysis.
+        // Source verification uses shared caches, so only lower priority after it.
+        // An explicit flush drains at normal priority.
+        #[cfg(windows)]
+        let priority = BackgroundWriter::enter(_background);
+        // Encode through the first eligible record outside the lock. Following
+        // records reuse the same buffers and the single locked inventory.
+        let first = work
+            .iter_mut()
+            .position(|work| Self::encode(work, &purges, buffers, metrics.as_mut()));
+        let work_items = work.len();
+        let result = (|| {
+            let _lock = lock_root(&self.root)?;
+            locked = metrics.as_ref().map(|_| Instant::now());
+            let mut inventory = if startup || !purges.is_empty() || first.is_some() {
                 let mut inventory = Inventory::load(&self.root)?;
                 inventory.remove_abandoned();
                 if inventory.bytes > self.quota.limit {
@@ -517,22 +588,76 @@ impl Worker {
             } else {
                 None
             };
-        if !purges.is_empty() {
-            self.purge_packages(&purges, inventory.as_mut().expect("purge inventory"));
-        }
-        for (id, work, bytes) in batch {
-            let path = id.path(&self.root);
-            self.report_error(self.maintain(id, &path, work, inventory.as_mut()));
-            if let Some(bytes) = bytes {
-                self.report_error(self.publish(
-                    id,
-                    &path,
-                    &bytes,
-                    inventory.as_mut().expect("write inventory"),
-                ));
+            if !purges.is_empty() {
+                self.purge_packages(&purges, inventory.as_mut().expect("purge inventory"));
             }
+            for (index, mut work) in work.into_iter().enumerate() {
+                let encoded = Some(index) == first
+                    || Self::encode(&mut work, &purges, buffers, metrics.as_mut());
+                let path = work.id.path(&self.root);
+                self.report_error(self.maintain(work.id, &path, work.work, inventory.as_mut()));
+                if encoded {
+                    self.report_error(self.publish(
+                        work.id,
+                        &path,
+                        buffers.bytes(),
+                        inventory.as_mut().expect("write inventory"),
+                    ));
+                    buffers.reset();
+                }
+            }
+            Ok(())
+        })();
+        let lock_hold = locked.map(|start| start.elapsed());
+        #[cfg(windows)]
+        drop(priority);
+        buffers.reset();
+        if let Some(((metrics, elapsed), writes_before)) = metrics.zip(lock_hold).zip(writes_before)
+        {
+            crate::telemetry::event!("stub_cache_write_batch", {
+                "startup": startup,
+                "work_items": work_items,
+                "purges": purges.len(),
+                "encoded_records": metrics.encoded_records,
+                "peak_encoded_bytes": metrics.peak_encoded_bytes,
+                "peak_encoded_capacity": metrics.peak_encoded_capacity,
+                "peak_scratch_capacity": metrics.peak_scratch_capacity,
+                "writer_lock_hold_us": elapsed.as_micros() as u64,
+                "writes": self.counts.writes.load(Relaxed) - writes_before
+            });
         }
-        Ok(())
+        result
+    }
+
+    fn encode(
+        work: &mut PreparedWork,
+        purges: &[PackageMatcher],
+        buffers: &mut RecordBuffers,
+        metrics: Option<&mut BatchMetrics>,
+    ) -> bool {
+        let Some((revision, encoder)) = work.write.take() else {
+            return false;
+        };
+        let encoded = encoder(buffers).is_some();
+        if let Some(metrics) = metrics {
+            let (capacity, scratch_capacity) = buffers.capacities();
+            metrics.encoded_records += usize::from(encoded);
+            metrics.peak_encoded_bytes = metrics.peak_encoded_bytes.max(buffers.bytes().len());
+            metrics.peak_encoded_capacity = metrics.peak_encoded_capacity.max(capacity);
+            metrics.peak_scratch_capacity = metrics.peak_scratch_capacity.max(scratch_capacity);
+        }
+        let accepted = encoded
+            && decode_record(buffers.bytes(), work.id.kind, &work.id.key).is_some_and(|record| {
+                record.revision == &revision
+                    && (work.id.kind != RecordKind::Package
+                        || !purges.iter().any(|purge| purge(record.metadata)))
+            });
+        if accepted {
+            buffers.reset_scratch();
+        } else {
+            buffers.reset();
+        }
+        accepted
     }
 
     fn purge_packages(&self, purges: &[PackageMatcher], inventory: &mut Inventory) {
@@ -708,6 +833,40 @@ impl Worker {
                 self.counts.evicted.fetch_add(1, Relaxed);
                 self.counts.evicted_bytes.fetch_add(bytes, Relaxed);
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct BackgroundWriter(bool);
+
+#[cfg(windows)]
+impl BackgroundWriter {
+    fn enter(enabled: bool) -> Self {
+        const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+        Self(enabled && Self::set_priority(THREAD_MODE_BACKGROUND_BEGIN))
+    }
+
+    fn set_priority(priority: i32) -> bool {
+        use std::os::windows::io::RawHandle;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> RawHandle;
+            fn SetThreadPriority(thread: RawHandle, priority: i32) -> i32;
+        }
+
+        // SAFETY: The pseudo-handle refers to this worker thread and requires no close.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BackgroundWriter {
+    fn drop(&mut self) {
+        const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
+        if self.0 {
+            BackgroundWriter::set_priority(THREAD_MODE_BACKGROUND_END);
         }
     }
 }

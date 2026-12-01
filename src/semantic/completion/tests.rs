@@ -1701,7 +1701,7 @@ fn closed_workspace_and_vendor_name_indexes_follow_overlay_disk_and_graph_change
         &["Étage"],
     );
     for key in [&local_key, &vendor_key] {
-        assert!(engine.state.completion_names.contains_key(key));
+        assert!(engine.state.completion_names.contains_key(key.as_path()));
         assert!(!engine.state.disk_index.contains_key(key));
     }
 
@@ -1720,7 +1720,12 @@ fn closed_workspace_and_vendor_name_indexes_follow_overlay_disk_and_graph_change
     assert!(!engine.state.disk_index.contains_key(&vendor_key));
     std::fs::write(&vendor, "package v\ntype (ÉtageDisk int)\n").unwrap();
     engine.close(&vendor);
-    assert!(!engine.state.completion_names.contains_key(&vendor_key));
+    assert!(
+        !engine
+            .state
+            .completion_names
+            .contains_key(vendor_key.as_path())
+    );
     assert_labels(
         &items(&mut engine, &caller, position, &caps),
         &["ÉtageDisk"],
@@ -1729,7 +1734,12 @@ fn closed_workspace_and_vendor_name_indexes_follow_overlay_disk_and_graph_change
 
     std::fs::write(&local, "package lib\nvar (lower, ÉtageSaved = 1, 2)\n").unwrap();
     engine.file_changed(&local, lsp_types::FileChangeType::CHANGED);
-    assert!(!engine.state.completion_names.contains_key(&local_key));
+    assert!(
+        !engine
+            .state
+            .completion_names
+            .contains_key(local_key.as_path())
+    );
     install(&mut engine, listing(&project, &packages, false), false);
     assert_labels(
         &items(&mut engine, &caller, position, &caps),
@@ -1739,7 +1749,12 @@ fn closed_workspace_and_vendor_name_indexes_follow_overlay_disk_and_graph_change
 
     engine.file_changed(&vendor, lsp_types::FileChangeType::DELETED);
     install(&mut engine, listing(&project, &packages[..2], false), false);
-    assert!(!engine.state.completion_names.contains_key(&vendor_key));
+    assert!(
+        !engine
+            .state
+            .completion_names
+            .contains_key(vendor_key.as_path())
+    );
     assert_labels(
         &items(&mut engine, &caller, position, &caps),
         &["ÉtageSaved"],
@@ -1862,6 +1877,9 @@ fn parallel_scan_hands_off_text_and_keeps_the_graphs_first_declaration() {
 
 #[test]
 fn declaration_parse_preserves_signatures_initializers_and_source_ranges() {
+    use super::sdk_names::{scan_function_bodies, scan_function_bodies_cancellable, scan_names};
+    use std::sync::atomic::AtomicBool;
+
     let (_, mut engine, path) = engine();
     let text = concat!(
         "package sample\n",
@@ -1872,15 +1890,30 @@ fn declaration_parse_preserves_signatures_initializers_and_source_ranges() {
         "}\n",
         "var Initial = func() int { return 7 }\n",
         "func (Receiver) F(x int) { _ = x }\n",
+        "func Empty() {}\n",
         "type Receiver int\n",
     );
-    let names = super::sdk_names::scan_names(text).unwrap();
-    assert_eq!(names.bodies.len(), 2);
-    assert!(text[names.bodies[0].clone()].contains("return struct"));
-    assert!(!text[names.bodies[0].clone()].contains("Initial"));
+    let bodies = scan_function_bodies(text).unwrap();
+    assert_eq!(
+        bodies
+            .iter()
+            .map(|body| &text[body.clone()])
+            .collect::<Vec<_>>(),
+        [
+            "\n    _ = `foo { } // quote`\n    return struct{ Field T }{x}\n",
+            " _ = x "
+        ]
+    );
+    let active = AtomicBool::new(false);
+    assert_eq!(
+        scan_function_bodies_cancellable(text, Some(&active)).unwrap(),
+        Some(bodies.clone())
+    );
+    let cancelled = AtomicBool::new(true);
+    assert!(scan_function_bodies_cancellable(text, Some(&cancelled)).is_err());
     let parser = &mut engine.state.parser;
     let (indexed, elided) =
-        Source::parse_declarations(parser, path.clone(), text.into(), &names.bodies).unwrap();
+        Source::parse_declarations(parser, path.clone(), text.into(), &bodies).unwrap();
     let full = Source::parse(parser, path, text.into(), None).unwrap();
     assert!(elided);
     let make = |source: &Source| {
@@ -1905,10 +1938,12 @@ fn declaration_parse_preserves_signatures_initializers_and_source_ranges() {
     for bad in [
         "package sample\nvar (Foo int\n",
         "package sample\nfunc (Bad int] LooksLikeMethod() {}\n",
+        "package sample\nfunc Open() {\n",
         "package sample\nvar Text = `unclosed\n",
         "package sample\nvar A = \"unclosed\n",
     ] {
-        assert!(super::sdk_names::scan_names(bad).is_none());
+        assert!(scan_names(bad).is_none());
+        assert!(scan_function_bodies(bad).is_none());
     }
 }
 

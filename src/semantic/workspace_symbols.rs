@@ -454,7 +454,7 @@ impl PackageBuilds {
             });
         let resolver = snapshot.resolver(workspace);
         let mut packages = workspace.project_symbol_packages().collect::<Vec<_>>();
-        packages.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        packages.sort_unstable_by(|left, right| left.id().cmp(right.id()));
         let mut builds = Self::default();
         for package in packages {
             let paths = resolver.indexes.files(package);
@@ -473,13 +473,13 @@ impl PackageBuilds {
                     .by_file
                     .entry(key)
                     .or_default()
-                    .push(package.id.clone());
+                    .push(package.id().to_owned());
                 count += 1;
             }
             if count == 0 {
-                builds.enqueue(package.id.clone());
+                builds.enqueue(package.id().to_owned());
             } else {
-                builds.waiting.insert(package.id.clone(), count);
+                builds.waiting.insert(package.id().to_owned(), count);
             }
         }
         builds

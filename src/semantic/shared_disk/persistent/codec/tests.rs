@@ -261,6 +261,44 @@ fn package_round_trip_preserves_candidate_and_diagnostic_order() {
 }
 
 #[test]
+fn wire_append_preserves_schema_three_string_order_and_prefix() {
+    let value = vec!["é".to_owned(), "x".to_owned(), "é".to_owned()];
+    let mut record = Vec::with_capacity(32);
+    record.extend_from_slice(&[0xaa, 0xbb]);
+    let mut scratch = Vec::with_capacity(32);
+    let record_storage = record.as_ptr();
+    let scratch_storage = scratch.as_ptr();
+    wire::append(&value, &mut record, &mut scratch).unwrap();
+
+    assert_eq!(record, [0xaa, 0xbb, 2, 2, 0xc3, 0xa9, 1, b'x', 3, 1, 2, 1]);
+    assert_eq!(record.as_ptr(), record_storage);
+    assert_eq!(scratch.as_ptr(), scratch_storage);
+    assert_eq!(wire::decode::<Vec<String>>(&record[2..], None), Some(value));
+}
+
+#[test]
+fn record_buffers_release_oversized_allocations_on_reset() {
+    let mut buffers = RecordBuffers::default();
+    let body = vec![b'x'; RETAINED_BUFFER_BYTES + 1];
+    buffers
+        .raw(RecordKind::File, &[1; 32], &[2; 32], b"stamp", &body)
+        .unwrap();
+    buffers.scratch.reserve(RETAINED_BUFFER_BYTES + 1);
+    assert!(buffers.record.capacity() > RETAINED_BUFFER_BYTES);
+    assert!(buffers.scratch.capacity() > RETAINED_BUFFER_BYTES);
+    buffers.reset_scratch();
+    assert_eq!(buffers.scratch.capacity(), 0);
+    assert_eq!(
+        decode_record(buffers.bytes(), RecordKind::File, &[1; 32])
+            .unwrap()
+            .body,
+        body
+    );
+    buffers.reset();
+    assert_eq!(buffers.capacities(), (0, 0));
+}
+
+#[test]
 fn envelope_rejects_wrong_schema_length_checksum_kind_and_key() {
     let key = sha256(b"file locator");
     let revision = sha256(b"revision");

@@ -274,7 +274,7 @@ impl<'w> Resolver<'w, '_> {
                 let signature = if spec.child_by_field_name("path") == Some(token) {
                     format!("import {path:?}")
                 } else {
-                    format!("package {}", package.name)
+                    format!("package {}", package.name())
                 };
                 return Ok(Some(Presentation {
                     signature,
@@ -292,7 +292,7 @@ impl<'w> Resolver<'w, '_> {
                         source.imported_package(self.workspace, from, spelling)
                     {
                         return Ok(Some(Presentation {
-                            signature: format!("package {}", package.name),
+                            signature: format!("package {}", package.name()),
                             documentation: package_docs.documentation(self, package)?,
                         }));
                     }

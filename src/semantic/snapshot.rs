@@ -45,14 +45,14 @@ pub(crate) struct EngineSnapshot<'a> {
     completion_cancelled: Option<&'a AtomicBool>,
     hover_docs: &'a RefCell<super::hover::HoverDocCache>,
     navigation_texts: &'a mut HashMap<PathBuf, CachedNavigationText>,
-    disk_names: &'a mut HashMap<PathBuf, FileNames>,
+    disk_names: &'a mut HashMap<Arc<Path>, FileNames>,
     inferred_weights: &'a mut HashMap<InferredMemo, i32>,
     parser: &'a mut Parser,
     load: WorkspaceLoad,
     #[cfg(test)]
     completion_source_generation: u64,
     installed_graph_generation: u64,
-    captured_package_view_epoch: Option<u64>,
+    captured_package_view_epoch: Option<Option<u64>>,
     diagnostic_file_changes: &'a HashMap<PathBuf, DiagnosticFileObservation>,
     pending_package_watches: &'a HashSet<PathBuf>,
     diagnostic_keys: &'a RefCell<DiagnosticKeys>,
@@ -114,7 +114,7 @@ impl EngineState {
 
 impl<'a> EngineSnapshot<'a> {
     pub(super) fn with_package_view_epoch(mut self, epoch: Option<u64>) -> Self {
-        self.captured_package_view_epoch = epoch;
+        self.captured_package_view_epoch = Some(epoch);
         self
     }
 
@@ -410,12 +410,12 @@ impl<'a> EngineSnapshot<'a> {
                 })
                 .map(|_| PackageViewInputs {
                     graph: self.installed_graph_generation,
-                    captured_epoch: self.captured_package_view_epoch,
                     changes: self.graph_changes,
                     selections: self.disk_package_selections,
                     disk_changes: self.diagnostic_file_changes,
                     pending_watches: self.pending_package_watches,
                 }),
+            captured_package_epoch: self.captured_package_view_epoch,
             parser: self.parser,
             shared_disk: self.shared_disk,
             foreground: self.foreground,

@@ -357,7 +357,7 @@ impl<'w> Resolver<'w, '_> {
             TypeKind::Named { name, arguments } => {
                 if !is_predeclared_type(name) && !std::ptr::eq(ty.package, from) {
                     let qualifier = source.imports.iter().find_map(|import| {
-                        let alias = import.alias.as_deref().unwrap_or(&ty.package.name);
+                        let alias = import.alias.as_deref().unwrap_or(ty.package.name());
                         (alias != "."
                             && self
                                 .workspace
@@ -365,7 +365,7 @@ impl<'w> Resolver<'w, '_> {
                                 .is_some_and(|package| std::ptr::eq(package, ty.package)))
                         .then_some(alias)
                     });
-                    let _ = write!(text, "{}.", qualifier.unwrap_or(&ty.package.name));
+                    let _ = write!(text, "{}.", qualifier.unwrap_or(ty.package.name()));
                 }
                 text.push_str(name);
                 if !arguments.is_empty() {

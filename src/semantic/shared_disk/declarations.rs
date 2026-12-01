@@ -12,8 +12,8 @@ use crate::semantic::resolver::untyped_default;
 use crate::semantic::source::{DiagnosticImport, EditorNames, Import, check_cancelled};
 use crate::symbols::{DiagnosticOutline, collect_diagnostic_outline};
 
-/// File declarations derived from the exact bytes in the content key. All
-/// offsets refer to those bytes, including when function interiors were elided.
+/// File declarations for the exact disk content or overlay syntax revision.
+/// Offsets refer to that input, including when function interiors were elided.
 pub(in crate::semantic) struct SharedDeclarations {
     pub(in crate::semantic) index: Arc<FileIndex>,
     pub(in crate::semantic) summary: Option<Arc<DeclarationSummary>>,

@@ -239,7 +239,7 @@ fn workspace_new_generation_cancels_a_running_foreground_go_list() {
     let QueryProgress::Ready(graph) = running.engine.snapshot().active_graph(false) else {
         panic!("the superseding graph should be installed");
     };
-    assert_eq!(graph.package_of_file(&api).unwrap().name, "sample");
+    assert_eq!(graph.package_of_file(&api).unwrap().name(), "sample");
 }
 
 #[test]

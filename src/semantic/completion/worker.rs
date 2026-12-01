@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::go_environment::GoEnvironment;
 use crate::semantic::index::{IndexedSourceRevision, overlay_revision};
 use crate::semantic::open_overlay::PendingOpen;
-use crate::semantic::shared_disk::SharedDiskCache;
+use crate::semantic::shared_disk::{SharedDiskCache, defer_stub_writes};
 use crate::semantic::source::check_cancelled;
 use crate::semantic::{Engine, EngineState, GraphChanges, QueryProgress, SharedLoadPending};
 use crate::workspace::{CancelToken, Workspace, WorkspaceLoad, path_key};
@@ -248,7 +248,7 @@ impl WorkerCaches {
                     return true;
                 }
                 let stamp = graph.and_then(|graph| graph.selected_file_stamp(key));
-                let keep = stamp.map_or_else(|| is_sdk(key), |stamp| stamp == Some(names.stamp));
+                let keep = stamp.map_or_else(|| is_sdk(key), |stamp| stamp == Some(names.stamp()));
                 if !keep {
                     self.imports.source_changed(key);
                 }
@@ -265,7 +265,7 @@ impl WorkerCaches {
                     for path in paths {
                         state.disk_index.remove(&path);
                         state.navigation_texts.remove(&path);
-                        state.completion_names.remove(&path);
+                        state.completion_names.remove(path.as_path());
                         self.imports.source_changed(&path);
                         changed.insert(path);
                     }
@@ -365,6 +365,7 @@ impl WorkerCaches {
             QueryProgress::Ready(response) => response,
             QueryProgress::Pending(load) => return Ok(CompletionOutcome::NeedWorkspace(load)),
             QueryProgress::Searching(mut task) => {
+                let _deferred_writes = defer_stub_writes();
                 loop {
                     check_cancelled(cancelled)?;
                     if !task.search.is_ready(&self.imports) {

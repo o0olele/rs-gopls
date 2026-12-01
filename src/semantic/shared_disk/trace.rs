@@ -197,15 +197,15 @@ pub(super) fn oversized_package(
     }
 }
 
-pub(super) struct Retired<V> {
-    pub(super) values: Vec<V>,
+pub(in crate::semantic) struct Retired<K, V> {
+    pub(super) entries: Vec<(K, V)>,
     pub(super) counts: [usize; 5],
 }
 
-impl<V> Retired<V> {
+impl<K, V> Retired<K, V> {
     pub(super) fn empty() -> Self {
         Self {
-            values: Vec::new(),
+            entries: Vec::new(),
             counts: [0; 5],
         }
     }
@@ -223,7 +223,7 @@ impl<V> Retired<V> {
                 reason.report(cache, count);
             }
         }
-        drop(self.values);
+        drop(self.entries);
     }
 
     pub(super) fn record(&mut self, reason: Removal, count: usize) {

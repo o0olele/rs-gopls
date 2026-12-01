@@ -4,7 +4,11 @@ use tree_sitter::Tree;
 
 use super::super::interface_probe::interface_spellings_cancellable;
 use super::*;
-use crate::semantic::{index::overlay_revision, shared_disk::FileObservation};
+use crate::semantic::{
+    index::overlay_revision,
+    shared_disk::{FileObservation, TextAdmission},
+    source::check_cancelled,
+};
 
 pub(super) const PROBE_BATCH_FILES: usize = 16;
 static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
@@ -25,7 +29,10 @@ struct ProbeInput {
 }
 
 enum ProbeSource {
-    Disk(Option<u64>),
+    Disk {
+        fingerprint: Option<u64>,
+        admission: TextAdmission,
+    },
     Overlay {
         revision: (u64, u64),
         text: Arc<String>,
@@ -49,13 +56,44 @@ struct ProbeResult {
     finished: Instant,
 }
 
-struct ProbedFile {
+pub(super) struct ProbedFile {
     path: PathBuf,
     key: PathBuf,
     revision: ProbeRevision,
     spellings: Option<Arc<InterfaceSpellings>>,
     disk_bytes: Option<usize>,
     disk_proof: Option<CachedNavigationText>,
+}
+
+pub(super) fn scan_file(
+    path: &Path,
+    key: PathBuf,
+    package: &Package,
+    resolver: &Resolver<'_, '_>,
+) -> Result<ProbedFile> {
+    let cancelled = resolver.indexes.cancelled;
+    let input = ProbeInput {
+        path: path.to_owned(),
+        source: ProbeSource::capture(&key, package, resolver),
+        key,
+    };
+    let cache = resolver.indexes.shared_disk;
+    let generation = cache.generation();
+    let mut file = input.extract(cache, cancelled);
+    if let Some(cancelled) = cancelled {
+        check_cancelled(cancelled)?;
+    }
+    let invalidated = if cache.generation() == generation {
+        Some(Vec::new())
+    } else {
+        cache.invalidated_since(generation)
+    };
+    if !file.current(resolver, invalidated.as_deref()) {
+        // Uncertain files stay eligible for exact verification.
+        file.spellings = None;
+        file.disk_proof = None;
+    }
+    Ok(file)
 }
 
 enum ProbeRevision {
@@ -96,7 +134,12 @@ impl ProbeBatch {
                 None
             };
             let mut summary = partial.cloned().unwrap_or_else(|| PackageSpellings {
-                files: Arc::from(resolver.indexes.files(package).as_ref()),
+                files: resolver
+                    .indexes
+                    .files(package)
+                    .iter()
+                    .map(Path::to_owned)
+                    .collect(),
                 next: 0,
                 load_error: package.load_error,
             });
@@ -104,7 +147,7 @@ impl ProbeBatch {
             for path in &summary.files[summary.next..end] {
                 let key = path_key(path);
                 if !sources.files.contains_key(&key) && captured.insert(key.clone()) {
-                    let source = ProbeSource::capture(&key, resolver);
+                    let source = ProbeSource::capture(&key, package, resolver);
                     files.push(ProbeInput {
                         path: path.clone(),
                         key,
@@ -174,7 +217,7 @@ impl ProbeBatch {
 }
 
 impl ProbeSource {
-    fn capture(key: &Path, resolver: &Resolver<'_, '_>) -> Self {
+    fn capture(key: &Path, package: &Package, resolver: &Resolver<'_, '_>) -> Self {
         let indexes = &resolver.indexes;
         if let Some(open) = indexes.pending_documents.and_then(|docs| docs.get(key)) {
             return Self::PendingOverlay((open.open_generation, open.content_revision));
@@ -186,7 +229,17 @@ impl ProbeSource {
                 tree: document.tree.clone(),
             };
         }
-        Self::Disk(indexes.disk_index.get(key).map(|index| index.fingerprint))
+        // Exact navigation commonly follows a project scan. Keep those reads
+        // under the usual text budget and let dependency scans borrow hot text.
+        let admission = if resolver.workspace.is_project_source(package, key) {
+            TextAdmission::Interactive
+        } else {
+            TextAdmission::Scan
+        };
+        Self::Disk {
+            fingerprint: indexes.disk_index.get(key).map(|index| index.fingerprint),
+            admission,
+        }
     }
 }
 
@@ -203,7 +256,7 @@ impl ProbeJob {
             if self.cancelled.load(Relaxed) {
                 return;
             }
-            files.push(input.extract(&self.shared_disk, &self.cancelled));
+            files.push(input.extract(&self.shared_disk, Some(&self.cancelled)));
         }
         if self.cancelled.load(Relaxed) {
             return;
@@ -225,8 +278,10 @@ impl ProbeJob {
 }
 
 impl ProbeInput {
-    fn extract(self, shared_disk: &SharedDiskCache, cancelled: &AtomicBool) -> ProbedFile {
+    fn extract(self, shared_disk: &SharedDiskCache, cancelled: Option<&AtomicBool>) -> ProbedFile {
         let Self { path, key, source } = self;
+        let uncancelled = AtomicBool::new(false);
+        let scan_cancelled = cancelled.unwrap_or(&uncancelled);
         let mut disk_bytes = None;
         let mut disk_proof = None;
         let (revision, spellings) = match source {
@@ -236,12 +291,15 @@ impl ProbeInput {
                 tree,
             } => (
                 ProbeRevision::Overlay(revision),
-                InterfaceSpellings::for_overlay_cancellable(&text, &tree, cancelled),
+                InterfaceSpellings::for_overlay_cancellable(&text, &tree, scan_cancelled),
             ),
             // The open parser owns this syntax. Until it publishes, keep this
             // file on the uncertain candidate path for its captured revision.
             ProbeSource::PendingOverlay(revision) => (ProbeRevision::Overlay(revision), None),
-            ProbeSource::Disk(fingerprint) => {
+            ProbeSource::Disk {
+                fingerprint,
+                admission,
+            } => {
                 if let Ok(Some(stub)) = shared_disk.load_file_stub(&path, None)
                     && let Some(ticket) = stub.ticket
                     && fingerprint.is_none_or(|expected| expected == stub.fingerprint)
@@ -261,7 +319,14 @@ impl ProbeInput {
                 let observation = FileObservation::read(&path).ok();
                 let spellings = observation.and_then(|observation| {
                     let (text, produced) = shared_disk
-                        .read_for_prefilter(&path, &key, observation, cancelled, None)
+                        .read_for_prefilter(
+                            &path,
+                            &key,
+                            observation,
+                            cancelled,
+                            None,
+                            admission,
+                        )
                         .ok()??;
                     if produced {
                         disk_bytes = Some(text.text.len());
@@ -273,7 +338,7 @@ impl ProbeInput {
                         return None;
                     }
                     disk_proof = Some(text.downgrade());
-                    interface_spellings_cancellable(&text.text, cancelled)
+                    interface_spellings_cancellable(&text.text, scan_cancelled)
                 });
                 (
                     ProbeRevision::Disk {
@@ -327,7 +392,7 @@ impl PendingProbe {
                 let package = workspace.package(id).expect("captured package");
                 // Graph identity covers disk selection. Only the draft suffix can
                 // differ for the same selected package in the same graph.
-                let captured = &summary.files[package.files.len()..];
+                let captured = &summary.files[package.file_count()..];
                 let drafts = resolver.indexes.drafts.get(&package.directory_and_name());
                 captured.iter().eq(drafts.into_iter().flatten().copied())
             })
@@ -347,19 +412,10 @@ impl PendingProbe {
         let mut disk_files = 0;
         sources.stats.add_duration(result.duration);
         for file in result.files {
-            if let ProbeRevision::Disk { observation, .. } = file.revision {
+            if matches!(file.revision, ProbeRevision::Disk { .. }) {
                 disk_files += 1;
-                sources
-                    .disk_stamps
-                    .insert(file.key.clone(), observation.map(|value| value.stamp));
             }
-            if let Some(bytes) = file.disk_bytes {
-                sources.stats.read(bytes);
-            }
-            if let Some(proof) = file.disk_proof {
-                Arc::make_mut(&mut sources.disk_proofs).insert(file.key.clone(), proof);
-            }
-            Arc::make_mut(&mut sources.files).insert(file.key, file.spellings);
+            sources.install_probed_file(file);
         }
         #[cfg(test)]
         {
@@ -407,6 +463,20 @@ impl ProbedFile {
 }
 
 impl InterfaceSources {
+    pub(super) fn install_probed_file(&mut self, file: ProbedFile) {
+        if let ProbeRevision::Disk { observation, .. } = file.revision {
+            self.disk_stamps
+                .insert(file.key.clone(), observation.map(|value| value.stamp));
+        }
+        if let Some(bytes) = file.disk_bytes {
+            self.stats.read(bytes);
+        }
+        if let Some(proof) = file.disk_proof {
+            Arc::make_mut(&mut self.disk_proofs).insert(file.key.clone(), proof);
+        }
+        Arc::make_mut(&mut self.files).insert(file.key, file.spellings);
+    }
+
     fn commit_probe_packages(&mut self, packages: Vec<(String, PackageSpellings)>) {
         for (id, summary) in packages {
             if summary.next == summary.files.len() {

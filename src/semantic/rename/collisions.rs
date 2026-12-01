@@ -80,7 +80,7 @@ pub(super) fn check_collisions(
                     "renaming a package declaration to or from init changes initialization"
                 );
                 ensure!(
-                    package.name != "main" || (old != "main" && new_name != "main"),
+                    package.name() != "main" || (old != "main" && new_name != "main"),
                     "renaming main would change the program entry point"
                 );
             }
@@ -108,7 +108,7 @@ pub(super) fn check_collisions(
         }
         let files: BTreeSet<_> = workspace
             .same_package_variants(package)
-            .filter(|variant| variant.name == package.name)
+            .filter(|variant| variant.name() == package.name())
             .flat_map(|variant| resolver.indexes.files(variant).into_owned())
             .collect();
         for file in files {
@@ -132,7 +132,7 @@ pub(super) fn check_collisions(
                         && symbol.range == *range
                         && !other_declaration(source, *range, new_name, None),
                     "{new_name} is already declared in package {}",
-                    package.name
+                    package.name()
                 );
             }
             if import && !same_file {
@@ -160,7 +160,7 @@ pub(super) fn check_collisions(
                     None => {
                         dependency
                             .context("cannot check the name of an unresolved import")?
-                            .name
+                            .name()
                             == new_name
                     }
                 };

@@ -1,6 +1,7 @@
 use super::super::constants::parse_integer;
 use super::super::resolver::TypeKey;
 use super::super::*;
+use super::interface_probe::Arity;
 use super::lexical_scope::ImplementationScope;
 use crate::symbols::GenericParameter;
 
@@ -142,12 +143,89 @@ impl InterfaceMethods {
     }
 
     pub(super) fn method_shapes(&self) -> impl Iterator<Item = MethodShape> + '_ {
-        self.methods.iter().map(|(key, method)| MethodShape {
-            name: key.name.clone(),
-            parameters: method.signature.parameters.len(),
-            results: method.signature.results.len(),
-            variadic: method.signature.variadic,
+        self.shapes()
+            .map(|(name, (parameters, results, variadic))| MethodShape {
+                name: name.to_owned(),
+                parameters,
+                results,
+                variadic,
+            })
+    }
+
+    fn shapes(&self) -> impl Iterator<Item = (&str, Arity)> + '_ {
+        self.methods.iter().map(|(key, method)| {
+            let signature = &method.signature;
+            (
+                key.name.as_str(),
+                (
+                    signature.parameters.len(),
+                    signature.results.len(),
+                    signature.variadic,
+                ),
+            )
         })
+    }
+
+    pub(super) fn anchor_shape(&self) -> Option<(&str, Arity)> {
+        // Every method is mandatory, including one from an embedded interface.
+        self.shapes()
+            .max_by_key(|(name, arity)| (name.len(), *name, *arity))
+    }
+
+    pub(super) fn payload_bytes(&self) -> usize {
+        // Account for occupied BTreeMap records and their payloads. The map's
+        // node headers and spare slots are unchanged across index layouts.
+        size_of::<Self>()
+            + self.methods.len() * (size_of::<MethodKey>() + size_of::<Method>())
+            + self
+                .methods
+                .iter()
+                .map(|(key, method)| {
+                    key.heap_bytes() + method.signature.heap_bytes() + method.location.0.capacity()
+                })
+                .sum::<usize>()
+            + vector_bytes(&self.parameter_bounds)
+            + self
+                .parameter_bounds
+                .iter()
+                .map(|terms| {
+                    vector_bytes(terms)
+                        + terms
+                            .iter()
+                            .map(|term| term.shape.heap_bytes())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_shapes(shapes: &[(&str, Arity)]) -> Self {
+        let methods = shapes
+            .iter()
+            .map(|&(name, (parameters, results, variadic))| {
+                let key = MethodKey {
+                    name: name.to_owned(),
+                    package: None,
+                };
+                let signature = Signature {
+                    parameters: vec![TypeShape::Builtin("int".to_owned()); parameters],
+                    results: vec![TypeShape::Builtin("string".to_owned()); results],
+                    variadic,
+                };
+                (
+                    key,
+                    Method {
+                        signature,
+                        location: (PathBuf::new(), Range::default()),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            methods,
+            complete: true,
+            ..Self::default()
+        }
     }
 
     pub(super) fn location(&self, key: &MethodKey) -> Option<MethodLocation> {
@@ -1526,6 +1604,10 @@ struct Signature {
 }
 
 impl Signature {
+    fn heap_bytes(&self) -> usize {
+        TypeShape::vector_heap_bytes(&self.parameters) + TypeShape::vector_heap_bytes(&self.results)
+    }
+
     fn is_predeclared_error(&self) -> bool {
         self.parameters.is_empty()
             && matches!(self.results.as_slice(), [TypeShape::Builtin(name)] if name == "string")
@@ -1545,6 +1627,59 @@ enum TypeShape {
     Function(Box<Signature>),
     Interface(Vec<(MethodKey, Signature)>),
     Struct(Vec<Field>),
+}
+
+fn vector_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * size_of::<T>()
+}
+
+impl MethodKey {
+    fn heap_bytes(&self) -> usize {
+        self.name.capacity() + self.package.as_ref().map_or(0, String::capacity)
+    }
+}
+
+impl TypeShape {
+    fn vector_heap_bytes(values: &Vec<Self>) -> usize {
+        vector_bytes(values) + values.iter().map(Self::heap_bytes).sum::<usize>()
+    }
+
+    fn boxed_bytes(&self) -> usize {
+        size_of::<Self>() + self.heap_bytes()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Builtin(name) => name.capacity(),
+            Self::Named(file, _, name, arguments) => {
+                file.capacity() + name.capacity() + Self::vector_heap_bytes(arguments)
+            }
+            Self::Parameter(_) => 0,
+            Self::Pointer(ty) | Self::Slice(ty) | Self::Array(ty, _) | Self::Channel(ty, ..) => {
+                ty.boxed_bytes()
+            }
+            Self::Map(key, value) => key.boxed_bytes() + value.boxed_bytes(),
+            Self::Function(signature) => size_of::<Signature>() + signature.heap_bytes(),
+            Self::Interface(methods) => {
+                vector_bytes(methods)
+                    + methods
+                        .iter()
+                        .map(|(key, signature)| key.heap_bytes() + signature.heap_bytes())
+                        .sum::<usize>()
+            }
+            Self::Struct(fields) => {
+                vector_bytes(fields)
+                    + fields
+                        .iter()
+                        .map(|field| {
+                            field.key.heap_bytes()
+                                + field.tag.as_ref().map_or(0, String::capacity)
+                                + field.ty.heap_bytes()
+                        })
+                        .sum::<usize>()
+            }
+        }
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]

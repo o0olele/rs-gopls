@@ -160,7 +160,7 @@ impl MemoType {
             TypeKind::Parameter(index) => MemoKind::Parameter(*index),
         };
         Self {
-            package: ty.package.id.clone(),
+            package: ty.package.id().to_owned(),
             pointers: ty.pointers,
             addressable: ty.addressable,
             expression: ty.type_expression,
@@ -238,7 +238,7 @@ impl Expected {
             .content_identity(&file)
             .map(|content| InferredMemo {
                 expected: Rc::clone(&self.shape),
-                package: resolved.package.id.clone(),
+                package: resolved.package.id().to_owned(),
                 file: file.clone(),
                 range: resolved.symbol.range,
                 content,

@@ -18,7 +18,7 @@ use super::large_file::{
 };
 use crate::semantic::index::NavigationText;
 use crate::semantic::navigation_trace::{NavigationProbe, record};
-use crate::semantic::shared_disk::{PreparedDeclarations, SharedDiskCache};
+use crate::semantic::shared_disk::{PreparedDeclarations, SharedDiskCache, TextAdmission};
 use crate::semantic::source::check_cancelled;
 use crate::telemetry;
 
@@ -310,6 +310,12 @@ impl ReferenceDependencyPool {
                         let source = telemetry::with_context(job.context, || {
                             catch_unwind(AssertUnwindSafe(|| {
                                 let trace = job.trace.then_some(&probe);
+                                if job.text.is_none()
+                                    && let Some(stub) =
+                                        shared_disk.load_file_stub(&job.path, trace)?
+                                {
+                                    return Ok(DependencySource::Ready(stub));
+                                }
                                 let text = match job.text {
                                     Some(text) => {
                                         record(trace, |counts| counts.text_hits += 1);
@@ -321,7 +327,11 @@ impl ReferenceDependencyPool {
                                 };
                                 if !contains_spelling(&text.text, &job.spelling, &job.cancelled)?
                                     || shared_disk
-                                        .reference_identifiers(&text, &job.cancelled)?
+                                        .reference_identifiers(
+                                            &text,
+                                            &job.cancelled,
+                                            TextAdmission::Interactive,
+                                        )?
                                         .offsets(&job.spelling)
                                         .is_some_and(|offsets| offsets.is_empty())
                                 {

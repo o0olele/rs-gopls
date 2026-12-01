@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -75,13 +75,13 @@ impl OverlayTopology {
                 if let Some(target) = workspace.resolve_import(from, &import.path)
                     && !workspace
                         .direct_importers(target)
-                        .any(|package| package.id == from.id)
+                        .any(|package| package.id() == from.id())
                 {
                     topology
                         .importers
-                        .entry(target.id.clone())
+                        .entry(target.id().to_owned())
                         .or_default()
-                        .push(from.id.clone());
+                        .push(from.id().to_owned());
                 }
             }
         }
@@ -154,7 +154,7 @@ impl CandidateInput {
                 &mut dependencies,
                 cancelled,
             )? {
-                packages.insert(package.id.as_str(), package);
+                packages.insert(package.id(), package);
             }
         }
         let package_count = packages.len();
@@ -162,8 +162,14 @@ impl CandidateInput {
         let mut candidates = BTreeMap::new();
         for view in packages.into_values() {
             let draft = draft_group(view);
-            let extra = self.overlays.drafts.get(&draft).into_iter().flatten();
-            for path in view.files.iter().chain(extra) {
+            let extra = self
+                .overlays
+                .drafts
+                .get(&draft)
+                .into_iter()
+                .flatten()
+                .map(PathBuf::as_path);
+            for path in workspace.package_files(view).chain(extra) {
                 check_cancelled(cancelled)?;
                 let package = workspace
                     .package_of_file(path)
@@ -173,7 +179,7 @@ impl CandidateInput {
                     .unwrap_or(view);
                 candidates
                     .entry(path_key(path))
-                    .and_modify(|entry: &mut (&PathBuf, &Package)| {
+                    .and_modify(|entry: &mut (&Path, &Package)| {
                         if group.is_some_and(|group| {
                             workspace.package_in_group(package, group)
                                 && !workspace.package_in_group(entry.1, group)
@@ -190,8 +196,8 @@ impl CandidateInput {
             check_cancelled(cancelled)?;
             files.push(Arc::new(ReferenceCandidate {
                 key,
-                path: path.clone(),
-                package_id: package.id.clone(),
+                path: path.to_owned(),
+                package_id: package.id().to_owned(),
                 priority: 2,
             }));
         }
@@ -223,7 +229,7 @@ impl CandidateInput {
                 .package(owner)
                 .context("reference owner package is unavailable")?;
             for package in std::iter::once(owner).chain(workspace.same_package_variants(owner)) {
-                if in_group(package) && seen.insert(package.id.as_str()) {
+                if in_group(package) && seen.insert(package.id()) {
                     queue.push(package);
                 }
             }
@@ -235,17 +241,19 @@ impl CandidateInput {
                 check_cancelled(cancelled)?;
                 let package = queue[next];
                 next += 1;
-                dependencies.importer_targets.insert(package.id.clone());
+                dependencies
+                    .importer_targets
+                    .insert(package.id().to_owned());
                 for importer in workspace.direct_importers(package).chain(
                     self.overlays
                         .importers
-                        .get(&package.id)
+                        .get(package.id())
                         .into_iter()
                         .flatten()
                         .filter_map(|id| workspace.package(id)),
                 ) {
                     check_cancelled(cancelled)?;
-                    if in_group(importer) && seen.insert(importer.id.as_str()) {
+                    if in_group(importer) && seen.insert(importer.id()) {
                         queue.push(importer);
                     }
                 }

@@ -90,7 +90,7 @@ impl GraphChanges {
     fn affects(&self, package: &Package) -> bool {
         match self {
             Self::Clean => false,
-            Self::Packages(packages) => packages.contains(&package.id),
+            Self::Packages(packages) => packages.contains(package.id()),
             Self::Global => true,
         }
     }
@@ -159,7 +159,7 @@ struct EngineState {
     shared_disk: Arc<SharedDiskCache>,
     hover_docs: RefCell<hover::HoverDocCache>,
     navigation_texts: HashMap<PathBuf, CachedNavigationText>,
-    completion_names: HashMap<PathBuf, FileNames>,
+    completion_names: HashMap<Arc<Path>, FileNames>,
     completion_weights: HashMap<completion::InferredMemo, i32>,
     diagnostic_file_changes: Arc<HashMap<PathBuf, DiagnosticFileObservation>>,
     pending_package_watches: HashSet<PathBuf>,
@@ -290,16 +290,6 @@ impl Engine {
             self.implementation_sources.cancel_probe();
             let key = path_key(&path);
             let new_file = !path.is_file();
-            let pending_unselected = text.len() >= source::LARGE_OPEN_BYTES
-                && self
-                    .state
-                    .workspace
-                    .as_ref()
-                    .is_none_or(|workspace| workspace.package_of_file(&key).is_none());
-            self.state.shared_disk.invalidate_package_path(
-                &key,
-                new_file || pending_unselected || self.state.new_documents.contains(&key),
-            );
             if !new_file
                 && !self.state.disk_package_selections.contains_key(&key)
                 && let Some(stamp) = self
@@ -335,6 +325,7 @@ impl Engine {
                     self.open_parser = Some(OpenParser::new()?);
                 }
                 let previous_draft = self.state.diagnostic_draft(&key);
+                self.state.shared_disk.set_overlay(&key, None, false);
                 self.state.documents.remove(&key);
                 self.diagnostics_cache.invalidate_document(&key);
                 self.state.completion_sources_changed(Some(&path));
@@ -352,9 +343,8 @@ impl Engine {
                     new_file,
                 );
                 self.implementation_sources.invalidate(&key);
-                self.state.declarations_changed(&key, previous_draft);
                 self.state.pending_documents.insert(
-                    key,
+                    key.clone(),
                     PendingOpen {
                         path,
                         text: OpenText::new(text),
@@ -364,6 +354,7 @@ impl Engine {
                         ready: Default::default(),
                     },
                 );
+                self.state.declarations_changed(&key, previous_draft);
                 return self.schedule_open_parse();
             }
             let source = SyntaxSource::parse(&mut self.state.parser, path, text, None)?;
@@ -396,9 +387,18 @@ impl Engine {
             );
             self.implementation_sources.invalidate(&key);
             self.state.pending_documents.remove(&key);
+            self.state
+                .shared_disk
+                .set_overlay(&key, Some(&source), false);
             self.state.documents.insert(key.clone(), source);
             if !same_declarations {
                 self.state.declarations_changed(&key, previous_draft);
+            } else {
+                self.state.package_overlay_changed(
+                    &key,
+                    previous_draft.as_ref(),
+                    self.state.diagnostic_draft(&key).as_ref(),
+                );
             }
             self.schedule_open_parse()?;
         }
@@ -419,11 +419,13 @@ impl Engine {
             pending.text.edit(edits)?;
             pending.version = version;
             pending.content_revision = self.state.completion_source_generation + 1;
+            self.state.shared_disk.set_overlay(&key, None, false);
             self.diagnostics_cache.invalidate_reports(&key);
             self.state.completion_sources_changed(Some(path));
             self.state.declarations_changed(&key, None);
             self.workspace_symbol_index.document_edited(&key);
-            self.implementation_sources.invalidate(&key);
+            self.implementation_sources
+                .invalidate_after_edit(&key, &self.state.shared_disk);
             self.implementation_cache.clear();
             return self.schedule_open_parse();
         }
@@ -442,6 +444,9 @@ impl Engine {
                 (!self.implementation_cache.is_empty()).then_some(&mut observe as _),
             )?;
             source.content_revision = self.state.completion_source_generation + 1;
+            self.state
+                .shared_disk
+                .set_overlay(&key, Some(source), false);
             let same_declarations = previous
                 .as_ref()
                 .is_some_and(|summary| source.declaration_summary() == Some(summary));
@@ -458,7 +463,8 @@ impl Engine {
             }
             self.workspace_symbol_index.document_edited(&key);
             if !same_spellings {
-                self.implementation_sources.invalidate(&key);
+                self.implementation_sources
+                    .invalidate_after_edit(&key, &self.state.shared_disk);
             }
             edit.apply(&mut self.implementation_cache, &key);
         }
@@ -473,6 +479,7 @@ impl Engine {
         let previous_draft = self.state.diagnostic_draft(&key);
         let was_pending = self.state.pending_documents.remove(&key).is_some();
         if self.state.documents.remove(&key).is_some() || was_pending {
+            self.state.shared_disk.set_overlay(&key, None, true);
             self.state.shared_disk.invalidate(&key);
             self.state.completion_sources_changed(Some(path));
             self.state.declarations_changed(&key, previous_draft);
@@ -488,7 +495,7 @@ impl Engine {
         }
         if self.state.navigation_texts.contains_key(&key)
             || self.state.disk_index.contains_key(&key)
-            || self.state.completion_names.contains_key(&key)
+            || self.state.completion_names.contains_key(key.as_path())
         {
             let text = fs::read_to_string(path).ok();
             if self
@@ -512,13 +519,17 @@ impl Engine {
             if self
                 .state
                 .completion_names
-                .get(&key)
-                .is_some_and(|names| Some(names.fingerprint) != fingerprint)
+                .get(key.as_path())
+                .is_some_and(|names| Some(names.fingerprint()) != fingerprint)
             {
-                self.state.completion_names.remove(&key);
+                self.state.completion_names.remove(key.as_path());
                 self.completion_imports.source_changed(&key);
             }
         }
+    }
+
+    pub(crate) fn finish_overlay_retirement(&self) {
+        self.state.shared_disk.finish_overlay_retirement();
     }
 
     pub fn root(&self) -> &Path {
@@ -622,7 +633,7 @@ impl Engine {
                 && self.state.workspace.as_ref().is_some_and(|graph| {
                     graph.affected_packages(path).is_some_and(|affected| {
                         graph.navigation_packages().any(|package| {
-                            affected.contains(&package.id)
+                            affected.contains(package.id())
                                 && self.state.pending_documents.keys().any(|pending| {
                                     pending.parent() == Some(package.directory_and_name().0)
                                 })
@@ -655,6 +666,9 @@ impl Engine {
         };
         source.open_generation = open.open_generation;
         source.content_revision = open.content_revision;
+        self.state
+            .shared_disk
+            .set_overlay(&key, Some(&source), false);
         self.state.documents.insert(key.clone(), source);
         self.implementation_sources.invalidate(&key);
         self.state.declarations_changed(&key, None);
@@ -908,7 +922,7 @@ impl Engine {
                 .map(Into::into),
             old_observation.map_or(1, |change| change.epoch + 1),
         );
-        self.state.completion_names.remove(&key);
+        self.state.completion_names.remove(key.as_path());
         self.state.navigation_texts.remove(&key);
         self.completion_imports.source_changed(&key);
         self.workspace_symbol_index.disk_changed(&key, is_open);
@@ -1217,7 +1231,7 @@ impl EngineState {
             }
             let (graph, package) = workspace.zip(package)?;
             let affected = graph.affected_packages(pending)?;
-            let depends = affected.contains(&package.id)
+            let depends = affected.contains(package.id())
                 || source.is_some_and(|source| {
                     source.diagnostic_imports.iter().any(|import| {
                         import
@@ -1225,7 +1239,7 @@ impl EngineState {
                             .as_deref()
                             .or(import.decoded_path.as_deref())
                             .and_then(|path| graph.resolve_import(package, path))
-                            .is_some_and(|dependency| affected.contains(&dependency.id))
+                            .is_some_and(|dependency| affected.contains(dependency.id()))
                     })
                 });
             depends.then(|| open.ready.pending())
@@ -1287,16 +1301,38 @@ impl EngineState {
             source.declaration_revision = self.declaration_generation;
         }
         let draft = self.diagnostic_draft(key);
-        self.shared_disk.invalidate_package_path(
-            key,
-            previous_draft.is_some() || draft.is_some() || self.new_documents.contains(key),
-        );
+        self.package_overlay_changed(key, previous_draft.as_ref(), draft.as_ref());
         self.diagnostic_keys.get_mut().invalidate_file(
             key,
             [previous_draft.as_ref(), draft.as_ref()]
                 .into_iter()
                 .flatten()
                 .map(|(directory, name)| (directory.as_path(), name.as_str())),
+        );
+    }
+
+    fn package_overlay_changed(
+        &self,
+        key: &Path,
+        previous_draft: Option<&(PathBuf, String)>,
+        draft: Option<&(PathBuf, String)>,
+    ) {
+        let revision = self
+            .documents
+            .get(key)
+            .map(|source| Some((source.open_generation, source.declaration_revision)));
+        let pending = self.pending_documents.contains_key(key);
+        let pending_selection = pending
+            && self
+                .workspace
+                .as_ref()
+                .is_none_or(|graph| graph.package_of_file(key).is_none());
+        self.shared_disk.overlay_package_changed(
+            key,
+            revision.or(pending.then_some(None)),
+            previous_draft.map(|(_, name)| name.as_str()),
+            draft.map(|(_, name)| name.as_str()),
+            pending_selection,
         );
     }
 

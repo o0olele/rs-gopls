@@ -163,13 +163,11 @@ fn semantic_inputs(
         .and_then(|group| graph.diagnostic_group_inputs(group))
         .hash(&mut hasher);
     graph.group_scope_for_path(path).hash(&mut hasher);
-    view.package
-        .map(|package| package.id.as_str())
-        .hash(&mut hasher);
+    view.package.map(|package| package.id()).hash(&mut hasher);
 
     let direct_imports: BTreeSet<_> = match (source, view.package) {
         (Some(source), _) => diagnostic_import_paths(source).collect(),
-        (None, Some(package)) => package.diagnostic_import_paths().collect(),
+        (None, Some(package)) => graph.diagnostic_import_paths(package).collect(),
         (None, None) => BTreeSet::new(),
     };
     let mut packages: Vec<_> = view.package.into_iter().collect();
@@ -181,8 +179,8 @@ fn semantic_inputs(
         let cycles = cycle_candidates(graph, package, group);
         for import in direct_imports {
             let target = graph.resolve_import_in_group(package, group, import);
-            let cycle = target.is_some_and(|target| cycles.contains(target.id.as_str()));
-            (import, target.map(|target| target.id.as_str()), cycle).hash(&mut hasher);
+            let cycle = target.is_some_and(|target| cycles.contains(target.id()));
+            (import, target.map(|target| target.id()), cycle).hash(&mut hasher);
             packages.extend(target);
             if target.is_none() && source.is_some() {
                 unresolved.push(import);
@@ -194,7 +192,7 @@ fn semantic_inputs(
         if errors
             .position(graph, error, |name| {
                 source.map_or_else(
-                    || view.package.is_none_or(|package| package.name == name),
+                    || view.package.is_none_or(|package| package.name() == name),
                     |source| package_name(source) == Some(name),
                 )
             })
@@ -213,7 +211,7 @@ fn semantic_inputs(
     let drafts = draft_files(graph, snapshot.docs(), snapshot.new_documents());
     let mut views = BTreeMap::new();
     while let Some(package) = packages.pop() {
-        if views.contains_key(package.id.as_str()) {
+        if views.contains_key(package.id()) {
             continue;
         }
         let mut inputs = DefaultHasher::new();
@@ -228,13 +226,13 @@ fn semantic_inputs(
         package.test_of().hash(&mut inputs);
         package.load_error.hash(&mut inputs);
 
-        let mut imports: BTreeSet<_> = package.diagnostic_import_paths().collect();
-        for file in package.files.iter().chain(
+        let mut imports: BTreeSet<_> = graph.diagnostic_import_paths(package).collect();
+        for file in graph.package_files(package).chain(
             drafts
                 .get(&package.directory_and_name())
                 .into_iter()
                 .flatten()
-                .copied(),
+                .map(|path| path.as_path()),
         ) {
             let key = path_key(file);
             key.hash(&mut inputs);
@@ -250,10 +248,10 @@ fn semantic_inputs(
         }
         for import in imports {
             let target = graph.resolve_import(package, import);
-            (import, target.map(|target| target.id.as_str())).hash(&mut inputs);
+            (import, target.map(|target| target.id())).hash(&mut inputs);
             packages.extend(target);
         }
-        views.insert(package.id.as_str(), inputs.finish());
+        views.insert(package.id(), inputs.finish());
     }
     views.hash(&mut hasher);
     dependencies.fingerprint = hasher.finish();
@@ -273,7 +271,7 @@ fn cycle_candidates<'w>(graph: &'w Workspace, package: &Package, group: usize) -
     let mut seen = HashSet::new();
     let mut stack: Vec<_> = graph.direct_importers(package).collect();
     while let Some(parent) = stack.pop() {
-        if graph.package_in_group(parent, group) && seen.insert(parent.id.as_str()) {
+        if graph.package_in_group(parent, group) && seen.insert(parent.id()) {
             stack.extend(graph.direct_importers(parent));
         }
     }

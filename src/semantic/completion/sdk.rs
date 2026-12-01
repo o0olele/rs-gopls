@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::go_environment::GoEnvironment;
 use crate::semantic::shared_disk::FileObservation;
 use crate::semantic::source::is_test_source;
-use crate::workspace::{is_symbol_source, path_key};
+use crate::workspace::{Workspace, is_symbol_source, path_key};
 
 use super::disk_observation::DirectoryWatch;
-use super::imports::valid_package;
+use super::imports::{ImportFile, Importable, valid_package};
 use super::prefilter::FileNames;
 use super::sdk_names::{Token, Tokens, next_nonnewline};
 
@@ -40,10 +40,15 @@ struct InventoryState {
 
 pub(super) struct Catalog {
     key: Option<BuildKey>,
-    pub(super) packages: Vec<Package>,
-    pub(super) names: HashMap<PathBuf, FileNames>,
+    data: Mutex<CatalogData>,
     pub(super) watch: Option<Arc<DirectoryWatch>>,
     pub(super) stats: InventoryStats,
+}
+
+struct CatalogData {
+    packages: Arc<[Arc<Importable>]>,
+    names: HashMap<Arc<Path>, FileNames>,
+    shared_with_graph: bool,
 }
 
 impl Catalog {
@@ -56,6 +61,55 @@ impl Catalog {
             .as_ref()
             .zip(other.key.as_ref())
             .is_some_and(|(left, right)| left.root == right.root && left.version == right.version)
+    }
+
+    pub(super) fn entries(&self) -> Arc<[Arc<Importable>]> {
+        Arc::clone(&self.data.lock().unwrap().packages)
+    }
+
+    pub(super) fn with_data<T>(
+        &self,
+        f: impl FnOnce(&[Arc<Importable>], &HashMap<Arc<Path>, FileNames>) -> T,
+    ) -> T {
+        let data = self.data.lock().unwrap();
+        f(&data.packages, &data.names)
+    }
+
+    pub(super) fn attach(
+        &self,
+        workspace: &Workspace,
+        mut publish_names: impl FnMut(&Arc<Path>, &FileNames) -> Result<()>,
+    ) -> Result<Arc<[Arc<Importable>]>> {
+        let mut data = self.data.lock().unwrap();
+        if let Some(root) = self.root_key()
+            && !data.shared_with_graph
+        {
+            let CatalogData {
+                packages, names, ..
+            } = &mut *data;
+            // Share only graph records whose SDK package and directory agree.
+            // The original file spelling and normalized lookup key are checked
+            // separately so URI and persistent source proofs keep their path.
+            for graph_package in workspace.navigation_packages().filter(|package| {
+                package.is_production()
+                    && package.is_standard()
+                    && package.directory_and_name().0.starts_with(root)
+            }) {
+                let Ok(index) = packages.binary_search_by(|candidate| {
+                    candidate.path.as_ref().cmp(graph_package.import_path())
+                }) else {
+                    continue;
+                };
+                let packages = Arc::make_mut(packages);
+                let sdk_package = Arc::make_mut(&mut packages[index]);
+                sdk_package.share_workspace_files(workspace, graph_package, names);
+            }
+            data.shared_with_graph = true;
+        }
+        for (path, names) in &data.names {
+            publish_names(path, names)?;
+        }
+        Ok(Arc::clone(&data.packages))
     }
 }
 
@@ -71,18 +125,10 @@ pub(super) struct InventoryStats {
     pub(super) prewarmed_names: usize,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct Package {
-    pub(super) path: String,
-    pub(super) name: String,
-    pub(super) dir: PathBuf,
-    pub(super) files: Vec<PathBuf>,
-}
-
 #[derive(Default)]
 struct NativeInventory {
-    packages: Vec<Package>,
-    names: HashMap<PathBuf, FileNames>,
+    packages: Vec<Arc<Importable>>,
+    names: HashMap<Arc<Path>, FileNames>,
     has_redirected_directory: bool,
 }
 
@@ -290,6 +336,9 @@ impl Inventory {
         stats.discovery_ms = discovery.elapsed().as_secs_f64() * 1000.0;
         stats.ready_unix_ms = unix_ms();
         stats.prewarmed_names = names.len();
+        if stats.method == "go list std" {
+            packages.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        }
         let mut state = self.state.lock().unwrap();
         if key.is_none() {
             state.root = None;
@@ -297,8 +346,11 @@ impl Inventory {
         }
         let previous = state.ready.replace(Arc::new(Catalog {
             key,
-            packages,
-            names,
+            data: Mutex::new(CatalogData {
+                packages: packages.into(),
+                names,
+                shared_with_graph: false,
+            }),
             watch,
             stats,
         }));
@@ -486,7 +538,7 @@ fn command_inventory(
     root: &Path,
     environment: &GoEnvironment,
     env: Option<&BTreeMap<String, String>>,
-) -> Result<Vec<Package>> {
+) -> Result<Vec<Arc<Importable>>> {
     let args = &[
         "list",
         "-e",
@@ -515,15 +567,15 @@ fn command_inventory(
             .into_iter()
             .chain(entry.cgo_files)
             .filter(|file| is_symbol_source(file) && !is_test_source(file))
-            .map(|file| entry.dir.join(file))
+            .map(|file| ImportFile::new(&entry.dir.join(file)))
             .collect::<Vec<_>>();
         if !files.is_empty() {
-            packages.push(Package {
-                path: entry.import_path,
-                name: entry.name,
-                dir: entry.dir,
+            packages.push(Arc::new(Importable::catalog(
+                entry.import_path.into(),
+                entry.name.into(),
+                path_key(&entry.dir).into(),
                 files,
-            });
+            )));
         }
     }
     Ok(packages)
@@ -634,8 +686,8 @@ fn read_sdk_package(
     dir: &Path,
     files: &[(PathBuf, bool)],
     build: &BuildContext,
-    cached_names: &mut HashMap<PathBuf, FileNames>,
-) -> Result<Option<Package>> {
+    cached_names: &mut HashMap<Arc<Path>, FileNames>,
+) -> Result<Option<Arc<Importable>>> {
     let mut go_files = Vec::new();
     let mut cgo_files = Vec::new();
     let mut name = String::new();
@@ -655,27 +707,28 @@ fn read_sdk_package(
         if name.is_empty() {
             name = declared;
         }
-        if cgo {
-            cgo_files.push(file.clone());
-        } else {
-            go_files.push(file.clone());
-        }
+        let file = ImportFile::new(file);
         if let Some(names) = names {
-            cached_names.insert(path_key(file), names);
+            cached_names.insert(Arc::clone(&file.key), names);
+        }
+        if cgo {
+            cgo_files.push(file);
+        } else {
+            go_files.push(file);
         }
     }
     if !valid_package(path, &name) {
         return Ok(None);
     }
-    go_files.sort_unstable();
-    cgo_files.sort_unstable();
+    go_files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    cgo_files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     go_files.extend(cgo_files);
-    Ok(Some(Package {
-        path: path.to_owned(),
-        name,
-        dir: dir.to_owned(),
-        files: go_files,
-    }))
+    Ok(Some(Arc::new(Importable::catalog(
+        path.into(),
+        name.into(),
+        path_key(dir).into(),
+        go_files,
+    ))))
 }
 
 fn sdk_file(
@@ -977,8 +1030,8 @@ pub(super) fn compare_current_sdk(project: &Path) -> Result<()> {
         let actual = native_inventory(&src, &build.context)?.packages;
         let mut expected = command_inventory(project, &root, &environment, None)?;
         expected.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        let actual_paths: HashSet<_> = actual.iter().map(|pkg| pkg.path.as_str()).collect();
-        let expected_paths: HashSet<_> = expected.iter().map(|pkg| pkg.path.as_str()).collect();
+        let actual_paths: HashSet<_> = actual.iter().map(|pkg| pkg.path.as_ref()).collect();
+        let expected_paths: HashSet<_> = expected.iter().map(|pkg| pkg.path.as_ref()).collect();
         ensure!(
             actual_paths == expected_paths,
             "extra packages: {:?}, missing packages: {:?}",
@@ -1055,6 +1108,78 @@ mod tests {
     use crate::test_support::TestProject;
 
     #[test]
+    fn catalog_shares_verified_graph_paths_without_retaining_the_graph() {
+        let project = TestProject::new();
+        project.write("sdk/VERSION", "go1.test");
+        project.write("sdk/src/p/p.go", "package p\nvar Exported int\n");
+        project.write("sdk/src/p/q.go", "package p\n");
+        let root = project.root.join("sdk");
+        let directory = root.join("src").join("p");
+        let selected = directory.join("p.go");
+        let extra = directory.join("q.go");
+        let environment = GoEnvironment::capture();
+        let (wake, _) = crossbeam_channel::bounded(1);
+        let inventory = Inventory::new(wake);
+        inventory.publish(
+            &project.root,
+            &environment,
+            Some((
+                root,
+                BuildContext {
+                    os: "windows".into(),
+                    arch: "amd64".into(),
+                    compiler: "gc".into(),
+                    cgo: false,
+                    tags: HashSet::new(),
+                },
+                BTreeMap::new(),
+            )),
+            InventoryStats {
+                started_unix_ms: 0,
+                ready_unix_ms: 0,
+                context_ms: 0.0,
+                discovery_ms: 0.0,
+                method: "unavailable",
+                reused: false,
+                fallback: None,
+                prewarmed_names: 0,
+            },
+        );
+        let listing = serde_json::json!({
+            "ImportPath": "p", "Name": "p", "Dir": directory,
+            "GoFiles": ["p.go"], "Goroot": true
+        });
+        let workspace = Arc::new(Workspace::from_test_listing(
+            std::slice::from_ref(&project.root),
+            &listing.to_string(),
+            false,
+        ));
+        let catalog = inventory.ready().unwrap();
+        let entries = catalog.attach(&workspace, |_, _| Ok(())).unwrap();
+        let package = workspace.package("p").unwrap();
+        let id = workspace.file_id(&selected).unwrap();
+        assert!(Arc::ptr_eq(&entries[0].path, package.shared_import_path()));
+        assert!(Arc::ptr_eq(
+            &entries[0].files[0].path,
+            workspace.file_path_arc(id)
+        ));
+        assert!(Arc::ptr_eq(
+            &entries[0].files[0].key,
+            workspace.file_key_arc(id)
+        ));
+        assert_eq!(entries[0].files[1].path.as_os_str(), extra.as_os_str());
+        catalog.with_data(|_, names| {
+            let (key, _) = names.get_key_value(&*entries[0].files[0].key).unwrap();
+            assert!(Arc::ptr_eq(key, workspace.file_key_arc(id)));
+        });
+        let weak_workspace = Arc::downgrade(&workspace);
+        drop(workspace);
+        assert!(weak_workspace.upgrade().is_none());
+        assert_eq!(entries[0].files[0].path.as_os_str(), selected.as_os_str());
+        assert!(Arc::ptr_eq(&entries, &catalog.entries()));
+    }
+
+    #[test]
     fn inventory_reuses_a_matching_build_key_and_replaces_changed_inputs() {
         let project = TestProject::new();
         let version = project.write("sdk/VERSION", "go1.test");
@@ -1105,11 +1230,12 @@ mod tests {
             inventory.ready().unwrap()
         };
         let base = set(&environment, &[], false);
-        assert_eq!(base.packages.len(), 2);
-        assert_eq!(base.packages[0].path, "p");
+        let packages = base.entries();
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages[0].path.as_ref(), "p");
         assert_eq!(
-            base.packages[0].files,
-            [sdk.join("src/p/a_windows_amd64.go")]
+            packages[0].files[0].path.as_ref(),
+            sdk.join("src/p/a_windows_amd64.go").as_path()
         );
         let key = base.key.as_ref().unwrap();
         let inputs = ProbeInputs::capture(&project.root, sdk, key, &environment);
@@ -1123,7 +1249,7 @@ mod tests {
 
         let tagged = set(&changed, &["amd64.v3", "legacy"], true);
         assert!(!Arc::ptr_eq(&replacement, &tagged));
-        assert_eq!(tagged.packages[0].files.len(), 4);
+        assert_eq!(tagged.entries()[0].files.len(), 4);
         std::fs::write(&version, "go1.next").unwrap();
         assert!(!Arc::ptr_eq(
             &tagged,

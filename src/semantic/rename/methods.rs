@@ -79,7 +79,7 @@ pub(super) fn field_destination(
     let mut affected = HashSet::new();
     let mut pending: Vec<_> = workspace.same_package_variants(owner).collect();
     while let Some(package) = pending.pop() {
-        if affected.insert(package.id.as_str()) {
+        if affected.insert(package.id()) {
             pending.extend(workspace.direct_importers(package));
         }
     }
@@ -94,7 +94,7 @@ pub(super) fn field_destination(
         ensure!(
             !package.load_error,
             "cannot verify field promotion in {}",
-            package.id
+            package.id()
         );
         let mut found = Vec::new();
         collect_receivers(&mut resolver, package, owner, name, &mut found)?;
@@ -154,7 +154,7 @@ pub(super) fn method_contracts(
         ensure!(
             !package.load_error,
             "could not load package {} to verify method {name}",
-            package.id
+            package.id()
         );
         collect_receivers(&mut resolver, package, owner, name, &mut receivers)?;
     }
@@ -183,9 +183,9 @@ pub(super) fn method_contracts(
                 let left = key(&interface.method.location);
                 let right = key(&implementer.method.location);
                 let relation = MethodRelation {
-                    interface_package: interface.ty.package.id.clone(),
+                    interface_package: interface.ty.package.id().to_owned(),
                     interface: interface.name.clone(),
-                    implementer_package: implementer.ty.package.id.clone(),
+                    implementer_package: implementer.ty.package.id().to_owned(),
                     implementer: implementer.name.clone(),
                     pointer,
                 };
@@ -301,7 +301,7 @@ fn method_packages(
     }
     let mut result = HashSet::new();
     while let Some(package) = pending.pop() {
-        if result.insert(package.id.clone()) {
+        if result.insert(package.id().to_owned()) {
             pending.extend(workspace.direct_importers(package));
         }
     }

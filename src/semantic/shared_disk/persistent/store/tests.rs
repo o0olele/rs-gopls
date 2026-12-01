@@ -56,7 +56,15 @@ fn bytes(id: RecordId, revision: u8) -> Vec<u8> {
 fn put(store: &PersistentStore, id: RecordId, revision: u8) {
     let deadline = Instant::now() + WAIT;
     while !store.write(id.kind, id.key, [revision; 32], 4097, move || {
-        Some(bytes(id, revision))
+        Some(move |buffers: &mut RecordBuffers| {
+            buffers.raw(
+                id.kind,
+                &id.key,
+                &[revision; 32],
+                &[revision],
+                &[revision; 4096],
+            )
+        })
     }) {
         assert!(Instant::now() < deadline);
         thread::yield_now();
@@ -64,11 +72,147 @@ fn put(store: &PersistentStore, id: RecordId, revision: u8) {
     assert!(store.flush(WAIT));
 }
 
+fn queued_write(
+    id: RecordId,
+    revision: u8,
+    encode: impl FnOnce(&mut RecordBuffers) -> Option<()> + Send + 'static,
+) -> (RecordId, Work) {
+    (
+        id,
+        Work {
+            write: Some(WriteTask {
+                revision: [revision; 32],
+                weight: 1,
+                prepare: Box::new(move || Some(Box::new(encode))),
+            }),
+            ..Work::default()
+        },
+    )
+}
+
+#[test]
+fn batch_encodes_one_record_at_a_time_and_discards_rejected_records() {
+    let root = TestDirectory::new();
+    let worker = Worker {
+        root: Arc::from(root.0.clone()),
+        pending: Arc::default(),
+        counts: Arc::default(),
+        deferred: Arc::default(),
+        quota: Quota {
+            limit: STORAGE_LIMIT,
+            target: EVICTION_TARGET,
+        },
+    };
+    drop(lock_root(&root.0).unwrap());
+    let [first, wrong_revision, failed, last] = [1, 2, 3, 4].map(file_id);
+    let package = RecordId {
+        kind: RecordKind::Package,
+        key: [5; 32],
+    };
+    let package_path = package.path(&root.0);
+    fs::create_dir_all(package_path.parent().unwrap()).unwrap();
+    fs::write(&package_path, bytes(package, 5)).unwrap();
+
+    let lock_path = root.0.join("writer.lock");
+    let first_path = first.path(&root.0);
+    let first_storage = Arc::new(AtomicU64::new(0));
+    let saved_storage = first_storage.clone();
+    let mut buffers = RecordBuffers::default();
+    worker
+        .process(
+            Batch {
+                work: vec![
+                    queued_write(first, 1, move |out| {
+                        let writer_lock = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(lock_path)
+                            .unwrap();
+                        assert!(writer_lock.try_lock().is_ok());
+                        drop(writer_lock);
+                        out.raw(first.kind, &first.key, &[1; 32], &[1], &[1; 4096])?;
+                        first_storage.store(out.bytes().as_ptr() as u64, Relaxed);
+                        Some(())
+                    }),
+                    queued_write(wrong_revision, 1, move |out| {
+                        assert_eq!(fs::read(first_path).unwrap(), bytes(first, 1));
+                        assert!(out.bytes().is_empty());
+                        out.raw(
+                            wrong_revision.kind,
+                            &wrong_revision.key,
+                            &[2; 32],
+                            &[2],
+                            &[2; 4096],
+                        )?;
+                        assert_eq!(out.bytes().as_ptr() as u64, saved_storage.load(Relaxed));
+                        Some(())
+                    }),
+                    queued_write(package, 7, move |out| {
+                        assert!(out.bytes().is_empty());
+                        out.raw(package.kind, &package.key, &[7; 32], &[5], &[7; 4096])
+                    }),
+                    queued_write(failed, 1, move |out| {
+                        assert!(out.bytes().is_empty());
+                        out.raw(failed.kind, &failed.key, &[1; 32], &[1], &[1; 4096])?;
+                        None
+                    }),
+                    queued_write(last, 1, move |out| {
+                        assert!(out.bytes().is_empty());
+                        out.raw(last.kind, &last.key, &[1; 32], &[1], &[1; 4096])
+                    }),
+                ],
+                purges: vec![Box::new(|metadata| metadata == [5])],
+            },
+            false,
+            &mut buffers,
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(worker.counts.writes.load(Relaxed), 2);
+    assert_eq!(worker.counts.invalidated.load(Relaxed), 1);
+    for id in [wrong_revision, failed, package] {
+        assert!(!id.path(&root.0).exists());
+    }
+    assert_eq!(fs::read(last.path(&root.0)).unwrap(), bytes(last, 1));
+    assert!(buffers.bytes().is_empty());
+}
+
 fn get(store: &PersistentStore, id: RecordId) -> Option<u8> {
     store.read(id.kind, id.key, |metadata, body| {
         let &[revision] = metadata else { return None };
         (body.len() == 4096 && body.iter().all(|&byte| byte == revision)).then_some(revision)
     })
+}
+
+#[test]
+fn deferred_writes_resume_after_the_last_reader_and_allow_flush() {
+    let root = TestDirectory::new();
+    let store = PersistentStore::open(root.0.clone()).unwrap();
+    let first = file_id(1);
+    let second = file_id(2);
+    let first_reader = store.defer_writes();
+    let last_reader = store.defer_writes();
+    let (started, notice) = bounded(1);
+    assert!(store.write(first.kind, first.key, [1; 32], 4097, move || {
+        started.send(()).unwrap();
+        Some(move |buffers: &mut RecordBuffers| {
+            buffers.raw(first.kind, &first.key, &[1; 32], &[1], &[1; 4096])
+        })
+    }));
+    drop(first_reader);
+    assert!(matches!(
+        notice.recv_timeout(Duration::from_millis(20)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
+    drop(last_reader);
+    notice.recv_timeout(WAIT).unwrap();
+    assert!(store.flush(WAIT));
+    assert_eq!(get(&store, first), Some(1));
+
+    let _reader = store.defer_writes();
+    put(&store, second, 2);
+    assert_eq!(get(&store, second), Some(2));
 }
 
 #[test]
@@ -217,7 +361,7 @@ fn queue_coalesces_writes_and_enforces_slots_and_weight() {
         Update::Write(WriteTask {
             revision: [revision; 32],
             weight,
-            encode: Box::new(|| unreachable!()),
+            prepare: Box::new(|| unreachable!()),
         })
     };
     assert!(queue.insert(id, write(1, MAX_PENDING_BYTES - 1)));
@@ -301,7 +445,9 @@ fn a_blocked_writer_keeps_reads_and_producers_running_with_bounded_backlog() {
                 for offset in 0..writes {
                     assert_eq!(get(store, id), Some(1));
                     let key = file_id(2 + group * writes + offset).key;
-                    store.write(RecordKind::File, key, [1; 32], 1, || None);
+                    store.write(RecordKind::File, key, [1; 32], 1, || {
+                        None::<fn(&mut RecordBuffers) -> Option<()>>
+                    });
                 }
             });
         }

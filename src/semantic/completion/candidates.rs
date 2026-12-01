@@ -200,7 +200,7 @@ impl Collector<'_> {
             let target = resolver.workspace.resolve_import(package, &import.path);
             let qualifier = import
                 .alias
-                .or_else(|| target.map(|package| package.name.clone()))
+                .or_else(|| target.map(|package| package.name().to_owned()))
                 .unwrap_or_else(|| assumed_package_name(&import.path));
             self.imports.push(FileImport {
                 path: import.path,
@@ -1163,7 +1163,7 @@ fn type_presentation<'w>(
         .indexes
         .completion
         .as_ref()
-        .map(|_| (package.id.clone(), name.to_owned()));
+        .map(|_| (package.id().to_owned(), name.to_owned()));
     if let Some(cached) = key
         .as_ref()
         .and_then(|key| resolver.indexes.completion.as_ref()?.type_kinds.get(key))
@@ -1286,7 +1286,7 @@ fn nested_literal_name<'w>(
         if import.alias.as_deref() == Some(".")
             && let Some(label) = &mut label
         {
-            if let Some(unqualified) = label.strip_prefix(&format!("{}.", ty.package.name)) {
+            if let Some(unqualified) = label.strip_prefix(&format!("{}.", ty.package.name())) {
                 *label = unqualified.to_owned();
             }
         }

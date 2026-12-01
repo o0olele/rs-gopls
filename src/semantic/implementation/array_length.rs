@@ -176,7 +176,7 @@ impl<'w> Evaluation<'w> {
         range: Range,
         depth: usize,
     ) -> Result<Option<Integer>> {
-        let key = (package.id.as_str(), path_key(&file), range);
+        let key = (package.id(), path_key(&file), range);
         if let Some(result) = self.values.get(&key) {
             return Ok(*result);
         }

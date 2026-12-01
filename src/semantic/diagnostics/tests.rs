@@ -989,7 +989,7 @@ fn clean_standard_library_sources_from_the_installed_graph() {
         "errors", "io", "strings", "fmt", "bytes", "bufio", "strconv", "slices", "reflect", "sync",
     ] {
         let package = graph.package(package).unwrap();
-        files.extend(package.files.iter().cloned());
+        files.extend(graph.package_files(package).map(Path::to_owned));
     }
     let mut engine = Engine::new(root);
     engine.install_workspace(engine.workspace_load(), graph);
@@ -1295,11 +1295,11 @@ fn positionless_import_cycle_belongs_to_its_canonical_package() {
     );
     let roots = ["a-healthy", "b-broken"].map(|dir| project.root.join(dir));
     let graph = Workspace::load_roots(&roots, false).unwrap();
-    let broken_id = &graph.package_of_file(&broken).unwrap().id;
-    assert_ne!(broken_id, &graph.package_of_file(&healthy).unwrap().id);
+    let broken_id = graph.package_of_file(&broken).unwrap().id();
+    assert_ne!(broken_id, graph.package_of_file(&healthy).unwrap().id());
     assert_ne!(broken_id, "example.test/same");
     assert!(graph.package_errors().iter().any(|error| {
-        error.package_id.as_ref() == Some(broken_id)
+        error.package_id.as_deref() == Some(broken_id)
             && error.path.is_none()
             && error.message.contains("import cycle")
     }));
@@ -1342,8 +1342,8 @@ fn unsaved_imports_use_error_evidence_from_the_owners_build_group() {
     let known = graph
         .resolve_import(owner, "example.test/local/known")
         .unwrap();
-    assert_eq!(known.files.len(), 1);
-    assert_eq!(path_key(&known.files[0]), path_key(&local));
+    assert_eq!(known.file_count(), 1);
+    assert_eq!(path_key(graph.package_files(known).next().unwrap()), path_key(&local));
     assert!(
         graph
             .resolve_import(owner, "example.test/local/unsaved")

@@ -20,6 +20,7 @@ use anyhow::Result;
 use lsp_types::{
     CompletionItem, CompletionResponse, Documentation, InitializeParams, MarkupKind, Position,
 };
+use serde::Deserialize;
 
 use crate::protocol::file_path;
 use crate::rpc_telemetry;
@@ -108,7 +109,7 @@ pub(crate) struct CompletionResolve {
 
 impl CompletionResolve {
     pub(crate) fn new(item: CompletionItem) -> Option<Self> {
-        let data: ItemData = serde_json::from_value(item.data.as_ref()?.clone()).ok()?;
+        let data = ItemData::deserialize(item.data.as_ref()?).ok()?;
         let path = file_path(&data.uri).ok()?;
         Some(Self { item, data, path })
     }
@@ -469,7 +470,7 @@ fn completion_package<'w>(
     active: Option<&'w Package>,
 ) -> Option<&'w Package> {
     let name = package_name(document.indexed())?;
-    if let Some(active) = active.filter(|package| package.name == name) {
+    if let Some(active) = active.filter(|package| package.name() == name) {
         return Some(active);
     }
     let directory = path_key(document.path().parent()?);
@@ -577,9 +578,6 @@ impl CompletionTask {
             Some(self.generation),
             &mut self.request,
         )?);
-        if !self.request.completion_sdk_is_current() {
-            return Err(StaleCompletion.into());
-        }
         Ok(true)
     }
 

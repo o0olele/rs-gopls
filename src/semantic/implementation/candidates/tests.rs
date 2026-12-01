@@ -94,6 +94,30 @@ fn implementation_locations(engine: &mut Engine, contract: &Path) -> HashSet<(Pa
     unique
 }
 
+#[test]
+fn postings_admit_project_text_and_release_scan_only_dependencies() {
+    let project = TestProject::new();
+    let local = project.write("sample.go", "package sample\ntype Local struct{}\n");
+    let sdk = project.write("sdk/types.go", "package sdk\ntype Standard struct{}\n");
+    let module = project.write("cache/types.go", "package dep\ntype Dependency struct{}\n");
+    let mut engine = Engine::new(project.root.clone());
+    install_view(
+        &mut engine,
+        &project,
+        &[
+            json!({"Dir": project.root, "ImportPath": "sample", "Name": "sample", "GoFiles": ["sample.go"], "Imports": ["sdk", "example.test/dep"]}),
+            json!({"Dir": project.root.join("sdk"), "ImportPath": "sdk", "Name": "sdk", "GoFiles": ["types.go"], "Goroot": true}),
+            json!({"Dir": project.root.join("cache"), "ImportPath": "example.test/dep", "Name": "dep", "GoFiles": ["types.go"], "Module": {"Path": "example.test/dep", "Version": "v1.0.0"}}),
+        ],
+        true,
+    );
+    finish_idle(&mut engine);
+    let proof = &engine.implementation_sources.postings.as_ref().unwrap().disk_proofs;
+    assert!(proof.get(&path_key(&local)).unwrap().upgrade().is_some());
+    assert!(proof.get(&path_key(&sdk)).unwrap().upgrade().is_none());
+    assert!(proof.get(&path_key(&module)).unwrap().upgrade().is_none());
+}
+
 fn queue_idle_probes(engine: &mut Engine) -> Receiver<ProbeJob> {
     let (queue, jobs) = bounded(1);
     engine.implementation_sources.worker.probe_queue = Some(queue);
@@ -184,10 +208,18 @@ fn implementation_worker_uses_async_probe_revision_even_after_an_unobserved_edit
             &project,
             &[
                 json!({"Dir": contract.parent().unwrap(), "ImportPath": "api", "Name": "api", "GoFiles": ["api.go"]}),
-                json!({"Dir": implementation.parent().unwrap(), "ImportPath": "sample", "Name": "sample", "GoFiles": ["cold.go"]}),
+                json!({"Dir": implementation.parent().unwrap(), "ImportPath": "sample", "Name": "sample", "GoFiles": ["cold.go"], "Module": {"Path": "sample", "Version": "v1.0.0"}}),
             ],
             true,
         );
+        let captured = keep_captured_text.then(|| {
+            engine
+                .state
+                .shared_disk
+                .read(&implementation, None, None)
+                .unwrap()
+                .capture()
+        });
         let QueryProgress::Searching(mut request) = engine
             .implementation_request(&contract, Position::new(1, 6))
             .unwrap()
@@ -200,11 +232,7 @@ fn implementation_worker_uses_async_probe_revision_even_after_an_unobserved_edit
         let key = path_key(&implementation);
         let postings = engine.implementation_sources.postings().unwrap();
         let proof = &postings.disk_proofs[&key];
-        let captured = keep_captured_text.then(|| proof.upgrade().expect("probe bytes"));
-        if !keep_captured_text {
-            engine.state.shared_disk.invalidate(&key);
-            assert!(proof.upgrade().is_none(), "evict cached probe bytes");
-        }
+        assert_eq!(proof.upgrade().is_some(), keep_captured_text);
         project.write(
             "sample/cold.go",
             "package sample\ntype Receiver struct{}\nfunc (Receiver) Read(string) {}\n",
@@ -583,8 +611,8 @@ fn idle_publication_rejects_a_disk_revision_changed_after_extraction() {
 
     assert_eq!(finish_controlled_probes(&mut engine, &jobs), 1);
     let postings = engine.implementation_sources.postings.as_ref().unwrap();
-    assert!(!postings.receivers.contains_key("Before"));
-    assert!(postings.receivers.contains_key("AfterReplacement"));
+    assert!(!postings.has_receiver_method("Before"));
+    assert!(postings.has_receiver_method("AfterReplacement"));
 }
 
 #[test]
@@ -746,8 +774,8 @@ fn large_open_discards_postings_probed_before_the_overlay_was_parsed() {
     jobs.try_recv().unwrap().run();
     engine.advance_implementation_index().unwrap();
     let postings = engine.implementation_sources.postings.as_ref().unwrap();
-    assert!(!postings.receivers.contains_key("Before"));
-    assert!(postings.receivers.contains_key("After"));
+    assert!(!postings.has_receiver_method("Before"));
+    assert!(postings.has_receiver_method("After"));
 }
 
 #[test]
@@ -805,9 +833,9 @@ fn source_edit_and_view_upgrade_discard_work_before_publication() {
     assert!(engine.implementation_sources.postings.is_none());
     engine.advance_implementation_index().unwrap();
     let postings = engine.implementation_sources.postings.as_ref().unwrap();
-    assert!(!postings.receivers.contains_key("Before"));
-    assert!(postings.receivers.contains_key("After"));
-    assert!(postings.receivers.contains_key("TestMethod"));
+    assert!(!postings.has_receiver_method("Before"));
+    assert!(postings.has_receiver_method("After"));
+    assert!(postings.has_receiver_method("TestMethod"));
     assert!(!engine.implementation_index_ready());
 }
 
@@ -853,4 +881,260 @@ fn background_publication_preserves_conservative_candidates() {
         files,
         HashSet::from([path_key(&bad), path_key(&derived), path_key(&error)])
     );
+}
+
+fn shape(name: &str, parameters: usize, results: usize) -> MethodShape {
+    MethodShape {
+        name: name.to_owned(),
+        parameters,
+        results,
+        variadic: false,
+    }
+}
+
+fn candidate_declarations(candidates: &CandidatePackages) -> HashMap<&str, HashSet<&str>> {
+    candidates
+        .types
+        .iter()
+        .map(|(package, types)| {
+            (
+                package.as_str(),
+                types.names.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn dense_postings_match_legacy_candidate_sets() {
+    use super::super::interface_probe::interface_spellings_cancellable;
+
+    let project = TestProject::new();
+    let base = concat!(
+        "package base\n",
+        "type Root struct{}\nfunc (*Root) M(int) {}\n",
+        "type Forward = Root\n",
+        "type Reverse = Missing\nfunc (Reverse) M(int) {}\n",
+        "type Unknown struct{}\nfunc (Unknown) M(string) {}\n",
+        "type Wrong struct{}\nfunc (Wrong) M(int, int) {}\n",
+        "type Unseen interface { error }\n",
+        "type BaseContract interface { seal() }\n",
+    );
+    let wrapper = concat!(
+        "package wrapper\nimport . \"base\"\n",
+        "type ByEmbedding struct { Forward }\n",
+        "type Promoted struct { ByEmbedding }\n",
+        "type ThroughMissing struct { Missing }\n",
+        "type Recovered struct { unresolved.Foo }\n",
+        "type RecoveredUser struct { Recovered }\n",
+        "type WrapperContract interface { seal() }\n",
+        "func f() { type Local struct{} }\n",
+    );
+    let base_path = project.write("base/base.go", base);
+    let wrapper_path = project.write("wrapper/wrap.go", wrapper);
+    let listing = [
+        json!({"Dir": project.root.join("base"), "ImportPath": "base", "Name": "base", "GoFiles": ["base.go"]}),
+        json!({"Dir": project.root.join("wrapper"), "ImportPath": "wrapper", "Name": "wrapper", "GoFiles": ["wrap.go"], "Imports": ["base"]}),
+    ]
+    .map(|package| package.to_string())
+    .join("\n");
+    let workspace =
+        Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, false);
+    let cancelled = AtomicBool::new(false);
+    let mut base = interface_spellings_cancellable(base, &cancelled).unwrap();
+    // Inject the shape produced when recovery identifies a method name but cannot
+    // determine its arity. Keep the actual Go parser input deterministic.
+    let unknown = base
+        .receiver_methods
+        .iter_mut()
+        .find(|method| method.receiver == "Unknown")
+        .unwrap();
+    unknown.arity = None;
+    let wrapper = interface_spellings_cancellable(wrapper, &cancelled).unwrap();
+    let files = HashMap::from([
+        (path_key(&base_path), Some(Arc::new(base))),
+        (path_key(&wrapper_path), Some(Arc::new(wrapper))),
+    ]);
+    let packages = workspace
+        .navigation_packages()
+        .map(|package| {
+            (
+                package.id().to_owned(),
+                Arc::new(PackageSpellings {
+                    files: workspace
+                        .package_files(package)
+                        .map(Path::to_owned)
+                        .collect(),
+                    next: package.file_count(),
+                    load_error: false,
+                }),
+            )
+        })
+        .collect();
+    let postings = TypePostings::build(&workspace, &packages, &files, &cancelled).unwrap();
+    let PostingsIndex::Compact(index) = &postings.index else {
+        panic!("the fixture fits in compact postings");
+    };
+    let root = index.type_id("base", "Root").unwrap();
+    let selected = workspace.package("base").unwrap().file_ids()[0];
+    assert!(std::ptr::eq(
+        index.files(root).next().unwrap(),
+        workspace.file_path_arc(selected).as_ref(),
+    ));
+    let collect = |key| {
+        let mut candidates = CandidatePackages::new(key);
+        candidates.collect(&workspace, &postings, &[0]);
+        candidates
+    };
+    let candidates = collect(PackageProbeKey::Implementations(vec![shape("M", 1, 0)]));
+    assert_eq!(
+        candidate_declarations(&candidates),
+        HashMap::from([
+            (
+                "base",
+                HashSet::from(["Forward", "Reverse", "Root", "Unknown"])
+            ),
+            (
+                "wrapper",
+                HashSet::from([
+                    "ByEmbedding",
+                    "Promoted",
+                    "ThroughMissing",
+                    "Recovered",
+                    "RecoveredUser",
+                ]),
+            ),
+        ]),
+    );
+    assert_eq!(candidates.types["base"].files, HashSet::from([base_path]));
+    assert_eq!(
+        candidates.types["wrapper"].files,
+        HashSet::from([wrapper_path])
+    );
+
+    let candidates = collect(PackageProbeKey::Implementations(vec![shape("M", 2, 0)]));
+    assert_eq!(
+        candidate_declarations(&candidates),
+        HashMap::from([
+            ("base", HashSet::from(["Unknown", "Wrong"])),
+            ("wrapper", HashSet::from(["Recovered", "RecoveredUser"])),
+        ]),
+    );
+    let candidates = collect(PackageProbeKey::InterfaceContract {
+        shape: shape("seal", 0, 0),
+        private_owner: Some("base".to_owned()),
+    });
+    assert_eq!(
+        candidate_declarations(&candidates),
+        HashMap::from([("base", HashSet::from(["BaseContract"]))]),
+    );
+    let candidates = collect(PackageProbeKey::InterfaceMethod("Error".to_owned()));
+    assert_eq!(
+        candidates.eligible,
+        HashSet::from(["base".to_owned(), "wrapper".to_owned()]),
+    );
+    assert!(candidates.types.is_empty());
+}
+
+#[test]
+fn running_postings_reader_survives_replacement_and_releases_old_generation() {
+    let project = TestProject::new();
+    let before = "package sample\ntype T struct{}\nfunc (T) Before() {}\n";
+    let path = project.write("sample.go", before);
+    let mut engine = Engine::new(project.root.clone());
+    engine.include_tests = true;
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["sample.go"], true),
+    ));
+    engine.open(path.clone(), before.to_owned(), 1).unwrap();
+    finish_idle(&mut engine);
+    let workspace = engine.state.workspace.clone().unwrap();
+    let old = engine.implementation_sources.postings().unwrap();
+    let probe = Arc::downgrade(&old);
+    let (start, proceed) = bounded(0);
+    let reader = thread::spawn(move || {
+        proceed.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut candidates = CandidatePackages::new(PackageProbeKey::Implementations(vec![shape(
+            "Before", 0, 0,
+        )]));
+        candidates.collect(&workspace, &old, &[0]);
+        assert_eq!(
+            candidate_declarations(&candidates),
+            HashMap::from([("example.test/sample", HashSet::from(["T"]))]),
+        );
+        assert!(!old.has_receiver_method("After"));
+    });
+
+    replace_source(&mut engine, &path, &before.replace("Before", "After"), 2);
+    finish_idle(&mut engine);
+    let current = engine.implementation_sources.postings().unwrap();
+    assert!(current.has_receiver_method("After"));
+    assert!(!current.has_receiver_method("Before"));
+    assert!(probe.upgrade().is_some());
+    start.send(()).unwrap();
+    reader.join().unwrap();
+    engine.state.shared_disk.wait_for_overlay_retirement();
+    assert!(probe.upgrade().is_none());
+}
+
+#[test]
+fn rarest_postings_anchor_uses_distinct_packages_in_each_build_group() {
+    let project = TestProject::new();
+    for folder in ["one", "two"] {
+        project.write(
+            &format!("{folder}/go.mod"),
+            "module example.test/group\n\ngo 1.22\n",
+        );
+    }
+    let one = project.write(
+        "one/root.go",
+        concat!(
+            "package group\ntype One struct{}\n",
+            "func (One) Read() {}\nfunc (One) Write() {}\n"
+        ),
+    );
+    let two = project.write(
+        "two/root.go",
+        concat!(
+            "package group\ntype Two struct{}\n",
+            "func (Two) Read() {}\nfunc (Two) Write() {}\n"
+        ),
+    );
+    project.write(
+        "one/readers/read.go",
+        concat!(
+            "package readers\ntype A struct{}\ntype B struct{}\n",
+            "func (A) Read() {}\nfunc (B) Read() {}\n"
+        ),
+    );
+    project.write(
+        "two/writers/write.go",
+        concat!(
+            "package writers\ntype C struct{}\ntype D struct{}\n",
+            "func (C) Write() {}\nfunc (D) Write() {}\n"
+        ),
+    );
+    let folders = [project.root.join("one"), project.root.join("two")];
+    let workspace = Workspace::load_roots(&folders, false).unwrap();
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(engine.workspace_load(), workspace));
+    finish_idle(&mut engine);
+    let workspace = engine.state.workspace.as_deref().unwrap();
+    let postings = engine.implementation_sources.postings().unwrap();
+    let one = workspace.package_of_file(&one).unwrap();
+    let two = workspace.package_of_file(&two).unwrap();
+    assert_ne!(one.id(), two.id());
+    assert_ne!(one.groups(), two.groups());
+    for (package, ty) in [(one, "One"), (two, "Two")] {
+        let mut candidates = CandidatePackages::new(PackageProbeKey::Implementations(vec![
+            shape("Read", 0, 0),
+            shape("Write", 0, 0),
+        ]));
+        candidates.collect(workspace, &postings, package.groups());
+        assert_eq!(
+            candidate_declarations(&candidates),
+            HashMap::from([(package.id(), HashSet::from([ty]))]),
+        );
+    }
 }

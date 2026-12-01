@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use super::*;
 use crate::semantic::shared_disk::FileObservation;
 use crate::semantic::shared_disk::persistent::package::{PackageJournal, count_syscall};
-use crate::semantic::shared_disk::persistent::stamp::{finish_stamp, stamp_hasher};
+use crate::semantic::shared_disk::persistent::stamp::{SourceRevision, finish_stamp, stamp_hasher};
 
 const FILE_LIST_DIRECTORY: u32 = 0x1;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -20,16 +21,36 @@ const MAX_JOURNAL_PAGES: usize = 16;
 const CONTENT_CHANGES: u32 = 0x0000_0007;
 const NAMING_CHANGES: u32 = 0x0000_3300;
 const LINK_CHANGES: u32 = 0x0011_0000;
+const DIRECTORY_CHANGES: u32 = CONTENT_CHANGES | NAMING_CHANGES | LINK_CHANGES;
+const SCAN_CHANGES: u32 = DIRECTORY_CHANGES | 0x0000_8000; // USN_REASON_BASIC_INFO_CHANGE
 
 pub(in crate::semantic::shared_disk::persistent) struct DirectoryBatch {
     // Holding the directory keeps it from being replaced during validation.
-    _file: File,
+    file: File,
     identity: IdInfo,
     journal: UsnJournal,
-    entries: BTreeMap<OsString, DirectoryEntry>,
+    entries: Arc<DirectoryEntries>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::semantic::shared_disk::persistent) struct ScanDirectory {
+    identity: IdInfo,
+    entries: Arc<DirectoryEntries>,
+    cursor: PackageJournal,
+    verified_since: PackageJournal,
+}
+
+impl ScanDirectory {
+    pub fn weight(&self) -> usize {
+        self.entries.files.len() + 1
+    }
+}
+
+#[derive(Default)]
+struct DirectoryEntries {
+    files: BTreeMap<OsString, DirectoryEntry>,
+    ids: OnceLock<HashSet<[u8; 16]>>,
+}
+
 struct DirectoryEntry {
     created: i64,
     modified: i64,
@@ -37,6 +58,7 @@ struct DirectoryEntry {
     len: u64,
     attributes: u32,
     id: [u8; 16],
+    scan_stamp: OnceLock<[u8; 32]>,
 }
 
 impl DirectoryBatch {
@@ -49,11 +71,55 @@ impl DirectoryBatch {
         let journal = query_journal(&file)?;
         let entries = directory_entries(&file)?;
         Some(Self {
-            _file: file,
+            file,
             identity,
             journal,
-            entries,
+            entries: Arc::new(entries),
         })
+    }
+
+    pub fn reopen_scan(path: &Path, previous: &ScanDirectory) -> Option<(Self, PackageJournal)> {
+        let file = open_directory(path)?;
+        let identity = file_identity(&file)?;
+        if identity != previous.identity {
+            return None;
+        }
+        let journal = query_journal(&file)?;
+        let batch = Self {
+            file,
+            identity,
+            journal,
+            entries: previous.entries.clone(),
+        };
+        if !batch.contains(previous.cursor) {
+            return None;
+        }
+        batch.scan_journal(
+            &batch.file,
+            previous.cursor,
+            journal.next,
+            previous.cursor.cursor,
+            SCAN_CHANGES,
+        )?;
+        Some((batch, previous.verified_since))
+    }
+
+    pub fn finish_scan(
+        &self,
+        directory: &Path,
+        verified_since: PackageJournal,
+    ) -> Option<ScanDirectory> {
+        let cursor = self.verify_window(directory, self.cursor(), SCAN_CHANGES)?;
+        Some(ScanDirectory {
+            identity: self.identity,
+            entries: self.entries.clone(),
+            cursor,
+            verified_since,
+        })
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.files.len()
     }
 
     pub fn cursor(&self) -> PackageJournal {
@@ -72,7 +138,7 @@ impl DirectoryBatch {
         hash.update(b"rs-gopls directory stamp v1");
         hash.update(self.identity.volume_serial.to_le_bytes());
         hash.update(self.identity.file_id);
-        for (name, entry) in &self.entries {
+        for (name, entry) in &self.entries.files {
             let name = name.as_encoded_bytes();
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name);
@@ -87,7 +153,7 @@ impl DirectoryBatch {
     }
 
     pub fn observation(&self, path: &Path) -> Option<FileObservation> {
-        let entry = self.entries.get(path.file_name()?)?;
+        let entry = self.entries.files.get(path.file_name()?)?;
         Some(FileObservation::from_windows_times(
             entry.len,
             entry.modified as u64,
@@ -96,7 +162,11 @@ impl DirectoryBatch {
     }
 
     pub fn source_stamp(&self, path: &Path, key: &Path) -> Option<[u8; 32]> {
-        let entry = self.entries.get(path.file_name()?)?;
+        let entry = self.entries.files.get(path.file_name()?)?;
+        Some(self.entry_stamp(entry, key))
+    }
+
+    fn entry_stamp(&self, entry: &DirectoryEntry, key: &Path) -> [u8; 32] {
         let mut hash = stamp_hasher(entry.len);
         let basic = BasicInfo {
             creation_time: entry.created,
@@ -110,7 +180,60 @@ impl DirectoryBatch {
             file_id: entry.id,
         };
         add_stable_metadata(&mut hash, &basic, &id);
-        Some(finish_stamp(hash, key))
+        finish_stamp(hash, key)
+    }
+
+    pub fn confirms_scan(
+        &self,
+        directory: &Path,
+        path: &Path,
+        key: &Path,
+        proof: SourceRevision,
+        verified_since: &mut Option<PackageJournal>,
+    ) -> bool {
+        let Some(journal) = proof.journal else {
+            return false;
+        };
+        let saved = PackageJournal {
+            id: journal.id,
+            cursor: journal.cursor,
+        };
+        let Some(entry) = path
+            .file_name()
+            .and_then(|name| self.entries.files.get(name))
+        else {
+            return false;
+        };
+        if path.parent() != Some(directory) || !self.contains(saved) {
+            return false;
+        }
+        let stamp = entry
+            .scan_stamp
+            .get_or_init(|| self.entry_stamp(entry, key));
+        if *stamp != proof.stamp && self.entry_stamp(entry, key) != proof.stamp {
+            return false;
+        }
+        // The journal scan covers every file in this directory snapshot. A
+        // later cursor from the same journal needs only the per-file stamp.
+        if verified_since
+            .is_some_and(|verified| verified.id == saved.id && verified.cursor <= saved.cursor)
+        {
+            return true;
+        }
+        if self
+            .scan_journal(
+                &self.file,
+                saved,
+                self.journal.next,
+                self.journal.next,
+                SCAN_CHANGES,
+            )
+            .is_none()
+        {
+            return false;
+        }
+        *verified_since = Some(saved);
+        true
     }
 
     pub fn guard_excluded(&self, directory: &Path, selected: &[PathBuf]) -> Option<Vec<File>> {
@@ -121,6 +244,7 @@ impl DirectoryBatch {
         // At publication an excluded file cannot have a writer that predates
         // the cursor. NTFS can merge subsequent writes into that USN record.
         self.entries
+            .files
             .keys()
             .filter(|name| !selected.contains(&name.as_os_str()))
             .map(|name| open_source(&directory.join(name)).ok())
@@ -128,6 +252,16 @@ impl DirectoryBatch {
     }
 
     pub fn unchanged(&self, path: &Path, saved: PackageJournal) -> Option<()> {
+        self.verify_window(path, saved, DIRECTORY_CHANGES)
+            .map(|_| ())
+    }
+
+    fn verify_window(
+        &self,
+        path: &Path,
+        saved: PackageJournal,
+        reasons: u32,
+    ) -> Option<PackageJournal> {
         let current = open_directory(path)?;
         if file_identity(&current)? != self.identity {
             return None;
@@ -136,10 +270,21 @@ impl DirectoryBatch {
         if !contains_cursor(journal, saved) || !contains_cursor(journal, self.cursor()) {
             return None;
         }
-        self.scan_journal(&current, saved, journal.next)
+        self.scan_journal(&current, saved, journal.next, self.journal.next, reasons)?;
+        Some(PackageJournal {
+            id: journal.id,
+            cursor: journal.next,
+        })
     }
 
-    fn scan_journal(&self, directory: &File, saved: PackageJournal, end: u64) -> Option<()> {
+    fn scan_journal(
+        &self,
+        directory: &File,
+        saved: PackageJournal,
+        end: u64,
+        naming_since: u64,
+        reasons: u32,
+    ) -> Option<()> {
         let mut cursor = saved.cursor;
         if cursor == end {
             return Some(());
@@ -147,10 +292,12 @@ impl DirectoryBatch {
         if end.checked_sub(cursor)? > MAX_JOURNAL_SPAN {
             return None;
         }
-        let sources: HashSet<_> = self.entries.values().map(|entry| entry.id).collect();
+        let sources = self
+            .entries
+            .ids
+            .get_or_init(|| self.entries.files.values().map(|entry| entry.id).collect());
         let mut input = ControlOutput([0; 48]);
-        input.0[8..12]
-            .copy_from_slice(&(CONTENT_CHANGES | NAMING_CHANGES | LINK_CHANGES).to_le_bytes());
+        input.0[8..12].copy_from_slice(&reasons.to_le_bytes());
         input.0[32..40].copy_from_slice(&saved.id.to_le_bytes());
         // Unprivileged records omit names but preserve full 128-bit IDs in V3.
         input.0[40..44].copy_from_slice(&[3, 0, 3, 0]);
@@ -189,7 +336,7 @@ impl DirectoryBatch {
                 if sources.contains(&id)
                     || (id == self.identity.file_id
                         && reason & (NAMING_CHANGES | LINK_CHANGES) != 0)
-                    || (usn >= self.journal.next
+                    || (usn >= naming_since
                         && parent == self.identity.file_id
                         && reason & NAMING_CHANGES != 0)
                 {
@@ -220,9 +367,9 @@ fn open_directory(path: &Path) -> Option<File> {
         .ok()
 }
 
-fn directory_entries(file: &File) -> Option<BTreeMap<OsString, DirectoryEntry>> {
+fn directory_entries(file: &File) -> Option<DirectoryEntries> {
     const ERROR_NO_MORE_FILES: i32 = 18;
-    let mut entries = BTreeMap::new();
+    let mut entries = DirectoryEntries::default();
     let mut buffer = ControlOutput([0; 32 * 1024]);
     let mut remaining = MAX_ENTRIES;
     let mut class = FILE_ID_EXTD_DIRECTORY_RESTART_INFO;
@@ -273,6 +420,7 @@ fn directory_entries(file: &File) -> Option<BTreeMap<OsString, DirectoryEntry>> 
                         len: i64_at(record, 40)?.try_into().ok()?,
                         attributes,
                         id: record.get(72..88)?.try_into().ok()?,
+                        scan_stamp: OnceLock::new(),
                     };
                     if entry.id == [0; 16]
                         || entry.created <= 0
@@ -287,7 +435,7 @@ fn directory_entries(file: &File) -> Option<BTreeMap<OsString, DirectoryEntry>> 
                         .collect();
                     let name = OsString::from_wide(&name);
                     if Path::new(&name).extension().is_some_and(|ext| ext == "go")
-                        && entries.insert(name, entry).is_some()
+                        && entries.files.insert(name, entry).is_some()
                     {
                         return None;
                     }
@@ -319,12 +467,77 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use crate::semantic::shared_disk::persistent::SourceProbe;
     use crate::test_support::TestProject;
+    use crate::workspace::path_key;
+
+    #[test]
+    fn scan_batch_reuses_verified_cursor_and_rejects_rewritten_source() {
+        let project = TestProject::new();
+        let first = project.write("first.go", "package p\nvar Old = 123\n");
+        let second = project.write("second.go", "package p\nvar Other = 1\n");
+        let first_key = path_key(&first);
+        let second_key = path_key(&second);
+        let capture = |path: &Path, key: &Path| {
+            let source = SourceProbe::open(path, key).unwrap();
+            source.read().unwrap().1
+        };
+        let first_proof = capture(&first, &first_key);
+        let second_proof = capture(&second, &second_key);
+        let Some(batch) = DirectoryBatch::open(&project.root) else {
+            return;
+        };
+        if first_proof.journal.is_none() || second_proof.journal.is_none() {
+            return;
+        }
+        let mut verified = None;
+        assert!(batch.confirms_scan(
+            &project.root,
+            &first,
+            &first_key,
+            first_proof,
+            &mut verified
+        ));
+        let cursor = verified.unwrap();
+        assert!(batch.confirms_scan(
+            &project.root,
+            &second,
+            &second_key,
+            second_proof,
+            &mut verified
+        ));
+        let reused = verified.unwrap();
+        assert_eq!((reused.id, reused.cursor), (cursor.id, cursor.cursor));
+        let snapshot = batch.finish_scan(&project.root, reused).unwrap();
+        let (_, since) = DirectoryBatch::reopen_scan(&project.root, &snapshot).unwrap();
+        assert_eq!((since.id, since.cursor), (cursor.id, cursor.cursor));
+
+        let modified = first.metadata().unwrap().modified().unwrap();
+        let mut writer = OpenOptions::new().write(true).open(&first).unwrap();
+        writer.write_all(b"package p\nvar New = 456\n").unwrap();
+        writer.set_modified(modified).unwrap();
+        drop(writer);
+
+        assert!(DirectoryBatch::reopen_scan(&project.root, &snapshot).is_none());
+        let batch = DirectoryBatch::open(&project.root).unwrap();
+        let mut verified = None;
+        assert!(!batch.confirms_scan(
+            &project.root,
+            &first,
+            &first_key,
+            first_proof,
+            &mut verified
+        ));
+        assert!(verified.is_none());
+    }
 
     #[test]
     fn batch_detects_same_length_rewrite_and_restored_mtime() {
+        let original = "package p\nvar Old = 123\n";
+        let replacement = "package p\nvar New = 456\n";
+        assert_eq!(original.len(), replacement.len());
         let project = TestProject::new();
-        let path = project.write("value.go", "package p\nvar Old = 123\n");
+        let path = project.write("value.go", original);
         let Some(batch) = DirectoryBatch::open(&project.root) else {
             return;
         };
@@ -333,17 +546,18 @@ mod tests {
         assert!(batch.unchanged(&project.root, saved).is_some());
         let modified = path.metadata().unwrap().modified().unwrap();
         let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
-        writer.write_all(b"package p\nvar New = 456\n").unwrap();
+        writer.write_all(replacement.as_bytes()).unwrap();
         writer
             .set_times(FileTimes::new().set_modified(modified))
             .unwrap();
         drop(writer);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
         assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
         assert!(batch.unchanged(&project.root, saved).is_none());
-        assert_ne!(
-            batch.digest(),
-            DirectoryBatch::open(&project.root).unwrap().digest()
-        );
+        // Directory metadata can stay identical across the rewrite. A newly
+        // opened batch must still reject the saved cursor using the journal.
+        let reopened = DirectoryBatch::open(&project.root).unwrap();
+        assert!(reopened.unchanged(&project.root, saved).is_none());
     }
 
     #[test]

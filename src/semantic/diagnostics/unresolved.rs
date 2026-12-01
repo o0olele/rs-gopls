@@ -183,7 +183,7 @@ fn selector(analysis: &mut Analysis<'_, '_, '_>, node: Node<'_>) -> Result<()> {
             analysis.error(
                 DiagnosticCode::NameUnexported,
                 field,
-                format!("{name} is not exported by {}", package.name),
+                format!("{name} is not exported by {}", package.name()),
             );
         } else if !declared {
             analysis.error(

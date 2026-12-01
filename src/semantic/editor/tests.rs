@@ -426,6 +426,37 @@ fn semantic_tokens_use_fixed_legend_and_resolve_roles_and_shadowing() {
 }
 
 #[test]
+fn semantic_tokens_preserve_the_full_crlf_utf16_delta_stream() {
+    let source = concat!(
+        "package p\r\n",
+        "const π = 1\r\n",
+        "func f() {\r\n",
+        "  /* 😀 */ 值 := π\r\n",
+        "  值 += len(`😀\r\n",
+        "line`)\r\n",
+        "  _ = 值\r\n",
+        "}\r\n",
+    );
+    let (_project, path, mut engine) = open_fixture(source);
+    let tokens = engine.semantic_tokens_full(&path).unwrap();
+    assert_eq!(
+        serde_json::to_value(tokens).unwrap(),
+        serde_json::json!({
+            "data": [
+                0, 8, 1, 0, 1,
+                1, 6, 1, 6, 3,
+                1, 5, 1, 8, 1,
+                1, 11, 1, 6, 1,
+                0, 5, 1, 6, 2,
+                1, 2, 1, 6, 8,
+                0, 5, 3, 8, 4,
+                2, 6, 1, 6, 0,
+            ],
+        }),
+    );
+}
+
+#[test]
 fn fields_bind_in_implicit_literals_and_inferred_selector_chains() {
     let source = concat!(
         "package p\n",

@@ -34,6 +34,8 @@ use super::render::{Description, PendingImport, SourceRev, Target, describe, pac
 use super::sdk::{Catalog, Inventory};
 use super::{CompletionClientCapabilities, Trace};
 
+mod capacity;
+
 const BATCH_SIZE: usize = SOURCE_LIMIT;
 
 pub(super) struct FileImport {
@@ -65,11 +67,11 @@ pub(super) enum SearchKind {
 
 pub(in crate::semantic) struct ImportCache {
     generation: Option<u64>,
-    graph: Rc<[Rc<Importable>]>,
+    graph: Vec<Arc<Importable>>,
     prewarm: ImportPrewarm,
-    sdk: Option<(Arc<Catalog>, Rc<[Rc<Importable>]>)>,
-    sdk_exports: HashMap<PathBuf, CachedSdkExports>,
-    sdk_matches: HashMap<String, SdkMatches>,
+    sdk: Option<Arc<Catalog>>,
+    sdk_exports: HashMap<Arc<Path>, CachedSdkExports>,
+    sdk_matches: HashMap<Arc<str>, SdkMatches>,
     scanner: Scanner,
 }
 
@@ -82,29 +84,55 @@ pub(super) struct ImportPrewarm {
     empty_sdk: Option<u64>,
 }
 
-struct Importable {
-    path: String,
-    name: String,
-    directory: PathBuf,
-    vendor_parent: Option<PathBuf>,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Importable {
+    pub(super) path: Arc<str>,
+    name: Arc<str>,
+    directory: Arc<Path>,
+    vendor_parent: Option<Arc<Path>>,
     prefilter_disk: bool,
     project: bool,
-    package_id: Option<String>,
-    files: Rc<[ImportFile]>,
+    package_id: Option<Arc<str>>,
+    pub(super) files: Arc<[ImportFile]>,
 }
 
-#[derive(Clone)]
-struct ImportFile {
-    path: PathBuf,
-    key: PathBuf,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ImportFile {
+    pub(super) path: Arc<Path>,
+    pub(super) key: Arc<Path>,
 }
 
 struct SdkMatches {
     matcher: SymbolMatcher<'static>,
     generation: u64,
-    source_files: Rc<[ImportFile]>,
-    files: Rc<[ImportFile]>,
+    parent: Arc<Importable>,
+    files: SelectedFiles,
     names_validated: bool,
+}
+
+#[derive(Clone)]
+enum SelectedFiles {
+    All,
+    Subset(Arc<[u32]>),
+    WithDrafts(Arc<[ImportFile]>),
+}
+
+impl SelectedFiles {
+    fn len(&self, entry: &Importable) -> usize {
+        match self {
+            Self::All => entry.files.len(),
+            Self::Subset(indices) => indices.len(),
+            Self::WithDrafts(files) => files.len(),
+        }
+    }
+
+    fn get<'a>(&'a self, entry: &'a Importable, index: usize) -> &'a ImportFile {
+        match self {
+            Self::All => &entry.files[index],
+            Self::Subset(indices) => &entry.files[indices[index] as usize],
+            Self::WithDrafts(files) => &files[index],
+        }
+    }
 }
 
 struct CachedSdkExports {
@@ -114,11 +142,15 @@ struct CachedSdkExports {
 }
 
 impl ImportFile {
-    fn new(path: &Path) -> Self {
-        Self {
-            path: path.to_owned(),
-            key: path_key(path),
-        }
+    pub(super) fn new(path: &Path) -> Self {
+        let key = path_key(path);
+        let path: Arc<Path> = path.into();
+        let key = if key.as_os_str() == path.as_os_str() {
+            Arc::clone(&path)
+        } else {
+            key.into()
+        };
+        Self { path, key }
     }
 }
 
@@ -140,7 +172,7 @@ impl ImportPrewarm {
     pub(super) fn cache(self) -> ImportCache {
         ImportCache {
             generation: None,
-            graph: Rc::from([]),
+            graph: Vec::new(),
             scanner: Scanner::new(self.signal.clone()),
             prewarm: self,
             sdk: None,
@@ -187,7 +219,7 @@ impl ImportCache {
     pub(super) fn has_sdk_catalog(&self, root: Option<&Path>) -> bool {
         self.sdk
             .as_ref()
-            .is_some_and(|(catalog, _)| catalog.watch.is_some() && catalog.root_key() == root)
+            .is_some_and(|catalog| catalog.watch.is_some() && catalog.root_key() == root)
     }
 
     pub(in crate::semantic) fn wake(&self) -> &crossbeam_channel::Receiver<()> {
@@ -214,15 +246,15 @@ impl ImportCache {
             .filter(|package| package.is_production())
         {
             check_optional_cancelled(cancelled)?;
-            if let Some(entry) = previous.get(package.id.as_str())
+            if let Some(entry) = previous.get(package.id())
                 && entry.matches_selected_files(workspace, package)
             {
-                graph.push(Rc::clone(entry));
+                graph.push(Arc::clone(entry));
             } else if let Some(entry) = Importable::from_graph(workspace, package, cancelled)? {
-                graph.push(Rc::new(entry));
+                graph.push(Arc::new(entry));
             }
         }
-        self.graph = graph.into();
+        self.graph = graph;
         self.generation = Some(generation);
         Ok(())
     }
@@ -234,12 +266,12 @@ impl ImportCache {
         environment: &GoEnvironment,
         trace: Option<&Trace>,
         indexes: &mut IndexReader<'_>,
-    ) -> Result<Option<Rc<[Rc<Importable>]>>> {
+    ) -> Result<Option<Arc<[Arc<Importable>]>>> {
         let cancelled = indexes.cancelled;
         check_optional_cancelled(cancelled)?;
         #[cfg(test)]
         if self.prewarm.empty_sdk.is_some() && self.prewarm.empty_sdk == self.generation {
-            return Ok(Some(Rc::from([])));
+            return Ok(Some(Arc::from([])));
         }
         self.prewarm.inventory.start(root, environment, false);
         let Some(catalog) = self.prewarm.inventory.ready() else {
@@ -249,7 +281,7 @@ impl ImportCache {
                 }
                 return Ok(None);
             }
-            return Ok(Some(Rc::from([])));
+            return Ok(Some(Arc::from([])));
         };
         if let Some(root) = self.prewarm.inventory.root() {
             workspace.share_sdk_root(&root);
@@ -261,13 +293,10 @@ impl ImportCache {
                 if let Some(trace) = trace {
                     trace.sdk("different graph SDK", Some(catalog.stats.clone()));
                 }
-                return Ok(Some(Rc::from([])));
+                return Ok(Some(Arc::from([])));
             }
         }
-        let cached = self
-            .sdk
-            .as_ref()
-            .filter(|(old, _)| Arc::ptr_eq(old, &catalog));
+        let cached = self.sdk.as_ref().filter(|old| Arc::ptr_eq(old, &catalog));
         if let Some(request) = &mut indexes.completion {
             request.observe_completion_sdk(catalog.watch.as_ref());
         }
@@ -283,10 +312,10 @@ impl ImportCache {
                 Some(stats),
             );
         }
-        if let Some((_, entries)) = cached {
-            return Ok(Some(Rc::clone(entries)));
+        if cached.is_some() {
+            return Ok(Some(catalog.entries()));
         }
-        if let Some((previous, _)) = &self.sdk
+        if let Some(previous) = &self.sdk
             && let Some(root) = previous.root_key()
         {
             indexes.disk_names.retain(|path, _| !path.starts_with(root));
@@ -294,33 +323,14 @@ impl ImportCache {
                 indexes.disk_index.retain(|path, _| !path.starts_with(root));
             }
         }
-        for (path, names) in catalog.names.iter() {
+        let entries = catalog.attach(workspace, |path, names| {
             check_optional_cancelled(cancelled)?;
-            indexes.disk_names.insert(path.clone(), names.clone());
-        }
+            indexes.disk_names.insert(Arc::clone(path), names.clone());
+            Ok(())
+        })?;
         self.sdk_exports.clear();
         self.sdk_matches.clear();
-        let mut entries = Vec::with_capacity(catalog.packages.len());
-        for package in catalog.packages.iter() {
-            check_optional_cancelled(cancelled)?;
-            let mut files = Vec::with_capacity(package.files.len());
-            for file in package.files.iter() {
-                check_optional_cancelled(cancelled)?;
-                files.push(ImportFile::new(file));
-            }
-            entries.push(Rc::new(Importable {
-                path: package.path.clone(),
-                name: package.name.clone(),
-                directory: path_key(&package.dir),
-                vendor_parent: None,
-                prefilter_disk: true,
-                project: false,
-                package_id: None,
-                files: files.into(),
-            }));
-        }
-        let entries: Rc<[_]> = entries.into();
-        self.sdk = Some((catalog, Rc::clone(&entries)));
+        self.sdk = Some(catalog);
         Ok(Some(entries))
     }
 
@@ -328,13 +338,13 @@ impl ImportCache {
         &mut self,
         indexes: &mut IndexReader<'_>,
         file: &Path,
-        key: &Path,
+        key: &Arc<Path>,
         entry: &Importable,
         sdk_generation: Option<u64>,
     ) -> Result<(Option<SourceRev>, Rc<[Export]>)> {
         let cancelled = indexes.cancelled;
         check_optional_cancelled(cancelled)?;
-        if let Some(overlay) = indexes.documents.get(key) {
+        if let Some(overlay) = indexes.documents.get(key.as_ref()) {
             return Ok((
                 SourceRev::overlay(overlay),
                 sdk_exports(
@@ -353,7 +363,7 @@ impl ImportCache {
             // contents as the name prefilter. The request polls the watch
             // again before handing any candidate back.
             let trusted = observed.is_some() && observed == cached.sdk_generation;
-            if trusted || cached.text.is_current(file, indexes.shared_disk) {
+            if trusted || indexes.completion_cached_text_is_current(file, key, &cached.text) {
                 cached.sdk_generation = observed;
                 let revision = cached
                     .text
@@ -394,7 +404,7 @@ impl ImportCache {
         if let Some(text) = indexes.verified_declaration_text(key) {
             let sdk_generation = watched_sdk_export(indexes, key, &text, sdk_generation);
             self.sdk_exports.insert(
-                key.to_owned(),
+                Arc::clone(key),
                 CachedSdkExports {
                     text,
                     exports: Rc::clone(&exports),
@@ -410,7 +420,7 @@ impl ImportCache {
         if self
             .sdk
             .as_ref()
-            .and_then(|(catalog, _)| catalog.root_key())
+            .and_then(|catalog| catalog.root_key())
             .is_some_and(|root| key.starts_with(root))
         {
             self.sdk_matches.clear();
@@ -419,49 +429,52 @@ impl ImportCache {
 
     fn matching_sdk_files(
         &mut self,
-        entry: &Importable,
+        entry: &Arc<Importable>,
         indexes: &IndexReader<'_>,
         matcher: &SymbolMatcher<'_>,
         generation: u64,
-    ) -> Result<(Rc<[ImportFile]>, bool)> {
+    ) -> Result<(SelectedFiles, bool)> {
         if let Some(cached) = self.sdk_matches.get(&entry.path)
             && cached.generation == generation
-            && Rc::ptr_eq(&cached.source_files, &entry.files)
+            && Arc::ptr_eq(&cached.parent, entry)
             && &cached.matcher == matcher
         {
-            return Ok((Rc::clone(&cached.files), cached.names_validated));
+            return Ok((cached.files.clone(), cached.names_validated));
         }
-        let mut matching = Vec::new();
+        let mut matching = None::<Vec<u32>>;
         let mut names_validated = true;
-        for file in entry.files.iter() {
+        for (index, file) in entry.files.iter().enumerate() {
             check_optional_cancelled(indexes.cancelled)?;
-            match indexes
+            let keep = match indexes
                 .disk_names
                 .get(&file.key)
                 .filter(|names| names.sdk_generation == Some(generation))
             {
-                Some(names) if names.matches(matcher, indexes.cancelled) => {
-                    matching.push(file.clone())
-                }
-                Some(_) => {}
+                Some(names) => names.matches(matcher, indexes.cancelled),
                 None => {
                     names_validated = false;
-                    matching.push(file.clone());
+                    true
                 }
+            };
+            if keep {
+                if let Some(matching) = &mut matching {
+                    matching.push(u32::try_from(index).expect("SDK package file index"));
+                }
+            } else if matching.is_none() {
+                let index = u32::try_from(index).expect("SDK package file index");
+                matching = Some((0..index).collect());
             }
         }
-        let files = if matching.len() == entry.files.len() {
-            Rc::clone(&entry.files)
-        } else {
-            Rc::from(matching)
-        };
+        let files = matching.map_or(SelectedFiles::All, |indices| {
+            SelectedFiles::Subset(indices.into())
+        });
         self.sdk_matches.insert(
-            entry.path.clone(),
+            Arc::clone(&entry.path),
             SdkMatches {
                 matcher: matcher.owned(),
                 generation,
-                source_files: Rc::clone(&entry.files),
-                files: Rc::clone(&files),
+                parent: Arc::clone(entry),
+                files: files.clone(),
                 names_validated,
             },
         );
@@ -476,7 +489,7 @@ impl ImportCache {
 
     #[cfg(test)]
     pub(super) fn sdk_files(&self) -> impl Iterator<Item = &Path> {
-        self.sdk_exports.keys().map(PathBuf::as_path)
+        self.sdk_exports.keys().map(AsRef::as_ref)
     }
 }
 
@@ -490,24 +503,81 @@ fn watched_sdk_export(
     let names = indexes.disk_names.get(key)?;
     let ticket = text.read_ticket()?;
     (names.sdk_generation == Some(generation)
-        && names.fingerprint == ticket.fingerprint()
+        && names.fingerprint() == ticket.fingerprint()
         && names.matches_observation(Some(ticket.observation())))
     .then_some(generation)
 }
 
 impl Importable {
+    pub(super) fn catalog(
+        path: Arc<str>,
+        name: Arc<str>,
+        directory: Arc<Path>,
+        files: Vec<ImportFile>,
+    ) -> Self {
+        Self {
+            name: if name == path {
+                Arc::clone(&path)
+            } else {
+                name
+            },
+            path,
+            directory,
+            vendor_parent: None,
+            prefilter_disk: true,
+            project: false,
+            package_id: None,
+            files: files.into(),
+        }
+    }
+
+    pub(super) fn share_workspace_files(
+        &mut self,
+        workspace: &Workspace,
+        package: &Package,
+        names: &mut HashMap<Arc<Path>, super::prefilter::FileNames>,
+    ) {
+        let (directory, name) = package.directory_and_name();
+        if self.directory.as_os_str() != directory.as_os_str() || self.name.as_ref() != name {
+            return;
+        }
+        self.directory = Arc::clone(package.shared_directory());
+        self.path = Arc::clone(package.shared_import_path());
+        self.name = Arc::clone(package.shared_name());
+        for file in Arc::make_mut(&mut self.files) {
+            if let Some(id) = workspace.file_id_at(&file.key, &file.path) {
+                let path = workspace.file_path_arc(id);
+                let key = workspace.file_key_arc(id);
+                if path.as_os_str() == file.path.as_os_str()
+                    && key.as_os_str() == file.key.as_os_str()
+                {
+                    if !Arc::ptr_eq(key, &file.key)
+                        && let Some(names_for_file) = names.remove(file.key.as_ref())
+                    {
+                        names.insert(Arc::clone(key), names_for_file);
+                    }
+                    file.path = Arc::clone(path);
+                    file.key = Arc::clone(key);
+                }
+            }
+        }
+    }
+
     fn matches_selected_files(&self, workspace: &Workspace, package: &Package) -> bool {
         let (directory, name) = package.directory_and_name();
-        self.name == name
-            && self.directory == directory
+        self.name.as_ref() == name
+            && self.directory.as_ref() == directory
             && self.prefilter_disk == !package.load_error
             && self.project
                 == (workspace.is_project_package(package) || self.vendor_parent.is_some())
             && self
                 .files
                 .iter()
-                .map(|file| &file.path)
-                .eq(package.files.iter().filter(|file| !is_test_source(file)))
+                .map(|file| file.path.as_os_str())
+                .eq(workspace
+                    .package_files(package)
+                    .filter(|file| !is_test_source(file))
+                    .map(Path::as_os_str))
     }
 
     fn from_graph(
@@ -528,20 +598,28 @@ impl Importable {
             return Ok(None);
         }
         let mut files = Vec::new();
-        for file in &package.files {
+        for &id in package.file_ids() {
             check_optional_cancelled(cancelled)?;
+            let file = workspace.file_path_arc(id);
             if !is_test_source(file) {
-                files.push(ImportFile::new(file));
+                files.push(ImportFile {
+                    path: Arc::clone(file),
+                    key: Arc::clone(workspace.file_key_arc(id)),
+                });
             }
         }
         Ok(Some(Self {
-            path: path.into(),
-            name: name.into(),
-            directory: directory.to_owned(),
-            vendor_parent: vendor.and_then(Path::parent).map(Path::to_owned),
+            path: if path == package.import_path() {
+                Arc::clone(package.shared_import_path())
+            } else {
+                path.into()
+            },
+            name: Arc::clone(package.shared_name()),
+            directory: Arc::clone(package.shared_directory()),
+            vendor_parent: vendor.and_then(Path::parent).map(Arc::from),
             prefilter_disk: !package.load_error,
             project: workspace.is_project_package(package) || vendor.is_some(),
-            package_id: Some(package.id.clone()),
+            package_id: Some(Arc::clone(package.shared_id())),
             files: files.into(),
         }))
     }
@@ -566,7 +644,7 @@ pub(super) fn package_weight(
     weight.usage = workspace
         .direct_importers(target)
         .filter(|package| package.is_production() && workspace.is_project_package(package))
-        .map(|package| &package.id)
+        .map(Package::id)
         .collect::<HashSet<_>>()
         .len();
     weight.vgo = if target.module_path().is_some()
@@ -598,11 +676,11 @@ fn can_import(
     directory: &Path,
     test_package: Option<&str>,
 ) -> bool {
-    let external_test = entry.directory == directory
-        && test_package.and_then(|name| name.strip_suffix("_test")) == Some(entry.name.as_str());
+    let external_test = entry.directory.as_ref() == directory
+        && test_package.and_then(|name| name.strip_suffix("_test")) == Some(entry.name.as_ref());
     if !external_test
-        && (entry.directory == directory
-            || caller.is_some_and(|package| package.import_path() == entry.path))
+        && (entry.directory.as_ref() == directory
+            || caller.is_some_and(|package| package.import_path() == entry.path.as_ref()))
     {
         return false;
     }
@@ -673,12 +751,12 @@ pub(super) fn assumed_package_name(path: &str) -> String {
 
 pub(super) struct Search {
     kind: SearchKind,
-    caller: Option<String>,
+    caller: Option<Arc<str>>,
     graph_prepared: bool,
     sdk_prepared: bool,
     sdk_match_generation: Option<u64>,
-    seen_paths: HashSet<String>,
-    queue: VecDeque<Rc<Importable>>,
+    seen_paths: HashSet<Arc<str>>,
+    queue: VecDeque<Arc<Importable>>,
     jobs: Vec<Job>,
     files: VecDeque<FileWork>,
     scans: Vec<Input>,
@@ -696,8 +774,8 @@ struct FileWork {
 }
 
 struct Job {
-    entry: Rc<Importable>,
-    files: Rc<[ImportFile]>,
+    entry: Arc<Importable>,
+    files: SelectedFiles,
     next_file: usize,
     names_validated: bool,
     names: HashSet<String>,
@@ -795,7 +873,7 @@ impl Search {
     pub(super) fn new(kind: SearchKind, caller: Option<&Package>) -> Self {
         Self {
             kind,
-            caller: caller.map(|package| package.id.clone()),
+            caller: caller.map(|package| Arc::clone(package.shared_id())),
             graph_prepared: false,
             sdk_prepared: false,
             sdk_match_generation: None,
@@ -857,10 +935,7 @@ impl Search {
             {
                 self.enqueue(&sdk, workspace, caller, document, cancelled)?;
                 if matches!(self.kind, SearchKind::Symbols(_))
-                    && let Some(root) = cache
-                        .sdk
-                        .as_ref()
-                        .and_then(|(catalog, _)| catalog.root_key())
+                    && let Some(root) = cache.sdk.as_ref().and_then(|catalog| catalog.root_key())
                     && !resolver
                         .indexes
                         .documents
@@ -894,7 +969,11 @@ impl Search {
                 candidates.extend(path_candidate(&entry, caller, prefix, close, weight));
             }
             self.waiting_sdk = self.queue.is_empty() && !self.sdk_prepared;
-            return Ok(self.queue.is_empty() && self.sdk_prepared);
+            let complete = self.queue.is_empty() && self.sdk_prepared;
+            if complete {
+                cache.report_storage_capacity(workspace, resolver.indexes.disk_names);
+            }
+            return Ok(complete);
         }
         if self.files.is_empty() {
             debug_assert!(self.pending.is_none());
@@ -909,8 +988,12 @@ impl Search {
                 is_test_source(document.path()),
                 prefix,
             )?;
+            drop(_phase);
             if self.files.is_empty() {
                 self.waiting_sdk = !self.sdk_prepared;
+                if self.sdk_prepared {
+                    cache.report_storage_capacity(workspace, resolver.indexes.disk_names);
+                }
                 return Ok(self.sdk_prepared);
             }
         }
@@ -956,11 +1039,12 @@ impl Search {
                             .as_mut()
                             .unwrap()
                             .prefetched
-                            .insert(result.key, text);
+                            .insert(result.key.to_path_buf(), text);
                     }
                     Decision::Skip => {
                         for file in &mut self.files {
-                            file.skip |= self.jobs[file.job].files[file.index].key == result.key;
+                            let job = &self.jobs[file.job];
+                            file.skip |= job.files.get(&job.entry, file.index).key == result.key;
                         }
                     }
                     Decision::Deferred => {}
@@ -1013,7 +1097,7 @@ impl Search {
             let Some(job) = self
                 .jobs
                 .last_mut()
-                .filter(|job| job.next_file < job.files.len())
+                .filter(|job| job.next_file < job.files.len(&job.entry))
             else {
                 let Some(entry) = self.queue.pop_front() else {
                     break;
@@ -1057,33 +1141,39 @@ impl Search {
                         || cache
                             .sdk
                             .as_ref()
-                            .and_then(|(catalog, _)| catalog.root_key())
+                            .and_then(|catalog| catalog.root_key())
                             .is_some_and(|root| entry.directory.starts_with(root)))
                 {
                     let matcher = query.matcher(&binding, prefix);
+                    let _phase = resolver
+                        .indexes
+                        .trace()
+                        .map(|trace| trace.phase("matching_sdk_files"));
                     cache.matching_sdk_files(&entry, &resolver.indexes, &matcher, generation)?
                 } else {
                     (
                         drafts.map_or_else(
-                            || Rc::clone(&entry.files),
+                            || SelectedFiles::All,
                             |drafts| {
-                                entry
-                                    .files
-                                    .iter()
-                                    .cloned()
-                                    .chain(
-                                        drafts
-                                            .iter()
-                                            .filter(|file| !is_test_source(file))
-                                            .map(|file| ImportFile::new(file)),
-                                    )
-                                    .collect()
+                                SelectedFiles::WithDrafts(
+                                    entry
+                                        .files
+                                        .iter()
+                                        .cloned()
+                                        .chain(
+                                            drafts
+                                                .iter()
+                                                .filter(|file| !is_test_source(file))
+                                                .map(|file| ImportFile::new(file)),
+                                        )
+                                        .collect(),
+                                )
                             },
                         ),
                         false,
                     )
                 };
-                if files.is_empty() {
+                if files.len(&entry) == 0 {
                     continue;
                 }
                 let mut weight = Weight::default();
@@ -1101,7 +1191,7 @@ impl Search {
             };
             let index = job.next_file;
             job.next_file += 1;
-            let ImportFile { path, key } = &job.files[index];
+            let ImportFile { path, key } = job.files.get(&job.entry, index);
             if job.entry.prefilter_disk && !resolver.indexes.has_overlay(key) {
                 let matcher = if job.names_validated {
                     None
@@ -1116,15 +1206,16 @@ impl Search {
                         Some(matcher)
                     }
                 };
-                if !resolver.indexes.disk_index.contains_key(key)
+                if !resolver.indexes.disk_index.contains_key(key.as_ref())
                     && !cache.sdk_exports.contains_key(key)
                     && scanning.insert(key.clone())
                 {
-                    let observation = if matcher.is_some() && job.files.len() >= BATCH_SIZE {
-                        resolver.indexes.listed_completion_observation(path)
-                    } else {
-                        None
-                    };
+                    let observation =
+                        if matcher.is_some() && job.files.len(&job.entry) >= BATCH_SIZE {
+                            resolver.indexes.listed_completion_observation(path)
+                        } else {
+                            None
+                        };
                     self.scans.push(Input {
                         key: key.clone(),
                         path: path.clone(),
@@ -1168,7 +1259,7 @@ impl Search {
             unreachable!();
         };
         let job = &mut self.jobs[file.job];
-        let file = &job.files[file.index];
+        let file = job.files.get(&job.entry, file.index);
         let matcher = query.matcher(&job.binding, prefix);
         match &job.entry.package_id {
             Some(id) => {
@@ -1203,7 +1294,7 @@ impl Search {
                     }
                     let resolved = ResolvedSymbol {
                         package: target,
-                        file: file.path.clone(),
+                        file: file.path.to_path_buf(),
                         symbol,
                         receiver: None,
                         method_receiver: None,
@@ -1257,13 +1348,13 @@ impl Search {
 
     fn enqueue(
         &mut self,
-        entries: &[Rc<Importable>],
+        entries: &[Arc<Importable>],
         workspace: &Workspace,
         caller: Option<&Package>,
         document: &DocumentSnapshot<'_>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<()> {
-        let mut visible = BTreeMap::<&str, &Rc<Importable>>::new();
+        let mut visible = BTreeMap::<&str, &Arc<Importable>>::new();
         let directory = path_key(document.path().parent().unwrap_or_else(|| Path::new("")));
         let test = is_test_source(document.path())
             .then(|| package_name(document.indexed()))
@@ -1281,7 +1372,7 @@ impl Search {
             if matches!(&self.kind, SearchKind::Symbols(query) if !query.matches_package(entry)) {
                 continue;
             }
-            match visible.entry(entry.path.as_str()) {
+            match visible.entry(entry.path.as_ref()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(entry);
                 }
@@ -1340,7 +1431,9 @@ impl SymbolSearch {
             Selection::Name { auto_import } => {
                 *auto_import
                     || self.imports.iter().any(|import| {
-                        import.path == entry.path && import.qualifier == "." && !import.in_graph
+                        import.path == entry.path.as_ref()
+                            && import.qualifier == "."
+                            && !import.in_graph
                     })
             }
             Selection::Qualifier { name, .. } => {
@@ -1353,7 +1446,7 @@ impl SymbolSearch {
                         entry.name.starts_with(name)
                             || assumed_package_name(&entry.path).starts_with(name)
                     },
-                    |import| entry.path == import.path,
+                    |import| entry.path.as_ref() == import.path,
                 )
             }
         }
@@ -1367,7 +1460,7 @@ impl SymbolSearch {
         let imports = || {
             self.imports
                 .iter()
-                .filter(|import| import.path == entry.path)
+                .filter(|import| import.path == entry.path.as_ref())
         };
         if let Some(dot) = imports().find(|import| import.qualifier == ".") {
             return Ok(
@@ -1389,18 +1482,19 @@ impl SymbolSearch {
                     .all(|import| import.qualifier != qualifier)
                 && !is_declared(qualifier)?)
         };
-        let mut qualifier = entry.name.clone();
+        let mut qualifier = entry.name.to_string();
         let mut suffix = 2;
         while !clean(&qualifier)? {
             qualifier = format!("{}{suffix}", entry.name);
             suffix += 1;
         }
-        let alias = (qualifier != entry.name || qualifier != assumed_package_name(&entry.path))
-            .then(|| qualifier.clone());
+        let alias = (qualifier != entry.name.as_ref()
+            || qualifier != assumed_package_name(&entry.path))
+        .then(|| qualifier.clone());
         Ok(Some(Binding::New {
             qualifier,
             import: PendingImport {
-                path: entry.path.clone(),
+                path: entry.path.to_string(),
                 alias,
             },
         }))
@@ -1409,7 +1503,7 @@ impl SymbolSearch {
 
 impl Job {
     fn decorate(&self, query: &SymbolSearch, prefix: &str, mut candidate: Candidate) -> Candidate {
-        candidate.import_path = Some(self.entry.path.clone());
+        candidate.import_path = Some(self.entry.path.to_string());
         candidate.weight.usage = self.weight.usage;
         candidate.weight.vgo = self.weight.vgo;
         let qualifier = match &self.binding {
@@ -1462,28 +1556,28 @@ fn path_candidate(
     let full = match_start(prefix, &entry.path);
     let last = match prefix.rsplit_once('/') {
         Some((directory, segment)) if directory == head => {
-            match_start(segment, tail).map(|matched| (matched, entry.path.clone()))
+            match_start(segment, tail).map(|matched| (matched, entry.path.to_string()))
         }
         Some((directory, segment)) if !segment.is_empty() && !directory.contains('/') => head
             .split('/')
             .any(|part| part.ends_with(directory))
             .then(|| match_start(segment, tail))
             .flatten()
-            .map(|_| (Match::CamelHump, entry.path.clone())),
+            .map(|_| (Match::CamelHump, entry.path.to_string())),
         Some(_) => None,
         None => match_start(prefix, tail).map(|matched| (matched, tail.to_owned())),
     };
     let (matched, filter) = match (full, last) {
         (Some(full), Some((segment, filter))) if segment < full => (segment, filter),
-        (Some(full), _) => (full, entry.path.clone()),
+        (Some(full), _) => (full, entry.path.to_string()),
         (None, Some(segment)) => segment,
         (None, None) => return None,
     };
     weight.priority = package_priority(caller.map_or("", Package::import_path), &entry.path);
-    let mut candidate = Candidate::new(&entry.path, Kind::MODULE, matched, weight.priority);
+    let mut candidate = Candidate::new(entry.path.as_ref(), Kind::MODULE, matched, weight.priority);
     candidate.weight = weight;
     candidate.filter = Some(filter);
-    candidate.import_path = Some(entry.path.clone());
+    candidate.import_path = Some(entry.path.to_string());
     candidate.insert = Insert::ImportPath { close };
     Some(candidate)
 }
@@ -1537,7 +1631,7 @@ fn sdk_exports(
     cancelled: Option<&AtomicBool>,
     mut describe: impl FnMut(&str, &Symbol, Kind) -> Result<Description>,
 ) -> Result<Rc<[Export]>> {
-    if index.package_name.as_deref() != Some(entry.name.as_str()) {
+    if index.package_name.as_deref() != Some(entry.name.as_ref()) {
         return Ok(Rc::from([]));
     }
     let declarations = &index.symbols;
@@ -1656,4 +1750,100 @@ fn sdk_type_key(
         _ => return None,
     };
     Some(format!("{}{key}", "*".repeat(ty.pointers.into())))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::semantic::Engine;
+    use crate::semantic::shared_disk::FileObservation;
+    use crate::test_support::TestProject;
+
+    use super::super::prefilter::FileNames;
+    use super::*;
+
+    #[test]
+    fn sdk_subset_uses_ordered_parent_indices_and_requires_watched_names() {
+        let project = TestProject::new();
+        let mut engine = Engine::new(project.root.clone());
+        let workspace = project.workspace(&[], false);
+        let mut snapshot = engine.state.snapshot(false);
+        let resolver = snapshot.resolver_with_completion(&workspace, None);
+        let mut cache = ImportCache::default();
+        let make_file = |name, export, watched| {
+            let text = format!("package p\nvar {export} int\n");
+            let path = project.write(name, &text);
+            let file = ImportFile::new(&path);
+            let names = FileNames::sdk(FileObservation::read(&path).unwrap(), &text, watched);
+            (file, names)
+        };
+        let named_files = [
+            make_file("first.go", "First", true),
+            make_file("other.go", "Other", true),
+            make_file("redirected.go", "Redirected", false),
+            make_file("final.go", "FirstLast", true),
+        ];
+        for (file, names) in &named_files {
+            resolver
+                .indexes
+                .disk_names
+                .insert(Arc::clone(&file.key), names.clone());
+        }
+        let entry = Arc::new(Importable::catalog(
+            "p".into(),
+            "p".into(),
+            project.root.as_path().into(),
+            named_files.iter().map(|(file, _)| file.clone()).collect(),
+        ));
+        let prefix = SymbolMatcher::for_test("First");
+        let (selected, trusted) = cache
+            .matching_sdk_files(&entry, &resolver.indexes, &prefix, 0)
+            .unwrap();
+        assert!(!trusted);
+        let SelectedFiles::Subset(indices) = &selected else {
+            panic!("expected watched negative match to remove the second file");
+        };
+        assert_eq!(&**indices, &[0, 2, 3]);
+        assert!(std::ptr::eq(selected.get(&entry, 1), &entry.files[2]));
+        let (again, _) = cache
+            .matching_sdk_files(&entry, &resolver.indexes, &prefix, 0)
+            .unwrap();
+        assert!(matches!(again, SelectedFiles::Subset(ref cached) if Arc::ptr_eq(indices, cached)));
+
+        // A changed watch generation must consider all candidates until their
+        // observations have been validated again.
+        let (all, trusted) = cache
+            .matching_sdk_files(&entry, &resolver.indexes, &prefix, 1)
+            .unwrap();
+        assert!(!trusted);
+        assert!(matches!(all, SelectedFiles::All));
+        assert!(std::ptr::eq(all.get(&entry, 1), &entry.files[1]));
+
+        // A package with the same import string and generation can select a
+        // different sequence of members after a graph replacement.
+        let replacement = Arc::new(Importable::catalog(
+            "p".into(),
+            "p".into(),
+            project.root.as_path().into(),
+            vec![entry.files[1].clone(), entry.files[0].clone()],
+        ));
+        let (selected, trusted) = cache
+            .matching_sdk_files(&replacement, &resolver.indexes, &prefix, 0)
+            .unwrap();
+        assert!(trusted);
+        assert!(matches!(selected, SelectedFiles::Subset(ref members) if &**members == [1]));
+        assert!(std::ptr::eq(
+            selected.get(&replacement, 0),
+            &replacement.files[1]
+        ));
+        let (all, trusted) = cache
+            .matching_sdk_files(
+                &replacement,
+                &resolver.indexes,
+                &SymbolMatcher::for_test(""),
+                0,
+            )
+            .unwrap();
+        assert!(trusted);
+        assert!(matches!(all, SelectedFiles::All));
+    }
 }

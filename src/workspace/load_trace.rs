@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use super::{Workspace, WorkspaceLoad};
+use super::{PackageListing, Workspace, WorkspaceLoad, trace_storage_capacity};
 use crate::telemetry;
 
 #[derive(Clone, Copy)]
@@ -92,31 +92,47 @@ pub(super) fn groups_discovered(build_group_count: usize) {
     }
 }
 
-pub(super) fn graph_built(workspace: &Workspace) {
+pub(super) fn graph_staging(listing: &PackageListing) {
+    emit(
+        "workspace_graph_staging_capacity",
+        listing.storage_capacity(),
+        "workspace_load",
+    );
+}
+
+pub(super) fn graph_built(workspace: &mut Workspace, listing_ms: f64, finish_ms: Option<f64>) {
     if telemetry::enabled() {
         // Report unique source files with each file's selected project package.
         // This walk stays on the loader thread.
         let project_file_count = workspace
-            .file_packages
+            .files
+            .keys
             .iter()
-            .filter(|(path, id)| {
-                let package = &workspace.packages[*id];
+            .filter(|file| {
+                let Some(id) = file.owner else { return false };
+                let package = &workspace.packages[id.index()];
                 !package.external
-                    && path.parent() == Some(package.directory.as_path())
+                    && file.path.parent() == Some(package.directory.as_ref())
                     && workspace.is_project_package(package)
-                    && super::is_symbol_source(path)
+                    && super::is_symbol_source(&file.path)
             })
             .count();
-        emit(
-            "workspace_load_graph",
-            json!({
-                "build_group_count": workspace.group_scopes.len(),
-                "package_count": workspace.packages.len(),
-                "project_file_count": project_file_count,
-                "error_count": workspace.package_errors.len(),
-            }),
-            "workspace_load",
-        );
+        let mut fields = json!({
+            "build_group_count": workspace.group_scopes.len(),
+            "package_count": workspace.packages.len(),
+            "project_file_count": project_file_count,
+            "error_count": workspace.package_errors.len(),
+            "graph_build_ms": finish_ms.map(|ms| ms + listing_ms),
+            "graph_listing_ms": listing_ms,
+            "graph_finish_ms": finish_ms,
+        });
+        if trace_storage_capacity() {
+            let mut capacity = workspace.storage_capacity();
+            let bytes = capacity["core_bytes"].as_u64().expect("graph byte count") as usize;
+            workspace.retained_capacity.register(bytes, &mut capacity);
+            fields["workspace_structure"] = capacity;
+        }
+        emit("workspace_load_graph", fields, "workspace_load");
     }
 }
 

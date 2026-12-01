@@ -96,7 +96,7 @@ impl PackageDocs<'_> {
         let cached = self
             .cache
             .borrow_mut()
-            .get(self.graph_generation, &package.id);
+            .get(self.graph_generation, package.id());
         if let Some(cached) = cached
             && (!cached.text.is_empty() || cached.sources.len() == path_count)
             && cached.sources.len() <= path_count
@@ -126,7 +126,7 @@ impl PackageDocs<'_> {
             } else {
                 package_documentation(resolver, path, package)?
             };
-            sources.push((path.clone(), revision));
+            sources.push((path.to_owned(), revision));
             if let Some(documentation) = documentation {
                 text = documentation;
                 break;
@@ -135,7 +135,7 @@ impl PackageDocs<'_> {
         let result = text.to_string();
         self.cache
             .borrow_mut()
-            .insert(&package.id, PackageDoc { sources, text });
+            .insert(package.id(), PackageDoc { sources, text });
         Ok(result)
     }
 }
@@ -150,6 +150,6 @@ fn package_documentation(
         .presentation_source(path)?
         .and_then(|source| {
             let (name, doc) = source.package_doc.as_ref()?;
-            (name.as_ref() == package.name.as_str()).then(|| doc.clone())
+            (name.as_ref() == package.name()).then(|| doc.clone())
         }))
 }

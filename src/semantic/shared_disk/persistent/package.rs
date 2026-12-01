@@ -195,26 +195,27 @@ impl SharedDiskCache {
                 Some(batch) => batch.guard_excluded(dir, &index.files)?,
                 None => Vec::new(),
             };
-            let mut meta = Vec::new();
-            meta.extend_from_slice(&directory_stamp);
+            // Keep the verified revisions in the queued file list until this
+            // record is encoded, releasing each source text after verification.
             for (path, (key, observation, fingerprint, bytes, saved)) in
-                index.files.iter().zip(candidates)
+                index.files.iter().zip(&mut candidates)
             {
-                if cache.files.lock().ok()?.stubs.disproved.peek(&key) == Some(&fingerprint) {
+                let key = key.as_path();
+                if cache.files.lock().ok()?.stubs.disproved.peek(key) == Some(&*fingerprint) {
                     return None;
                 }
                 let source = if verification.batched() {
-                    SourceProbe::open(path, &key).ok()?
+                    SourceProbe::open(path, key).ok()?
                 } else {
-                    SourceProbe::open_for_content(path, &key).ok()?
+                    SourceProbe::open_for_content(path, key).ok()?
                 };
-                if FileObservation::from_metadata(source.metadata().ok()?) != observation {
+                if FileObservation::from_metadata(source.metadata().ok()?) != *observation {
                     return None;
                 }
-                let revision = if let Some(text) = bytes {
+                let revision = if let Some(text) = bytes.take() {
                     source.verify_bytes(text.as_bytes()).ok()??
                 } else {
-                    let saved = saved?;
+                    let saved = (*saved)?;
                     match source.verify(saved, false).ok()? {
                         Verification::StrongHit | Verification::WeakHit => saved,
                         Verification::Changed { .. } => return None,
@@ -222,19 +223,40 @@ impl SharedDiskCache {
                 };
                 #[cfg(windows)]
                 if let Some(batch) = &verification.batch
-                    && batch.source_stamp(path, &key)? != revision.stamp
+                    && batch.source_stamp(path, key)? != revision.stamp
                 {
                     return None;
                 }
-                meta.extend_from_slice(&file_locator(toolchain, &key));
-                encode_revision(&mut meta, revision, fingerprint);
+                *saved = Some(revision);
             }
             if !view.valid.load(Ordering::Acquire) {
                 return None;
             }
-            verification.finish_record(dir, &index.files, directory_stamp, &mut meta)?;
-            let body = codec::encode_package(&index)?;
-            codec::encode_record(RecordKind::Package, &locator, &revision, &meta, &body)
+            let journal = verification.finish_record(dir, &index.files, directory_stamp)?;
+            Some(move |buffers: &mut codec::RecordBuffers| {
+                buffers.package(
+                    &locator,
+                    &revision,
+                    |metadata| {
+                        metadata.extend_from_slice(&directory_stamp);
+                        for (key, _, fingerprint, _, verified) in &candidates {
+                            metadata.extend_from_slice(&file_locator(toolchain, key));
+                            encode_revision(metadata, (*verified)?, *fingerprint);
+                            if metadata.len() > codec::MAX_RECORD_BYTES {
+                                return None;
+                            }
+                        }
+                        #[cfg(windows)]
+                        if let Some(journal) = journal {
+                            journal.encode(metadata);
+                        }
+                        #[cfg(not(windows))]
+                        let _ = journal;
+                        Some(())
+                    },
+                    &index,
+                )
+            })
         });
     }
 }
@@ -323,18 +345,15 @@ impl PackageVerification {
         directory: &Path,
         selected: &[PathBuf],
         directory_stamp: Digest,
-        metadata: &mut Vec<u8>,
-    ) -> Option<()> {
+    ) -> Option<Option<PackageJournal>> {
         #[cfg(windows)]
         if let Some(batch) = &self.batch {
             let cursor = batch.cursor();
             batch.unchanged(directory, cursor)?;
-            cursor.encode(metadata);
-            return Some(());
+            return Some(Some(cursor));
         }
-        let _ = metadata;
         let names = directory_names(directory)?;
-        (directory_listing(directory, selected, &names, None)? == directory_stamp).then_some(())
+        (directory_listing(directory, selected, &names, None)? == directory_stamp).then_some(None)
     }
 
     fn unchanged(&self, directory: &Path, saved: Option<PackageJournal>) -> Option<()> {

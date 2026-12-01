@@ -258,7 +258,7 @@ pub(super) fn check(
         .filter_map(|s| snapshot.active_package(workspace, s))
         .collect();
     while let Some(package) = pending.pop() {
-        if importers.insert(&package.id) {
+        if importers.insert(package.id()) {
             pending.extend(workspace.direct_importers(package));
         }
     }
@@ -274,7 +274,7 @@ pub(super) fn check(
         let check_literals = !same_package
             && is_exported(old)
             && !is_exported(new_name)
-            && importers.contains(&package.id);
+            && importers.contains(package.id());
         if !check_literals && dependencies.contains_key(file) {
             let text = std::fs::read_to_string(file)?;
             if !text.contains("struct") || (!text.contains(old) && !text.contains(new_name)) {

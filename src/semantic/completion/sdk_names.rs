@@ -9,40 +9,64 @@ use crate::semantic::source::check_optional_cancelled;
 
 use super::cursor::is_keyword;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(in crate::semantic) struct Names {
     pub(super) exported: Vec<String>,
     pub(super) private: Vec<String>,
     pub(in crate::semantic) types: Vec<String>,
-    pub(in crate::semantic) bodies: Vec<Range<usize>>,
+}
+
+enum ScanOutput<'a> {
+    Names(&'a mut Names),
+    Bodies(&'a mut Vec<Range<usize>>),
 }
 
 /// A negative result is safe only if the lexer could follow the declarations.
 /// The recovering parser handles damaged headers, groups, and literals.
 pub(in crate::semantic) fn scan_names(text: &str) -> Option<Names> {
-    scan_declarations(text, true, None)
+    collect_names(text, None)
 }
 
 pub(super) fn scan_names_cancellable(
     text: &str,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Option<Names>> {
-    let names = scan_declarations(text, true, cancelled);
+    let names = collect_names(text, cancelled);
     check_optional_cancelled(cancelled)?;
     Ok(names)
 }
 
+fn collect_names(text: &str, cancelled: Option<&AtomicBool>) -> Option<Names> {
+    let mut names = Names::default();
+    scan_declarations(text, ScanOutput::Names(&mut names), cancelled)?;
+    for entries in [&mut names.exported, &mut names.private, &mut names.types] {
+        check_optional_cancelled(cancelled).ok()?;
+        entries.sort_unstable();
+        entries.dedup();
+    }
+    Some(names)
+}
+
 pub(in crate::semantic) fn scan_function_bodies(text: &str) -> Option<Vec<Range<usize>>> {
-    Some(scan_declarations(text, false, None)?.bodies)
+    collect_function_bodies(text, None)
 }
 
 pub(in crate::semantic) fn scan_function_bodies_cancellable(
     text: &str,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Option<Vec<Range<usize>>>> {
-    let names = scan_declarations(text, false, cancelled);
+    let bodies = collect_function_bodies(text, cancelled);
     check_optional_cancelled(cancelled)?;
-    Ok(names.map(|names| names.bodies))
+    Ok(bodies)
+}
+
+fn collect_function_bodies(
+    text: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Option<Vec<Range<usize>>> {
+    let mut bodies = Vec::new();
+    scan_declarations(text, ScanOutput::Bodies(&mut bodies), cancelled)?;
+    Some(bodies)
 }
 
 pub(in crate::semantic) fn package_header_end(text: &str) -> Option<usize> {
@@ -89,19 +113,15 @@ pub(in crate::semantic) fn embed_directives(text: &str, start: usize) -> Option<
 
 fn scan_declarations(
     text: &str,
-    elide_initializers: bool,
+    mut output: ScanOutput<'_>,
     cancelled: Option<&AtomicBool>,
-) -> Option<Names> {
+) -> Option<()> {
     let mut lexer = Tokens::new(text);
     lexer.cancelled = cancelled;
     let mut tokens = lexer.peekable();
-    let mut exported = Vec::new();
-    let mut private = Vec::new();
-    let mut types = Vec::new();
     let mut delimiters = Vec::new();
     let mut group = None;
     let mut spec_start = false;
-    let mut bodies = Vec::new();
     let mut body_start = None;
     let mut declaration_start = true;
     let mut function = false;
@@ -152,28 +172,14 @@ fn scan_declarations(
                         spec_start = true;
                     }
                     Token::Word(name) => {
-                        record(
-                            &mut tokens,
-                            &mut exported,
-                            &mut private,
-                            &mut types,
-                            name,
-                            kind,
-                        )?;
+                        record(&mut tokens, &mut output, name, kind)?;
                         may_end_declaration = true;
                     }
                     _ => return None,
                 }
             }
             Token::Word(name) if delimiters.len() == 1 && spec_start && group.is_some() => {
-                record(
-                    &mut tokens,
-                    &mut exported,
-                    &mut private,
-                    &mut types,
-                    name,
-                    group?,
-                )?;
+                record(&mut tokens, &mut output, name, group?)?;
                 spec_start = false;
             }
             Token::Word("func") if matches!(tokens.peek(), Some(Token::Word(_))) => {
@@ -191,13 +197,15 @@ fn scan_declarations(
             }
             Token::Punct(b'{', offset) => {
                 if opens_body {
-                    body_start = Some((delimiters.len(), offset + 1, 1));
+                    body_start = Some((delimiters.len(), offset + 1));
                 } else if let Some((depth, start)) = initializer
                     && depth == delimiters.len()
                 {
                     initializer = None;
-                    if elide_initializers && composite_literal_type(&text[start..offset]) {
-                        body_start = Some((depth, offset + 1, 4096));
+                    if matches!(output, ScanOutput::Names(_))
+                        && composite_literal_type(&text[start..offset])
+                    {
+                        body_start = Some((depth, offset + 1));
                     }
                 }
                 delimiters.push(b'}');
@@ -210,11 +218,13 @@ fn scan_declarations(
                     group = None;
                     may_end_declaration = true;
                 }
-                if let Some((depth, start, minimum)) = body_start
+                if let Some((depth, start)) = body_start
                     && delimiters.len() == depth
                 {
                     body_start = None;
-                    if offset - start >= minimum {
+                    if let ScanOutput::Bodies(bodies) = &mut output
+                        && start < offset
+                    {
                         bodies.push(start..offset);
                     }
                     function = false;
@@ -230,28 +240,10 @@ fn scan_declarations(
             _ => {}
         }
     }
-    if !delimiters.is_empty() {
-        return None;
-    }
-    check_optional_cancelled(cancelled).ok()?;
-    exported.sort_unstable();
-    exported.dedup();
-    check_optional_cancelled(cancelled).ok()?;
-    private.sort_unstable();
-    private.dedup();
-    check_optional_cancelled(cancelled).ok()?;
-    types.sort_unstable();
-    types.dedup();
-    Some(Names {
-        exported,
-        private,
-        types,
-        bodies,
-    })
+    delimiters.is_empty().then_some(())
 }
 
-/// Table initializers can be much larger than their declarations. Only
-/// elide literals with an explicit, unambiguous type before the opening brace.
+/// Recognize initializers with an explicit, unambiguous type before the brace.
 fn composite_literal_type(text: &str) -> bool {
     if text.len() > 128
         || !text.bytes().all(|byte| {
@@ -285,9 +277,7 @@ fn composite_literal_type(text: &str) -> bool {
 
 fn record<'a>(
     tokens: &mut Peekable<Tokens<'a>>,
-    exported: &mut Vec<String>,
-    private: &mut Vec<String>,
-    types: &mut Vec<String>,
+    output: &mut ScanOutput<'_>,
     mut name: &'a str,
     kind: &str,
 ) -> Option<()> {
@@ -301,13 +291,15 @@ fn record<'a>(
         {
             return None;
         }
-        if is_exported(name) {
-            exported.push(name.to_owned());
-        } else if name != "_" {
-            private.push(name.to_owned());
-        }
-        if kind == "type" {
-            types.push(name.to_owned());
+        if let ScanOutput::Names(names) = output {
+            if is_exported(name) {
+                names.exported.push(name.to_owned());
+            } else if name != "_" {
+                names.private.push(name.to_owned());
+            }
+            if kind == "type" {
+                names.types.push(name.to_owned());
+            }
         }
         if !matches!(kind, "var" | "const") || !matches!(tokens.peek(), Some(Token::Punct(b',', _)))
         {

@@ -137,7 +137,8 @@ fn local_type_declarations(
     }
 }
 
-pub(super) fn interface_spellings(text: &str) -> Option<InterfaceSpellings> {
+#[cfg(test)]
+fn interface_spellings(text: &str) -> Option<InterfaceSpellings> {
     scan(text, None).ok()
 }
 
