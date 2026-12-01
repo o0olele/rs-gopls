@@ -1389,13 +1389,18 @@ fn member_reference_batches_overlap_dependency_parses_and_reuse_them_when_warm()
     let expected = [(target.clone(), span(2, 13, 16)), (found, span(2, 22, 25))];
     let position = Position::new(2, 13);
     assert_eq!(references(&mut engine, &target, position, true), expected);
+    let files = [&first, &second, &factory];
+    let cold_counts = files.map(|file| cache.counts(file));
     cache.set_hook(None);
     assert_eq!(
         references(&mut engine, &target, position, false),
         expected[1..]
     );
-    for file in [&first, &second, &factory] {
-        assert_eq!(cache.counts(file), (1, 1), "{}", file.display());
+    for (file, (reads, parses)) in files.into_iter().zip(cold_counts) {
+        // The cold postings scan releases its text before exact dependency analysis.
+        assert!((1..=2).contains(&reads), "{}", file.display());
+        assert_eq!(parses, 1, "{}", file.display());
+        assert_eq!(cache.counts(file), (reads, parses), "{}", file.display());
     }
 }
 

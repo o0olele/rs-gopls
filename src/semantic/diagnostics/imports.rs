@@ -42,7 +42,7 @@ impl<'w> Bindings<'w> {
                 (_, name, Some(target)) => {
                     bindings
                         .packages
-                        .entry(name.unwrap_or(&target.name).to_owned())
+                        .entry(name.unwrap_or(target.name()).to_owned())
                         .or_insert(target);
                 }
                 (_, None, None) => bindings.unknown_qualifier = true,
@@ -117,10 +117,7 @@ pub(super) fn collect(analysis: &mut Analysis<'_, '_, '_>, used: &HashSet<&str>)
             continue;
         }
         let target = graph.resolve_import_in_group(analysis.package, analysis.group_id, path);
-        let alias = spec
-            .alias
-            .as_deref()
-            .or_else(|| target.map(|p| p.name.as_str()));
+        let alias = spec.alias.as_deref().or_else(|| target.map(|p| p.name()));
         if let Some(name) = alias.filter(|name| !matches!(*name, "_" | "."))
             && !aliases.insert(name)
         {
@@ -140,7 +137,7 @@ pub(super) fn collect(analysis: &mut Analysis<'_, '_, '_>, used: &HashSet<&str>)
             );
             continue;
         }
-        if target.is_some_and(|pkg| ancestors.contains(pkg.id.as_str())) {
+        if target.is_some_and(|pkg| ancestors.contains(pkg.id())) {
             analysis.error_bytes(
                 DiagnosticCode::ImportCycle,
                 spec.literal.clone(),
@@ -199,7 +196,7 @@ pub(super) fn import_ancestors<'w>(
     let mut stack: Vec<_> = graph.direct_importers(package).collect();
     while let Some(pkg) = stack.pop() {
         checkpoint(cancelled)?;
-        if graph.package_in_group(pkg, group_id) && ancestors.insert(pkg.id.as_str()) {
+        if graph.package_in_group(pkg, group_id) && ancestors.insert(pkg.id()) {
             stack.extend(graph.direct_importers(pkg));
         }
     }
@@ -228,7 +225,7 @@ pub(in crate::semantic) fn local_imports<'s, 'w>(
     let Some(package) = view.package else {
         return Ok(result);
     };
-    if super::super::completion::render::package_name(source) != Some(&package.name) {
+    if super::super::completion::render::package_name(source) != Some(package.name()) {
         return Ok(result);
     }
     let graph = view.graph;
@@ -258,7 +255,7 @@ pub(in crate::semantic) fn local_imports<'s, 'w>(
             source.diagnostic_imports.iter().map(|spec| spec.spec.end),
             candidates
                 .iter()
-                .map(|(spec, _, target)| spec.alias.as_deref().unwrap_or(&target.name)),
+                .map(|(spec, _, target)| spec.alias.as_deref().unwrap_or(target.name())),
             &mut used,
         )
     {
@@ -291,15 +288,15 @@ pub(in crate::semantic) fn local_imports<'s, 'w>(
     };
     for (spec, path, target) in candidates {
         if !target.load_error {
-            result.package_names.insert(path, target.name.as_str());
+            result.package_names.insert(path, target.name());
         }
         if check_usage
             && target.directory_and_name() != package.directory_and_name()
-            && !ancestors.contains(target.id.as_str())
+            && !ancestors.contains(target.id())
             && let Some(item) = unused_import(
                 spec,
                 path,
-                spec.alias.as_deref().or(Some(&target.name)),
+                spec.alias.as_deref().or(Some(target.name())),
                 &used,
             )
         {

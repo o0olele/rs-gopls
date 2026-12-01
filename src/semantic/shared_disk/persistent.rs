@@ -10,13 +10,156 @@ use crate::semantic::implementation::interface_probe::interface_spellings_cancel
 use crate::telemetry::{StubKind, StubOutcome, stub_event};
 pub(super) use codec::Digest;
 use codec::{RecordKind, sha256};
-pub(super) use stamp::SourceRevision;
-use stamp::{JournalStamp, SourceProbe, Verification};
+use stamp::JournalStamp;
+pub(super) use stamp::{SourceProbe, SourceRevision, Verification};
 pub(super) use store::PersistentStore;
 use store::WriteDeferral;
 
 static STORE: OnceLock<Option<PersistentStore>> = OnceLock::new();
 const STUB_MISS_TTL: Duration = Duration::from_secs(1);
+
+#[cfg(windows)]
+const SCAN_DIRECTORIES: usize = 96;
+#[cfg(windows)]
+const SCAN_DIRECTORY_ENTRIES: usize = 4096;
+
+#[cfg(windows)]
+pub(super) struct ScanDirectories(Lru<PathBuf, Arc<stamp::ScanDirectory>>);
+
+#[cfg(windows)]
+impl Default for ScanDirectories {
+    fn default() -> Self {
+        Self(Lru::new(SCAN_DIRECTORIES, SCAN_DIRECTORY_ENTRIES))
+    }
+}
+
+#[cfg(windows)]
+struct ScanBatch {
+    directory: stamp::DirectoryBatch,
+    verified_since: Option<package::PackageJournal>,
+    used: bool,
+}
+
+/// Directory proofs shared by one completion request. Keep the original
+/// listing alive through response validation, and fall back to a file probe
+/// when the filesystem cannot supply a batch proof.
+#[derive(Default)]
+pub(in crate::semantic) struct ScanValidation {
+    #[cfg(windows)]
+    directories: HashMap<PathBuf, Option<ScanBatch>>,
+    #[cfg(windows)]
+    entries: usize,
+}
+
+impl ScanValidation {
+    #[cfg(windows)]
+    pub(super) fn confirms(
+        &mut self,
+        path: &Path,
+        key: &Path,
+        proof: SourceRevision,
+        cache: &Mutex<ScanDirectories>,
+    ) -> bool {
+        let Some(directory) = path.parent().filter(|_| proof.journal.is_some()) else {
+            return false;
+        };
+        let batch = if let Some(batch) = self.directories.get_mut(directory) {
+            batch
+        } else if self.directories.len() < SCAN_DIRECTORIES {
+            let previous = cache.lock().unwrap().0.get(directory).cloned();
+            let opened = previous
+                .as_ref()
+                .and_then(|previous| stamp::DirectoryBatch::reopen_scan(directory, previous))
+                .map(|(batch, cursor)| (batch, Some(cursor)))
+                .or_else(|| stamp::DirectoryBatch::open(directory).map(|batch| (batch, None)))
+                .filter(|(batch, _)| self.entries + batch.entry_count() <= SCAN_DIRECTORY_ENTRIES)
+                .map(|(directory, verified_since)| {
+                    self.entries += directory.entry_count();
+                    ScanBatch {
+                        directory,
+                        verified_since,
+                        used: false,
+                    }
+                });
+            self.directories
+                .entry(directory.to_owned())
+                .insert_entry(opened)
+                .into_mut()
+        } else {
+            return false;
+        };
+        batch.as_mut().is_some_and(|batch| {
+            let confirmed = batch.directory.confirms_scan(
+                directory,
+                path,
+                key,
+                proof,
+                &mut batch.verified_since,
+            );
+            batch.used |= confirmed;
+            confirmed
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn finish(&mut self, cache: &Mutex<ScanDirectories>, queue: &QueueWake) -> bool {
+        self.entries = 0;
+        let mut checks: Vec<_> = std::mem::take(&mut self.directories)
+            .into_iter()
+            .filter_map(|(path, batch)| Some((path, batch.filter(|batch| batch.used)?)))
+            .collect();
+        if checks.is_empty() {
+            return true;
+        }
+        let verify = |checks: Vec<(PathBuf, ScanBatch)>| {
+            checks
+                .into_iter()
+                .map(|(path, batch)| {
+                    let since = batch.verified_since.expect("verified scan batch");
+                    let snapshot = batch.directory.finish_scan(&path, since)?;
+                    Some((path, snapshot))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        // Reuse the shared loaders for wide searches. The completion worker
+        // checks the remaining directories inline, including under queue pressure.
+        let (send, receive) = bounded(3);
+        let group = checks.len().div_ceil(4);
+        let mut submitted = 0;
+        while checks.len() > 8 && checks.len() > group {
+            let Ok(slot) = queue.try_reserve() else {
+                break;
+            };
+            let work = checks.split_off(checks.len() - group);
+            let send = send.clone();
+            if slot
+                .submit(Box::new(move |_| {
+                    let _ = send.send(verify(work));
+                }))
+                .is_err()
+            {
+                return false;
+            }
+            submitted += 1;
+        }
+        drop(send);
+        let Some(mut verified) = verify(checks) else {
+            return false;
+        };
+        for _ in 0..submitted {
+            let Some(result) = receive.recv().ok().flatten() else {
+                return false;
+            };
+            verified.extend(result);
+        }
+        let mut cache = cache.lock().unwrap();
+        for (path, snapshot) in verified {
+            let weight = snapshot.weight();
+            cache.0.insert_untracked(path, Arc::new(snapshot), weight);
+        }
+        true
+    }
+}
 
 fn store() -> Option<&'static PersistentStore> {
     STORE
@@ -84,6 +227,10 @@ impl FileStubs {
 
     pub(super) fn has_ready(&self, key: &Path) -> bool {
         self.checked.peek(key).is_some_and(Option::is_some)
+    }
+
+    pub(super) fn has_pending_or_ready(&self, key: &Path) -> bool {
+        self.has_ready(key) || self.loading.contains_key(key) || self.offered.peek(key).is_some()
     }
 }
 
@@ -393,7 +540,7 @@ impl SharedDiskCache {
         prepared
     }
 
-    pub(super) fn enqueue_file_stub(&self, prepared: &PreparedDeclarations) {
+    pub(in crate::semantic) fn enqueue_file_stub(&self, prepared: &PreparedDeclarations) {
         self.enqueue_prepared_stub(prepared, false);
     }
 
@@ -719,6 +866,7 @@ fn read_file_stub(
             fingerprint,
             generation,
             captured: warm.is_some_and(|(ticket, _)| ticket.captured),
+            scanned: warm.is_some_and(|(ticket, _)| ticket.scanned),
             persistent_revision: Some(source),
         }),
         fingerprint,

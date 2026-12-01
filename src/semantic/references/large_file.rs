@@ -21,7 +21,7 @@ use crate::semantic::index::{
 };
 use crate::semantic::navigation_trace::{NavigationCounts, NavigationProbe, record, verification};
 use crate::semantic::resolver::Resolver;
-use crate::semantic::shared_disk::SharedDiskCache;
+use crate::semantic::shared_disk::{SharedDiskCache, TextAdmission};
 use crate::semantic::source::{ReferenceQuery, Source, check_cancelled};
 use crate::workspace::{Package, Workspace, path_key};
 
@@ -310,9 +310,11 @@ impl CandidateDiscovery {
                 let identifiers = if let Some(overlay) = &overlay {
                     overlay.reference_identifiers(cancelled)?
                 } else {
-                    self.snapshot
-                        .shared_disk
-                        .reference_identifiers(text.as_ref().unwrap(), cancelled)?
+                    self.snapshot.shared_disk.reference_identifiers(
+                        text.as_ref().unwrap(),
+                        cancelled,
+                        TextAdmission::Interactive,
+                    )?
                 };
                 let imports_target =
                     match (self.target.direct_import.as_deref(), identifiers.imports()) {

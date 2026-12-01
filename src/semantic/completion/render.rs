@@ -22,7 +22,7 @@ use crate::semantic::{
 };
 use crate::workspace::path_key;
 
-use super::CompletionClientCapabilities;
+use super::{CompletionClientCapabilities, StaleCompletion};
 use super::cursor::{Edit, ancestors};
 use super::ranking::{Candidate, Insert, rank};
 
@@ -332,6 +332,10 @@ pub(super) fn response(
         });
     }
     check_optional_cancelled(cancelled)?;
+    let _phase = request.trace.as_ref().map(|trace| trace.phase("validate_scan"));
+    if !request.completion_disk_is_current(snapshot.shared_disk()) {
+        return Err(StaleCompletion.into());
+    }
     Ok(CompletionResponse::Array(items))
 }
 

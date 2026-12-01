@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use tree_sitter::Parser;
 
 use super::completion::prefilter::Stamp;
@@ -34,7 +34,7 @@ mod foreground;
 mod package_views;
 mod parsing;
 mod persistent;
-pub(super) use persistent::defer_writes as defer_stub_writes;
+pub(super) use persistent::{ScanValidation, defer_writes as defer_stub_writes};
 pub(crate) use persistent::{enabled as stub_cache_enabled, flush as flush_stub_cache};
 mod presentation;
 mod queue;
@@ -149,10 +149,33 @@ enum RetiredOverlay {
         _views: package_views::RetiredPackageViews,
     },
     ImplementationPostings {
-        _index: Arc<super::implementation::TypePostings>,
+        index: Arc<super::implementation::TypePostings>,
+        queued_at: Option<Instant>,
     },
     #[cfg(test)]
     Fence(Sender<()>),
+}
+
+impl RetiredOverlay {
+    fn release(self, path: &'static str) {
+        if let Self::ImplementationPostings {
+            ref index,
+            queued_at: Some(queued_at),
+        } = self
+        {
+            let started = Instant::now();
+            let readers = Arc::strong_count(index) - 1;
+            let generation = index.generation();
+            drop(self);
+            crate::telemetry::event!("postings_retire", {
+                "path": path,
+                "generation": generation,
+                "readers": readers,
+                "queue_ms": crate::telemetry::millis(started.saturating_duration_since(queued_at)),
+                "drop_ms": crate::telemetry::elapsed(started),
+            });
+        }
+    }
 }
 
 struct OverlayReclaimer {
@@ -161,7 +184,7 @@ struct OverlayReclaimer {
 
 impl OverlayReclaimer {
     fn new() -> Self {
-        let (sender, receiver) = bounded(OVERLAY_RETIREMENT_QUEUE);
+        let (sender, receiver) = bounded::<RetiredOverlay>(OVERLAY_RETIREMENT_QUEUE);
         let worker = thread::Builder::new()
             .name("rs-gopls-overlay-reclaimer".into())
             .spawn(move || {
@@ -171,7 +194,7 @@ impl OverlayReclaimer {
                         let _ = done.send(());
                         continue;
                     }
-                    drop(retired);
+                    retired.release("background");
                 }
             })
             .ok()
@@ -188,7 +211,14 @@ impl OverlayReclaimer {
             // A burst beyond the queue's capacity frees locally, outside the locks.
             let result = sender.try_send(retired);
             drop(worker);
-            drop(result);
+            match result {
+                Ok(()) => {}
+                Err(TrySendError::Full(retired)) => retired.release("queue_full"),
+                Err(TrySendError::Disconnected(retired)) => retired.release("disconnected"),
+            }
+        } else {
+            drop(worker);
+            retired.release("unavailable");
         }
     }
 
@@ -232,7 +262,9 @@ pub(super) struct SharedDiskCache {
     queue_wake: Arc<QueueWake>,
     builtin_paths: Arc<CacheLock<foreground::BuiltinPaths>>,
     package_views: Arc<CacheLock<package_views::PackageViews>>,
-    reference_identifiers: Arc<CacheLock<Lru<ContentKey, Arc<ReferenceIdentifiers>>>>,
+    #[cfg(windows)]
+    completion_scan_directories: Arc<Mutex<persistent::ScanDirectories>>,
+    reference_identifiers: Arc<CacheLock<Lru<ProjectionContentKey, Arc<ReferenceIdentifiers>>>>,
     overlay_reclaimer: Arc<OverlayReclaimer>,
     wake: (Sender<()>, Receiver<()>),
     #[cfg(test)]
@@ -300,6 +332,14 @@ struct TextRevision {
     observation: FileObservation,
     text: NavigationText,
     fingerprint: u64,
+    scanned: bool,
+    proof: Option<persistent::SourceRevision>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextAdmission {
+    Interactive,
+    Scan,
 }
 
 #[derive(Clone)]
@@ -309,6 +349,7 @@ pub(super) struct FileReadTicket {
     fingerprint: u64,
     generation: u64,
     captured: bool,
+    scanned: bool,
     persistent_revision: Option<persistent::SourceRevision>,
 }
 
@@ -321,7 +362,8 @@ impl TextRevision {
             fingerprint: self.fingerprint,
             generation,
             captured: false,
-            persistent_revision: None,
+            scanned: self.scanned,
+            persistent_revision: self.proof,
         });
         text
     }
@@ -330,6 +372,10 @@ impl TextRevision {
 impl FileReadTicket {
     pub(super) fn is_captured(&self) -> bool {
         self.captured
+    }
+
+    pub(super) fn is_scanned(&self) -> bool {
+        self.scanned
     }
 
     pub(super) fn observation(&self) -> FileObservation {
@@ -345,10 +391,18 @@ impl FileReadTicket {
         self.fingerprint
     }
 
+    pub(super) fn path_capacity(&self) -> usize {
+        self.key.capacity()
+    }
+
     pub(super) fn same_revision(&self, other: &Self) -> bool {
         self.key == other.key
             && self.observation == other.observation
             && self.fingerprint == other.fingerprint
+            && self
+                .source_sha256()
+                .zip(other.source_sha256())
+                .is_none_or(|(left, right)| left == right)
     }
 
     pub(super) fn matches_disk(&self, path: &Path) -> bool {
@@ -375,6 +429,16 @@ struct Files {
     stubs: persistent::FileStubs,
     generation: u64,
     invalidations: VecDeque<PathBuf>,
+}
+
+impl Files {
+    fn path_is_current(&self, key: &Path, generation: u64) -> bool {
+        self.generation
+            .checked_sub(generation)
+            .and_then(|delta| usize::try_from(delta).ok())
+            .and_then(|delta| self.invalidations.len().checked_sub(delta))
+            .is_some_and(|start| !self.invalidations.range(start..).any(|path| path == key))
+    }
 }
 
 struct PackageNames {
@@ -537,6 +601,38 @@ impl Hash for ContentKey {
                 text.len().hash(state);
             }
             Self::Overlay { revision, .. } => revision.syntax.hash(state),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ProjectionContentKey {
+    Verified {
+        path: PathBuf,
+        stamp: persistent::Digest,
+        source_sha256: persistent::Digest,
+    },
+    Exact(ContentKey),
+}
+
+impl ProjectionContentKey {
+    fn verified(text: &NavigationText) -> Option<Self> {
+        Self::verified_ticket(text.read_ticket.as_ref()?)
+    }
+
+    fn verified_ticket(ticket: &FileReadTicket) -> Option<Self> {
+        let revision = ticket.persistent_revision?;
+        Some(Self::Verified {
+            path: ticket.key.clone(),
+            stamp: revision.stamp,
+            source_sha256: revision.source_sha256,
+        })
+    }
+
+    fn source_weight(&self) -> usize {
+        match self {
+            Self::Verified { path, .. } => path.capacity(),
+            Self::Exact(content) => content.source_capacity(),
         }
     }
 }
@@ -778,6 +874,8 @@ impl SharedDiskCache {
                 REFERENCE_INDEX_BYTES,
             ))),
             overlay_reclaimer: Arc::new(OverlayReclaimer::new()),
+            #[cfg(windows)]
+            completion_scan_directories: Arc::default(),
             wake,
             #[cfg(test)]
             checks: Arc::default(),
@@ -835,7 +933,10 @@ impl SharedDiskCache {
         postings: Arc<super::implementation::TypePostings>,
     ) {
         self.overlay_reclaimer
-            .retire(RetiredOverlay::ImplementationPostings { _index: postings });
+            .retire(RetiredOverlay::ImplementationPostings {
+                index: postings,
+                queued_at: crate::telemetry::verbose().then(Instant::now),
+            });
     }
 
     #[cfg(test)]
@@ -983,8 +1084,29 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
     ) -> Result<(NavigationText, bool)> {
+        self.read_text(path, cancelled, probe, TextAdmission::Interactive)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_scan(
+        &self,
+        path: &Path,
+        cancelled: Option<&AtomicBool>,
+        probe: Option<&NavigationProbe>,
+    ) -> Result<(NavigationText, bool)> {
+        self.read_text(path, cancelled, probe, TextAdmission::Scan)
+    }
+
+    fn read_text(
+        &self,
+        path: &Path,
+        cancelled: Option<&AtomicBool>,
+        probe: Option<&NavigationProbe>,
+        admission: TextAdmission,
+    ) -> Result<(NavigationText, bool)> {
         let key = path_key(path);
-        let (text, generation, produced) = self.read_revision(path, &key, cancelled, probe)?;
+        let (text, generation, produced) =
+            self.read_revision(path, &key, cancelled, probe, admission)?;
         Ok((text.navigation_text(&key, generation), produced))
     }
 
@@ -996,23 +1118,59 @@ impl SharedDiskCache {
         path: &Path,
         key: &Path,
         observation: FileObservation,
-        cancelled: &AtomicBool,
+        cancelled: Option<&AtomicBool>,
         metadata_ms: Option<f64>,
+        admission: TextAdmission,
     ) -> Result<Option<(NavigationText, bool)>> {
         self.read_observation(
             path,
             key,
             observation,
-            Some(cancelled),
+            cancelled,
             None,
             metadata_ms,
             false,
+            admission,
         )
         .map(|product| {
             product.map(|(text, generation, produced)| {
                 (text.navigation_text(key, generation), produced)
             })
         })
+    }
+
+    pub(super) fn prefetch_implementation_text(&self, path: &Path, ticket: &FileReadTicket) -> bool {
+        let key = &ticket.key;
+        let (flight, slot) = {
+            let mut files = self.files.lock().unwrap();
+            if !files.path_is_current(key, ticket.generation)
+                || files.cached.peek(key).is_some()
+                || files.loading.contains_key(key)
+                || files.stubs.has_pending_or_ready(key)
+            {
+                return false;
+            }
+            let Ok(slot) = self.queue_wake.try_reserve() else {
+                return false;
+            };
+            (self.register_read(&mut files, key, ticket.observation), slot)
+        };
+        trace::lookup(Artifact::Text, telemetry::DiskLookup::Produce, flight.trace);
+        self.start_read(
+            path,
+            key,
+            ticket.observation,
+            &flight,
+            Some(slot),
+            None,
+            false,
+            TextAdmission::Interactive,
+        )
+        .is_ok()
+    }
+
+    pub(super) fn has_pending_or_ready_file_stub(&self, key: &Path) -> bool {
+        self.stub_active() && self.files.lock().unwrap().stubs.has_pending_or_ready(key)
     }
 
     pub(super) fn cached_read(&self, path: &Path, key: &Path) -> Option<NavigationText> {
@@ -1235,8 +1393,10 @@ impl SharedDiskCache {
             Some((
                 Arc::new(TextRevision {
                     observation,
+                    proof: ticket.persistent_revision,
                     text,
                     fingerprint,
+                    scanned: false,
                 }),
                 generation,
             ))
@@ -1245,7 +1405,8 @@ impl SharedDiskCache {
             let (text, generation) = if let Some(prefetched) = prefetched.take() {
                 prefetched
             } else {
-                let (text, generation, _) = self.read_revision(path, &key, cancelled, probe)?;
+                let (text, generation, _) =
+                    self.read_revision(path, &key, cancelled, probe, TextAdmission::Interactive)?;
                 (text, generation)
             };
             let product = project(text.navigation_text(&key, generation))?;
@@ -1325,18 +1486,28 @@ impl SharedDiskCache {
         &self,
         text: &NavigationText,
         cancelled: &AtomicBool,
+        admission: TextAdmission,
     ) -> Result<Arc<ReferenceIdentifiers>> {
         check_cancelled(cancelled)?;
-        let key = ContentKey::new(text);
-        if let Some(identifiers) = self.reference_identifiers.lock().unwrap().get(&key) {
-            return Ok(Arc::clone(identifiers));
+        let proven = ProjectionContentKey::verified(text);
+        let has_proof = proven.is_some();
+        let key = proven.unwrap_or_else(|| ProjectionContentKey::Exact(ContentKey::new(text)));
+        let lookup = |cache: &mut Lru<_, _>| match admission {
+            TextAdmission::Scan => cache.peek(&key).cloned(),
+            TextAdmission::Interactive => cache.get(&key).cloned(),
+        };
+        if let Some(identifiers) = lookup(&mut self.reference_identifiers.lock().unwrap()) {
+            return Ok(identifiers);
         }
         let identifiers = Arc::new(ReferenceIdentifiers::scan(&text.text, cancelled)?);
-        let weight = identifiers.weight().saturating_add(text.text.capacity());
+        if matches!(admission, TextAdmission::Scan) && !has_proof {
+            return Ok(identifiers);
+        }
+        let weight = identifiers.weight().saturating_add(key.source_weight());
         let retired = {
             let mut cached = self.reference_identifiers.lock().unwrap();
-            if let Some(existing) = cached.get(&key) {
-                return Ok(Arc::clone(existing));
+            if let Some(existing) = lookup(&mut cached) {
+                return Ok(existing);
             }
             cached.insert(key, Arc::clone(&identifiers), weight)
         };
@@ -1348,7 +1519,9 @@ impl SharedDiskCache {
         &self,
         text: &NavigationText,
     ) -> Option<Arc<ReferenceIdentifiers>> {
-        let key = ContentKey::disk(text.read_ticket.as_ref()?.fingerprint, text.text.clone());
+        text.read_ticket.as_ref()?;
+        let key = ProjectionContentKey::verified(text)
+            .unwrap_or_else(|| ProjectionContentKey::Exact(ContentKey::new(text)));
         self.reference_identifiers
             .lock()
             .unwrap()
@@ -1375,6 +1548,7 @@ impl SharedDiskCache {
         key: &Path,
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
+        admission: TextAdmission,
     ) -> Result<(Arc<TextRevision>, u64, bool)> {
         for _ in 0..OBSERVATION_RETRIES {
             check_cancelled(cancelled.unwrap_or(&SHARED_LOAD))?;
@@ -1389,9 +1563,16 @@ impl SharedDiskCache {
                     error
                 })
                 .with_context(|| format!("reading {}", path.display()))?;
-            if let Some(product) =
-                self.read_observation(path, key, observation, cancelled, probe, metadata_ms, true)?
-            {
+            if let Some(product) = self.read_observation(
+                path,
+                key,
+                observation,
+                cancelled,
+                probe,
+                metadata_ms,
+                true,
+                admission,
+            )? {
                 return Ok(product);
             }
         }
@@ -1407,6 +1588,7 @@ impl SharedDiskCache {
         probe: Option<&NavigationProbe>,
         metadata_ms: Option<f64>,
         validate_after_wait: bool,
+        admission: TextAdmission,
     ) -> Result<Option<(Arc<TextRevision>, u64, bool)>> {
         loop {
             check_cancelled(cancelled.unwrap_or(&SHARED_LOAD))?;
@@ -1415,39 +1597,35 @@ impl SharedDiskCache {
                 let mut files = self.files.lock().unwrap();
                 let generation = files.generation;
                 let mut on_demand = false;
-                let request = if let Some(text) = files
-                    .cached
-                    .get(key)
-                    .filter(|text| text.observation == observation)
-                {
-                    SourceRequest::Cached(Some(text.clone()))
-                } else {
-                    match files.loading.get(key) {
-                        Some(load)
-                            if load
-                                .observation
-                                .is_none_or(|current| current == observation) =>
-                        {
-                            SourceRequest::Join(load.flight.clone())
-                        }
-                        _ if let Err(pending) = self.reserve_for(cancelled, &mut slot) => {
-                            SourceRequest::Busy(pending)
-                        }
-                        _ => {
-                            on_demand = telemetry::enabled() && files.stubs.has_ready(key);
-                            let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Text));
-                            files.loading.insert(
-                                key.to_owned(),
-                                FileLoad {
-                                    observation: Some(observation),
-                                    flight: flight.clone(),
-                                    declarations: None,
-                                },
-                            );
-                            SourceRequest::Produce(flight)
-                        }
-                    }
+                let cached = match admission {
+                    TextAdmission::Interactive => files.cached.get(key),
+                    TextAdmission::Scan => files.cached.peek(key),
                 };
+                let request =
+                    if let Some(text) = cached.filter(|text| text.observation == observation) {
+                        SourceRequest::Cached(Some(text.clone()))
+                    } else {
+                        match files.loading.get(key) {
+                            Some(load)
+                                if load
+                                    .observation
+                                    .is_none_or(|current| current == observation) =>
+                            {
+                                SourceRequest::Join(load.flight.clone())
+                            }
+                            _ if let Err(pending) = self.reserve_for(cancelled, &mut slot) => {
+                                SourceRequest::Busy(pending)
+                            }
+                            _ => {
+                                on_demand = telemetry::enabled() && files.stubs.has_ready(key);
+                                SourceRequest::Produce(self.register_read(
+                                    &mut files,
+                                    key,
+                                    observation,
+                                ))
+                            }
+                        }
+                    };
                 (request, generation, on_demand)
             };
             request.trace(Artifact::Text);
@@ -1477,6 +1655,7 @@ impl SharedDiskCache {
                     slot,
                     metadata_ms,
                     on_demand,
+                    admission,
                 )?;
             } else {
                 record(probe, |counts| counts.text_hits += 1);
@@ -1484,15 +1663,41 @@ impl SharedDiskCache {
                 self.test_event(key, CacheEvent::WaitRead);
             }
             diagnostic_cold_read(key);
-            if let Some(text) = flight.wait(cancelled)?
-                && text.observation == observation
-                && (!validate_after_wait
-                    || self.current(path, key, text.observation, &text.text.text, generation))
+            let Some(text) = flight
+                .wait(cancelled)?
+                .filter(|text| text.observation == observation)
+            else {
+                return Ok(None);
+            };
+            if admission == TextAdmission::Interactive && text.scanned {
+                if !self.promote_scanned_text(path, key, &text, generation)? {
+                    return Ok(None);
+                }
+            } else if validate_after_wait
+                && !self.current(path, key, text.observation, &text.text.text, generation)
             {
-                return Ok(Some((text, generation, producer)));
+                return Ok(None);
             }
-            return Ok(None);
+            return Ok(Some((text, generation, producer)));
         }
+    }
+
+    fn register_read(
+        &self,
+        files: &mut Files,
+        key: &Path,
+        observation: FileObservation,
+    ) -> Arc<ReadFlight> {
+        let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Text));
+        files.loading.insert(
+            key.to_owned(),
+            FileLoad {
+                observation: Some(observation),
+                flight: flight.clone(),
+                declarations: None,
+            },
+        );
+        flight
     }
 
     fn reserve_for(
@@ -1517,6 +1722,7 @@ impl SharedDiskCache {
         slot: Option<LoadSlot>,
         metadata_ms: Option<f64>,
         on_demand: bool,
+        admission: TextAdmission,
     ) -> Result<()> {
         let abort = self.abort_read(key, flight);
         let cache = self.clone();
@@ -1529,8 +1735,11 @@ impl SharedDiskCache {
             if let Some((trace, metadata_ms)) = trace.zip(metadata_ms) {
                 trace.phase(FlightPhase::Metadata, metadata_ms, None);
             }
-            let result = cache.read_observed_text(&path, &key, observation, trace, on_demand);
-            cache.publish_read(&key, &flight, result);
+            let result =
+                cache.read_observed_text(&path, &key, observation, trace, on_demand, admission);
+            cache.publish_read(&key, &flight, result, admission);
+            #[cfg(test)]
+            cache.test_event(&key, CacheEvent::ReadPublished);
             abort.0.take();
         };
         if let Some(slot) = slot {
@@ -1573,16 +1782,34 @@ impl SharedDiskCache {
         observation: FileObservation,
         trace: Option<FlightTrace>,
         on_demand: bool,
+        admission: TextAdmission,
     ) -> Result<Option<Arc<TextRevision>>> {
         #[cfg(test)]
         self.test_event(key, CacheEvent::Read);
         self.note_source_read(key, on_demand);
+        let scanned = admission == TextAdmission::Scan;
         let result = trace::measure(trace, FlightPhase::Read, None, || {
+            if scanned && let Ok(source) = persistent::SourceProbe::open(path, key) {
+                return NavigationText::read_open_file(
+                    source.loaded_file(),
+                    observation,
+                    &SHARED_LOAD,
+                )
+                .and_then(|text| {
+                    text.map(|text| {
+                        let proof = source.loaded_revision(text.text.as_bytes())?;
+                        Ok((text, Some(proof)))
+                    })
+                    .transpose()
+                })
+                .with_context(|| format!("reading {}", path.display()));
+            }
             NavigationText::read_observation(path, observation, &SHARED_LOAD)
+                .map(|text| text.map(|text| (text, None)))
         });
         #[cfg(test)]
         self.test_event(key, CacheEvent::ReadFinished);
-        if let Ok(Some(text)) = &result
+        if let Ok(Some((text, _))) = &result
             && !self.matches_stub_text(key, &text.text)
         {
             return Ok(None);
@@ -1595,14 +1822,172 @@ impl SharedDiskCache {
                 .ok()
                     == Some(observation)
             })
-            .map(|text| {
+            .map(|(text, proof)| {
                 Arc::new(TextRevision {
                     observation,
                     fingerprint: text_fingerprint(&text.text),
                     text,
+                    scanned,
+                    proof,
                 })
             })
         })
+    }
+
+    pub(super) fn validates_scan_ticket(&self, path: &Path, ticket: &FileReadTicket) -> bool {
+        if ticket.key != path_key(path) || !ticket.matches_disk(path) {
+            return false;
+        }
+        let Some(proof) = ticket.persistent_revision else {
+            return false;
+        };
+        let generation = self.generation();
+        let Ok(source) = persistent::SourceProbe::open(path, &ticket.key) else {
+            return false;
+        };
+        let valid = source.verify(proof, false).is_ok_and(|verified| {
+            matches!(
+                verified,
+                persistent::Verification::StrongHit | persistent::Verification::WeakHit
+            )
+        });
+        let files = self.files.lock().unwrap();
+        valid
+            && files.path_is_current(&ticket.key, ticket.generation)
+            && files.path_is_current(&ticket.key, generation)
+    }
+
+    pub(super) fn validates_completion_scan(
+        &self,
+        path: &Path,
+        key: &Path,
+        ticket: &FileReadTicket,
+        validation: &mut ScanValidation,
+    ) -> bool {
+        if ticket.key != key {
+            return false;
+        }
+        #[cfg(windows)]
+        if let Some(proof) = ticket.persistent_revision
+            && validation.confirms(path, key, proof, &self.completion_scan_directories)
+        {
+            return self.generation() == ticket.generation
+                || self.files.lock().unwrap().path_is_current(key, ticket.generation);
+        }
+        #[cfg(not(windows))]
+        let _ = validation;
+        self.validates_scan_ticket(path, ticket)
+    }
+
+    pub(super) fn finish_completion_scan(&self, scan: &mut ScanValidation) -> bool {
+        #[cfg(windows)]
+        return scan.finish(&self.completion_scan_directories, &self.queue_wake);
+        #[cfg(not(windows))]
+        {
+            let _ = scan;
+            true
+        }
+    }
+
+    pub(super) fn promote_scan_read(&self, path: &Path, text: &NavigationText) -> Result<()> {
+        let Some(ticket) = text.read_ticket.as_ref() else {
+            return Ok(());
+        };
+        if ticket.key != path_key(path) {
+            return Err(changed_source(path));
+        }
+        let revision = Arc::new(TextRevision {
+            observation: ticket.observation,
+            fingerprint: ticket.fingerprint,
+            scanned: true,
+            proof: ticket.persistent_revision,
+            text: NavigationText {
+                text: text.text.clone(),
+                stamp: text.stamp,
+                read_ticket: None,
+            },
+        });
+        if !self.promote_scanned_text(path, &ticket.key, &revision, ticket.generation)? {
+            return Err(changed_source(path));
+        }
+        Ok(())
+    }
+
+    fn promote_scanned_text(
+        &self,
+        path: &Path,
+        key: &Path,
+        text: &Arc<TextRevision>,
+        generation: u64,
+    ) -> Result<bool> {
+        // A current hot hit already satisfied admission, for example when two
+        // subscribers to the same cold flight complete close together.
+        let hot = {
+            let mut files = self.files.lock().unwrap();
+            if !files.path_is_current(key, generation) {
+                return Ok(false);
+            }
+            files.cached.get(key).is_some_and(|current| {
+                current.observation == text.observation
+                    && Arc::ptr_eq(&text.text.text, &current.text.text)
+            })
+        };
+        if hot {
+            return Ok(self.current(path, key, text.observation, &text.text.text, generation));
+        }
+
+        // Keep the guarded source handle alive through publication on Windows.
+        // Unsupported or weak observations fall back to content verification.
+        let source = persistent::SourceProbe::open(path, key).ok();
+        let started = trace::verbose_now();
+        let matches = if let Some(source) = &source {
+            if let Some(proof) = text.proof {
+                source.verify(proof, false).is_ok_and(|verified| {
+                    matches!(
+                        verified,
+                        persistent::Verification::StrongHit | persistent::Verification::WeakHit
+                    )
+                })
+            } else {
+                source
+                    .verify_bytes(text.text.text.as_bytes())
+                    .is_ok_and(|proof| proof.is_some())
+            }
+        } else {
+            NavigationText::read_observation(path, text.observation, &SHARED_LOAD)?
+                .is_some_and(|actual| actual.text == text.text.text)
+        };
+        if let Some(started) = started {
+            telemetry::event!("scan_text_handoff", {
+                "path": key, "validated": matches, "duration_ms": telemetry::elapsed(started),
+            });
+        }
+        if !matches || FileObservation::read(path).ok() != Some(text.observation) {
+            return Ok(false);
+        }
+        let retired = {
+            let mut files = self.files.lock().unwrap();
+            if !files.path_is_current(key, generation)
+                || files.loading.get(key).is_some_and(|active| {
+                    active
+                        .observation
+                        .is_none_or(|observed| observed != text.observation)
+                })
+            {
+                return Ok(false);
+            }
+            if let Some(current) = files.cached.get(key) {
+                return Ok(
+                    current.observation == text.observation && current.text.text == text.text.text
+                );
+            }
+            files
+                .cached
+                .insert(key.to_owned(), text.clone(), text.text.text.len())
+        };
+        drop(source);
+        retired.report(CacheKind::Text);
+        Ok(true)
     }
 
     fn publish_read(
@@ -1610,6 +1995,7 @@ impl SharedDiskCache {
         key: &Path,
         flight: &Arc<ReadFlight>,
         result: Result<Option<Arc<TextRevision>>>,
+        admission: TextAdmission,
     ) {
         let (retired, names_removed, text_removed, _loading, _packages) = {
             let mut files = self.files.lock().unwrap();
@@ -1633,15 +2019,19 @@ impl SharedDiskCache {
                                 || cached.fingerprint != text.fingerprint
                         });
                         (
-                            Some(files.cached.insert(
-                                key.to_owned(),
-                                text.clone(),
-                                text.text.text.len(),
-                            )),
+                            (admission == TextAdmission::Interactive).then(|| {
+                                files.cached.insert(
+                                    key.to_owned(),
+                                    text.clone(),
+                                    text.text.text.len(),
+                                )
+                            }),
                             names_changed
                                 .then(|| files.package_names.remove_entry(key))
                                 .flatten(),
-                            None,
+                            (admission == TextAdmission::Scan && known_change)
+                                .then(|| files.cached.remove_entry(key))
+                                .flatten(),
                         )
                     }
                     _ => (
@@ -2911,12 +3301,12 @@ mod tests {
         let first_text = cache.read(&first, None, None).unwrap();
         let second_text = cache.read(&second, None, None).unwrap();
         let original = cache
-            .reference_identifiers(&first_text, &cancelled)
+            .reference_identifiers(&first_text, &cancelled, TextAdmission::Interactive)
             .unwrap();
         assert!(Arc::ptr_eq(
             &original,
             &cache
-                .reference_identifiers(&second_text, &cancelled)
+                .reference_identifiers(&second_text, &cancelled, TextAdmission::Interactive)
                 .unwrap(),
         ));
 
@@ -2924,7 +3314,7 @@ mod tests {
         cache.invalidate(&path_key(&first));
         let first_text = cache.read(&first, None, None).unwrap();
         let changed = cache
-            .reference_identifiers(&first_text, &cancelled)
+            .reference_identifiers(&first_text, &cancelled, TextAdmission::Interactive)
             .unwrap();
         assert!(!Arc::ptr_eq(&original, &changed));
         assert_eq!(original.offsets("Before").unwrap().len(), 1);
@@ -2932,6 +3322,35 @@ mod tests {
         assert_eq!(changed.offsets("Changed").unwrap().len(), 1);
         assert_eq!(cache.counts(&first), (2, 0));
         assert_eq!(cache.counts(&second), (1, 0));
+    }
+
+    #[test]
+    fn scan_reference_identifiers_outlive_the_bytes_but_not_the_revision() {
+        let project = TestProject::new();
+        let path = project.write("p.go", "package p\nvar Before int\n");
+        let cache = SharedDiskCache::default();
+        let (text, _) = cache.read_scan(&path, None, None).unwrap();
+        let weak = Arc::downgrade(&text.text);
+        let original = cache
+            .reference_identifiers(&text, &SHARED_LOAD, TextAdmission::Scan)
+            .unwrap();
+        drop(text);
+        assert!(weak.upgrade().is_none());
+
+        let (same, _) = cache.read_scan(&path, None, None).unwrap();
+        assert!(Arc::ptr_eq(
+            &original,
+            &cache.cached_reference_identifiers(&same).unwrap()
+        ));
+        drop(same);
+        project.write("p.go", "package p\nvar Update int\n");
+        let (updated, _) = cache.read_scan(&path, None, None).unwrap();
+        assert!(cache.cached_reference_identifiers(&updated).is_none());
+        let changed = cache
+            .reference_identifiers(&updated, &SHARED_LOAD, TextAdmission::Scan)
+            .unwrap();
+        assert!(changed.offsets("Before").unwrap().is_empty());
+        assert_eq!(changed.offsets("Update").unwrap().len(), 1);
     }
 
     #[test]
@@ -2979,6 +3398,185 @@ mod tests {
         assert_eq!(cache.counts(&path), (1, 1));
         assert_eq!(cache.counts(&document), (1, 1));
         assert_eq!(trace.counts(), ColdDependencyCounts::default());
+    }
+
+    #[test]
+    fn cold_scan_releases_source_and_borrows_hot_source_without_touching_lru() {
+        let project = TestProject::new();
+        let first = project.write("first.go", "package p\nvar A int\n");
+        let second = project.write("second.go", "package p\nvar B int\n");
+        let cold = project.write("cold.go", "package p\nvar C int\n");
+        let cache = SharedDiskCache::new(2, TEXT_BYTES, 1, PARSED_BYTES);
+        let first_hot = cache.read(&first, None, None).unwrap();
+        cache.read(&second, None, None).unwrap();
+
+        let (borrowed, produced) = cache.read_scan(&first, None, None).unwrap();
+        assert!(!produced);
+        assert!(Arc::ptr_eq(&first_hot.text, &borrowed.text));
+
+        let (scanned, produced) = cache.read_scan(&cold, None, None).unwrap();
+        assert!(produced);
+        let weak = Arc::downgrade(&scanned.text);
+        drop(scanned);
+        assert!(weak.upgrade().is_none());
+        assert!(
+            cache
+                .files
+                .lock()
+                .unwrap()
+                .cached
+                .peek(&path_key(&cold))
+                .is_none()
+        );
+
+        cache.read(&cold, None, None).unwrap();
+        let files = cache.files.lock().unwrap();
+        assert!(files.cached.peek(&path_key(&first)).is_none());
+        assert!(files.cached.peek(&path_key(&second)).is_some());
+    }
+
+    #[test]
+    fn foreground_subscriber_promotes_the_shared_scan_read() {
+        let project = TestProject::new();
+        let path = project.write("scan.go", "package p\nvar Value int\n");
+        let cache = SharedDiskCache::default();
+        let memo = QueryReadMemo::default();
+        let (entered, reading) = bounded(1);
+        let (release, blocked) = bounded(1);
+        let limit = Duration::from_secs(5);
+        cache.set_hook(Some(Arc::new(move |_, event| {
+            if event == CacheEvent::Read {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(limit).unwrap();
+            }
+        })));
+        let scanned = thread::scope(|scope| {
+            let scan = scope.spawn(|| cache.read_scan(&path, None, None).unwrap().0);
+            reading.recv_timeout(limit).unwrap();
+            let joined = cache.read_foreground(&path, &memo, None);
+            release.send(()).unwrap();
+            assert!(joined.err().unwrap().is::<SharedLoadPending>());
+            scan.join().unwrap()
+        });
+        let promoted = loop {
+            match cache.read_foreground(&path, &memo, None) {
+                Err(error) if error.is::<SharedLoadPending>() => {
+                    assert!(cache.wake().recv_timeout(limit).is_ok());
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert!(Arc::ptr_eq(&scanned.text, &promoted.text));
+        let warm = cache.cached_read(&path, &path_key(&path)).unwrap();
+        assert!(Arc::ptr_eq(&scanned.text, &warm.text));
+        assert_eq!(cache.counts(&path), (1, 0));
+    }
+
+    #[test]
+    fn scan_promotion_preserves_captured_bytes_and_rejects_same_size_rewrites() {
+        let project = TestProject::new();
+        let old = "package p\nvar Old int\n";
+        let new = "package p\nvar New int\n";
+        let path = project.write("scan.go", old);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let cache = SharedDiskCache::default();
+        let captured = cache.read_scan(&path, None, None).unwrap().0.capture();
+        let ticket = captured.read_ticket.as_ref().unwrap();
+        assert!(cache.validates_scan_ticket(&path, ticket));
+
+        project.write("scan.go", new);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert!(!cache.validates_scan_ticket(&path, ticket));
+        assert!(cache.promote_scan_read(&path, &captured).is_err());
+        assert_eq!(captured.text.as_str(), old);
+        assert!(
+            cache
+                .files
+                .lock()
+                .unwrap()
+                .cached
+                .peek(&path_key(&path))
+                .is_none()
+        );
+        assert_eq!(cache.read(&path, None, None).unwrap().text.as_str(), new);
+    }
+
+    #[test]
+    fn weak_scan_proof_requires_a_matching_body_and_invalid_utf8_stays_cold() {
+        let project = TestProject::new();
+        let path = project.write("scan.go", "package p\nvar A int\n");
+        let cache = SharedDiskCache::default();
+        let (mut text, _) = cache.read_scan(&path, None, None).unwrap();
+        // Simulate a filesystem without a usable journal on every platform.
+        text.read_ticket
+            .as_mut()
+            .unwrap()
+            .persistent_revision
+            .as_mut()
+            .unwrap()
+            .journal = None;
+        assert!(cache.validates_scan_ticket(&path, text.read_ticket.as_ref().unwrap()));
+        let mut wrong = text.read_ticket.as_ref().unwrap().clone();
+        wrong.persistent_revision.as_mut().unwrap().source_sha256 = [0; 32];
+        assert!(!cache.validates_scan_ticket(&path, &wrong));
+        cache.promote_scan_read(&path, &text).unwrap();
+        let key = path_key(&path);
+        cache.invalidate(&key);
+        fs::write(&path, [0xff]).unwrap();
+        assert!(
+            cache
+                .read_scan(&path, None, None)
+                .err()
+                .unwrap()
+                .is::<io::Error>()
+        );
+        let files = cache.files.lock().unwrap();
+        assert!(files.cached.peek(&key).is_none());
+        assert!(!files.loading.contains_key(&key));
+    }
+
+    #[test]
+    fn cancelled_scan_and_late_publication_cannot_replace_new_hot_text() {
+        let project = TestProject::new();
+        let path = project.write("scan.go", "package p\nvar Old int\n");
+        let cache = SharedDiskCache::default();
+        let (entered, reading) = bounded(1);
+        let (release, blocked) = bounded(1);
+        let (published, finished) = bounded(2);
+        let limit = Duration::from_secs(5);
+        let first = AtomicBool::new(true);
+        cache.set_hook(Some(Arc::new(move |_, event| {
+            if event == CacheEvent::ReadFinished && first.swap(false, Relaxed) {
+                entered.send(()).unwrap();
+                blocked.recv_timeout(limit).unwrap();
+            }
+            if event == CacheEvent::ReadPublished {
+                published.send(()).unwrap();
+            }
+        })));
+        let cancelled = AtomicBool::new(false);
+        let key = path_key(&path);
+        thread::scope(|scope| {
+            let scan = scope.spawn(|| cache.read_scan(&path, Some(&cancelled), None));
+            reading.recv_timeout(limit).unwrap();
+            cancelled.store(true, Relaxed);
+            assert!(scan.join().unwrap().is_err());
+            project.write("scan.go", "package p\nvar New int\n");
+            cache.invalidate(&key);
+            let current = cache.read(&path, None, None).unwrap();
+            release.send(()).unwrap();
+            finished.recv_timeout(limit).unwrap();
+            finished.recv_timeout(limit).unwrap();
+            let warm = cache.cached_read(&path, &key).unwrap();
+            assert!(Arc::ptr_eq(&current.text, &warm.text));
+            assert!(warm.text.contains("New"));
+        });
+        assert_eq!(cache.counts(&path), (2, 0));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use super::navigation_trace::{
 use super::package_index::PackageLookup;
 use super::query::{QueryProgress, SemanticTask};
 use super::resolver::{Resolver, is_exported};
-use super::shared_disk::SharedDiskCache;
+use super::shared_disk::{PreparedDeclarations, SharedDiskCache};
 use super::source::{ReferenceQuery, Source, is_declaration_name, node_text};
 use super::{Engine, StaleImplementation};
 use crate::scope::{is_interface_method_name, reference_binding};
@@ -94,7 +94,7 @@ impl ReferenceObservations {
         self.package_lookups
             .lock()
             .unwrap()
-            .entry(package.id.clone())
+            .entry(package.id().to_owned())
             .or_default()
             .entry(lookup.into_owned())
             .or_default()
@@ -102,10 +102,26 @@ impl ReferenceObservations {
     }
 
     pub(super) fn remember(&self, key: &Path, text: Option<&NavigationText>) {
+        self.remember_proof(key, text.map(NavigationText::downgrade));
+    }
+
+    pub(super) fn remember_declarations(&self, key: &Path, source: &PreparedDeclarations) {
+        let proof = source
+            .text
+            .as_ref()
+            .map(NavigationText::downgrade)
+            .or_else(|| source.ticket.clone().map(CachedNavigationText::from_ticket));
+        self.remember_proof(key, proof);
+    }
+
+    fn remember_proof(&self, key: &Path, text: Option<CachedNavigationText>) {
         let mut observed = self.files.lock().unwrap();
         if let Some(previous) = observed.files.get(key) {
-            let matches = match (previous, text) {
-                (Some(previous), Some(text)) => previous.same_revision(text),
+            let matches = match (previous, &text) {
+                (Some(previous), Some(text)) => previous
+                    .read_ticket()
+                    .zip(text.read_ticket())
+                    .is_some_and(|(previous, text)| previous.same_revision(text)),
                 (None, None) => true,
                 _ => false,
             };
@@ -113,9 +129,7 @@ impl ReferenceObservations {
                 observed.changed.insert(key.to_owned());
             }
         } else {
-            observed
-                .files
-                .insert(key.to_owned(), text.map(NavigationText::downgrade));
+            observed.files.insert(key.to_owned(), text);
         }
     }
 
@@ -239,7 +253,11 @@ fn package_in_reference_group<'w>(
     }
     workspace
         .package_in_group_by_import(group, package.import_path())
-        .filter(|view| view.files.iter().any(|file| path_key(file) == key))
+        .filter(|view| {
+            workspace
+                .package_files(view)
+                .any(|file| path_key(file) == key)
+        })
 }
 
 #[derive(Default)]
@@ -809,7 +827,7 @@ impl ReferenceSearch {
             };
             plan.target.related.entry(key).or_default().insert(range);
             plan.scopes.push(ReferenceScope {
-                owner: package.id.clone(),
+                owner: package.id().to_owned(),
                 exported,
                 transitive: exported,
                 group: Some(group),
@@ -1054,10 +1072,10 @@ impl<'w> Resolver<'w, '_> {
                 direct_import,
                 container: reference_owner
                     .container
-                    .or_else(|| (!owner.name.is_empty()).then(|| owner.name.clone())),
+                    .or_else(|| (!owner.name().is_empty()).then(|| owner.name().to_owned())),
             },
             scopes: vec![ReferenceScope {
-                owner: owner.id.clone(),
+                owner: owner.id().to_owned(),
                 exported: is_exported(spelling),
                 transitive,
                 group: None,

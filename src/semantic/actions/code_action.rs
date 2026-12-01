@@ -451,7 +451,7 @@ fn import_candidates<'w>(
         // Importing the current package or one of its transitive importers creates a cycle.
         let mut importers: Vec<_> = owner.into_iter().collect();
         while let Some(package) = importers.pop() {
-            if blocked.insert(package.id.as_str()) {
+            if blocked.insert(package.id()) {
                 importers.extend(workspace.direct_importers(package));
             }
         }
@@ -459,17 +459,17 @@ fn import_candidates<'w>(
         let file = path_key(file);
         for package in workspace
             .navigation_packages()
-            .filter(|p| p.name == qualifier)
+            .filter(|p| p.name() == qualifier)
         {
             let path = package.import_path();
-            if owner.is_some_and(|from| !workspace.matches_import_variant(from, path, &package.id))
+            if owner.is_some_and(|from| !workspace.matches_import_variant(from, path, package.id()))
                 || package.load_error
-                || package.id.contains(" [")
+                || package.id().contains(" [")
                 || path == "builtin"
                 || path == "C"
                 || path.split('/').any(|part| part == "vendor")
                 || Some(path) == owner_path
-                || blocked.contains(package.id.as_str())
+                || blocked.contains(package.id())
             {
                 continue;
             }

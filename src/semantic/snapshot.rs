@@ -45,7 +45,7 @@ pub(crate) struct EngineSnapshot<'a> {
     completion_cancelled: Option<&'a AtomicBool>,
     hover_docs: &'a RefCell<super::hover::HoverDocCache>,
     navigation_texts: &'a mut HashMap<PathBuf, CachedNavigationText>,
-    disk_names: &'a mut HashMap<PathBuf, FileNames>,
+    disk_names: &'a mut HashMap<Arc<Path>, FileNames>,
     inferred_weights: &'a mut HashMap<InferredMemo, i32>,
     parser: &'a mut Parser,
     load: WorkspaceLoad,

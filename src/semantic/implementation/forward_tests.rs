@@ -764,8 +764,8 @@ fn reverse_embedding_edges_resolve_equal_import_paths_in_their_own_build_groups(
     );
     let workspace = Workspace::load_roots(&folders, true).unwrap();
     assert_ne!(
-        workspace.package_of_file(&first).unwrap().id,
-        workspace.package_of_file(&second).unwrap().id,
+        workspace.package_of_file(&first).unwrap().id(),
+        workspace.package_of_file(&second).unwrap().id(),
     );
     let mut engine = Engine::with_roots(folders.to_vec());
     assert!(engine.install_workspace(engine.workspace_load(), workspace));
@@ -802,6 +802,12 @@ fn exact_search_uses_the_source_version_already_read_by_the_probe() {
     ];
     let mut engine = Engine::new(project.root.clone());
     install(&mut engine, &project, &packages);
+    let _captured = engine
+        .state
+        .shared_disk
+        .read(&implemented, None, None)
+        .unwrap()
+        .capture();
 
     let QueryProgress::Searching(mut search) =
         engine.implementations(&api, Position::new(1, 6)).unwrap()

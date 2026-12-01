@@ -248,7 +248,7 @@ impl WorkerCaches {
                     return true;
                 }
                 let stamp = graph.and_then(|graph| graph.selected_file_stamp(key));
-                let keep = stamp.map_or_else(|| is_sdk(key), |stamp| stamp == Some(names.stamp));
+                let keep = stamp.map_or_else(|| is_sdk(key), |stamp| stamp == Some(names.stamp()));
                 if !keep {
                     self.imports.source_changed(key);
                 }
@@ -265,7 +265,7 @@ impl WorkerCaches {
                     for path in paths {
                         state.disk_index.remove(&path);
                         state.navigation_texts.remove(&path);
-                        state.completion_names.remove(&path);
+                        state.completion_names.remove(path.as_path());
                         self.imports.source_changed(&path);
                         changed.insert(path);
                     }

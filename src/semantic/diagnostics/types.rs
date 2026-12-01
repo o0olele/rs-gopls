@@ -12,7 +12,7 @@ use crate::symbols::{self, Container, OutlineKind, SymbolKind};
 type Ty<'w> = TypeIdentity<'w>;
 
 fn sdk_placeholder(ty: &Ty<'_>) -> bool {
-    ty.package.id == "unsafe"
+    ty.package.id() == "unsafe"
         && matches!(&ty.kind, TypeKind::Named { name, .. } if matches!(name.as_str(), "ArbitraryType" | "IntegerType"))
 }
 

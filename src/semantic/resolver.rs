@@ -176,9 +176,9 @@ impl<'w> VisibleMember<'w> {
 
 fn package_identity(package: &Package) -> &str {
     package
-        .id
+        .id()
         .split_once(" [")
-        .map_or(&package.id, |(id, _)| id)
+        .map_or(package.id(), |(id, _)| id)
 }
 
 pub(super) fn receiver_parameter_origin(parameter: Node<'_>) -> Option<(Node<'_>, usize)> {
@@ -1006,7 +1006,7 @@ impl<'w> Resolver<'w, '_> {
                     name,
                     ResolvedSymbol {
                         package: target,
-                        file: file.clone(),
+                        file: file.to_owned(),
                         symbol,
                         receiver: None,
                         method_receiver: None,
@@ -1486,7 +1486,7 @@ impl<'w> Resolver<'w, '_> {
         receiver: Option<&str>,
         project: impl FnOnce(Option<&ResolvedSymbol<'w>>) -> T,
     ) -> Result<T> {
-        let id = package.id.as_str();
+        let id = package.id();
         let cached = self.symbols.as_ref().and_then(|symbols| {
             let package = symbols.get(id)?;
             let names = match receiver {
@@ -3180,7 +3180,7 @@ pub(super) fn imported_package<'a, 'w>(
 ) -> Option<(&'a Import, &'w Package)> {
     imports.iter().find_map(|import| {
         let package = workspace.resolve_import(from, &import.path)?;
-        let name = import.alias.as_deref().unwrap_or(&package.name);
+        let name = import.alias.as_deref().unwrap_or(package.name());
         (name == qualifier).then_some((import, package))
     })
 }
@@ -3459,7 +3459,7 @@ mod enumeration_tests {
         );
         assert_eq!(resolver.symbol_memo_hits, 2);
         let types = resolver.indexes.diagnostic_types.as_ref().unwrap();
-        assert!(types[&package.id]["Node"].as_ref().unwrap().1.interface);
+        assert!(types[package.id()]["Node"].as_ref().unwrap().1.interface);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -5,6 +6,22 @@ use crate::semantic::index::ImplementationRead;
 
 pub(super) fn enabled() -> bool {
     crate::telemetry::enabled() || clock().is_some()
+}
+
+pub(super) fn index_memory_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::telemetry::verbose()
+        && *ENABLED.get_or_init(|| {
+            std::env::var_os("RS_GOPLS_IMPLEMENTATION_INDEX_MEMORY")
+                .is_some_and(|value| value == "1")
+        })
+}
+
+pub(super) fn index_package_key(package: &str) -> u64 {
+    // The opt-in probe needs equivalent package keys across paired processes.
+    let mut hasher = DefaultHasher::new();
+    package.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub(in crate::semantic) fn clock() -> Option<Instant> {

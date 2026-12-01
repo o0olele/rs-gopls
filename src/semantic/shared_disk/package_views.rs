@@ -549,7 +549,7 @@ mod tests {
                 };
                 let live = LivePackageKey {
                     graph: 1,
-                    id: package.id.clone(),
+                    id: package.id().to_owned(),
                 };
                 let (entered, blocked) = bounded(1);
                 let (resume, released) = bounded(1);
@@ -1058,12 +1058,12 @@ impl SharedDiskCache {
         locator: Digest,
         directory: &Path,
         name: &str,
-        paths: &[PathBuf],
+        paths: crate::workspace::PackageFiles<'_>,
         memo: &QueryReadMemo,
         lookup: Option<PackageLookup<&str>>,
         builtin: Option<PathBuf>,
     ) -> Result<Option<Arc<PackageDeclIndex>>> {
-        if !self.stub_active() || paths.is_empty() {
+        if !self.stub_active() || paths.len() == 0 {
             return Ok(None);
         }
         let (epoch, flight, slot) = {
@@ -1093,7 +1093,7 @@ impl SharedDiskCache {
         let key = key.clone();
         let directory = directory.to_owned();
         let name = name.to_owned();
-        let paths = paths.to_owned();
+        let paths: Vec<_> = paths.map(Path::to_owned).collect();
         let cache = self.clone();
         if matches!(lookup, Some(PackageLookup::TypeLocation(_))) {
             memo.pending_type_locations.borrow_mut().insert(key.clone());

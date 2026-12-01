@@ -87,7 +87,7 @@ pub(super) fn analyze(
     });
     if syntax::has_reliable_declarations(document.root_node(), cancelled)?
         && let Some(package) = view.package
-        && super::completion::render::package_name(document.indexed()) == Some(&package.name)
+        && super::completion::render::package_name(document.indexed()) == Some(package.name())
     {
         let source = document.indexed();
         let mut analysis = Analysis {

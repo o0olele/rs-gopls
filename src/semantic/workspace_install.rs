@@ -39,8 +39,8 @@ struct CacheObservation {
 
 impl CacheObservation {
     fn names_current(&self, names: &FileNames) -> bool {
-        self.names == Some((names.stamp, names.fingerprint))
-            && self.current_stamp == Some(names.stamp)
+        self.names == Some((names.stamp(), names.fingerprint()))
+            && self.current_stamp == Some(names.stamp())
     }
 
     fn text_current(&self, text: &CachedNavigationText) -> bool {
@@ -175,7 +175,8 @@ impl Engine {
     pub(crate) fn workspace_cache_snapshot(&self, load: WorkspaceLoad) -> WorkspaceCacheSnapshot {
         let mut files = HashMap::<_, CacheObservation>::new();
         for (path, names) in &self.state.completion_names {
-            files.entry(path.clone()).or_default().names = Some((names.stamp, names.fingerprint));
+            files.entry(path.to_path_buf()).or_default().names =
+                Some((names.stamp(), names.fingerprint()));
         }
         for (path, text) in &self.state.navigation_texts {
             files.entry(path.clone()).or_default().text = Some((text.stamp, text.text.clone()));
@@ -292,7 +293,7 @@ impl Engine {
             if let Some(current) = observed(path).filter(|entry| entry.names_current(names)) {
                 return current.selected;
             }
-            self.state.disk_index.remove(path);
+            self.state.disk_index.remove(path.as_ref());
             self.completion_imports.source_changed(path);
             false
         });
@@ -376,7 +377,7 @@ mod tests {
         engine
             .state
             .completion_names
-            .insert(key.clone(), FileNames::new(text.stamp.unwrap(), &text.text));
+            .insert(Arc::from(key.as_path()), FileNames::new(text.stamp.unwrap(), &text.text));
         engine.state.disk_index.insert(key.clone(), index);
         engine.state.navigation_texts.insert(key, text.downgrade());
         declarations
@@ -467,9 +468,9 @@ mod tests {
             .navigation_packages()
             .map(|package| {
                 (
-                    package.id.clone(),
-                    package.name.clone(),
-                    package.files.clone(),
+                    package.id().to_owned(),
+                    package.name().to_owned(),
+                    workspace.package_files(package).map(Path::to_owned).collect::<Vec<_>>(),
                     package.load_error,
                 )
             })
@@ -689,14 +690,14 @@ mod tests {
         assert!(engine.install_loaded_workspace(load, loaded));
 
         let stable = path_key(&stable);
-        assert!(engine.state.completion_names.contains_key(&stable));
+        assert!(engine.state.completion_names.contains_key(stable.as_path()));
         assert!(engine.state.navigation_texts.contains_key(&stable));
         assert!(engine.state.disk_index.contains_key(&stable));
         for path in [&edit, &watch, &new, &stale, &replace] {
             let key = path_key(path);
             // Recomputed names are equivalent when both their stamp and fingerprint match.
             assert_eq!(
-                engine.state.completion_names.contains_key(&key),
+                engine.state.completion_names.contains_key(key.as_path()),
                 path == &replace
             );
             assert!(!engine.state.navigation_texts.contains_key(&key));

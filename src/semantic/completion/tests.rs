@@ -1701,7 +1701,7 @@ fn closed_workspace_and_vendor_name_indexes_follow_overlay_disk_and_graph_change
         &["Étage"],
     );
     for key in [&local_key, &vendor_key] {
-        assert!(engine.state.completion_names.contains_key(key));
+        assert!(engine.state.completion_names.contains_key(key.as_path()));
         assert!(!engine.state.disk_index.contains_key(key));
     }
 
@@ -1720,7 +1720,12 @@ fn closed_workspace_and_vendor_name_indexes_follow_overlay_disk_and_graph_change
     assert!(!engine.state.disk_index.contains_key(&vendor_key));
     std::fs::write(&vendor, "package v\ntype (ÉtageDisk int)\n").unwrap();
     engine.close(&vendor);
-    assert!(!engine.state.completion_names.contains_key(&vendor_key));
+    assert!(
+        !engine
+            .state
+            .completion_names
+            .contains_key(vendor_key.as_path())
+    );
     assert_labels(
         &items(&mut engine, &caller, position, &caps),
         &["ÉtageDisk"],
@@ -1729,7 +1734,12 @@ fn closed_workspace_and_vendor_name_indexes_follow_overlay_disk_and_graph_change
 
     std::fs::write(&local, "package lib\nvar (lower, ÉtageSaved = 1, 2)\n").unwrap();
     engine.file_changed(&local, lsp_types::FileChangeType::CHANGED);
-    assert!(!engine.state.completion_names.contains_key(&local_key));
+    assert!(
+        !engine
+            .state
+            .completion_names
+            .contains_key(local_key.as_path())
+    );
     install(&mut engine, listing(&project, &packages, false), false);
     assert_labels(
         &items(&mut engine, &caller, position, &caps),
@@ -1739,7 +1749,12 @@ fn closed_workspace_and_vendor_name_indexes_follow_overlay_disk_and_graph_change
 
     engine.file_changed(&vendor, lsp_types::FileChangeType::DELETED);
     install(&mut engine, listing(&project, &packages[..2], false), false);
-    assert!(!engine.state.completion_names.contains_key(&vendor_key));
+    assert!(
+        !engine
+            .state
+            .completion_names
+            .contains_key(vendor_key.as_path())
+    );
     assert_labels(
         &items(&mut engine, &caller, position, &caps),
         &["ÉtageSaved"],

@@ -436,7 +436,7 @@ pub(super) fn stage1_summaries(
         return Ok(None);
     };
     let current = document.indexed();
-    if package_name(current) != Some(&package.name)
+    if package_name(current) != Some(package.name())
         || !syntax::has_reliable_package_scope(document.root_node(), cancelled)?
     {
         return Ok(None);
@@ -444,12 +444,12 @@ pub(super) fn stage1_summaries(
     let current_key = path_key(document.path());
     let drafts = draft_files(view.graph, snapshot.docs(), snapshot.new_documents());
     let mut summaries = vec![current.editor_names.clone()];
-    for path in package.files.iter().chain(
+    for path in view.graph.package_files(package).chain(
         drafts
             .get(&package.directory_and_name())
             .into_iter()
             .flatten()
-            .copied(),
+            .map(|path| path.as_path()),
     ) {
         checkpoint(cancelled)?;
         let key = path_key(path);
@@ -457,7 +457,7 @@ pub(super) fn stage1_summaries(
             continue;
         }
         let names = if let Some(sibling) = snapshot.docs().get(&key) {
-            if package_name(sibling) != Some(&package.name)
+            if package_name(sibling) != Some(package.name())
                 || !syntax::has_reliable_package_scope(sibling.tree.root_node(), cancelled)?
             {
                 return Ok(None);
@@ -465,7 +465,7 @@ pub(super) fn stage1_summaries(
             sibling.editor_names.clone()
         } else {
             let Some(names) =
-                snapshot.diagnostic_cached_package_names(view.graph, &key, &package.name)
+                snapshot.diagnostic_cached_package_names(view.graph, &key, package.name())
             else {
                 return Ok(None);
             };
@@ -890,7 +890,7 @@ fn package_declarations_linear(
             sibling = declarations;
             &sibling.outline
         };
-        if file_outline.package.as_deref() != Some(analysis.package.name.as_str()) {
+        if file_outline.package.as_deref() != Some(analysis.package.name()) {
             analysis.locals.incomplete_package = true;
             continue;
         }

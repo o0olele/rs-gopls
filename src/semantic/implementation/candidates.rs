@@ -1,5 +1,5 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::thread;
 use std::time::Instant;
 
@@ -10,15 +10,17 @@ use crate::semantic::index::CachedNavigationText;
 use super::super::completion::prefilter::Stamp;
 use super::super::*;
 use super::{
-    interface_probe::{Arity, InterfaceSpellings, interface_spellings},
+    interface_probe::{Arity, InterfaceSpellings},
     method_sets::MethodShape,
     stats::IndexStats,
 };
 
 mod probe;
+mod storage;
 #[cfg(test)]
 use probe::PROBE_BATCH_FILES;
 use probe::{PendingProbe, ProbeBatch, ProbeJob};
+use storage::{BuildError, DensePostings, IndexWidth};
 
 #[cfg(test)]
 mod tests;
@@ -47,38 +49,20 @@ pub(super) enum PackageProbeKey {
     },
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct TypeKey {
-    package: usize,
-    name: String,
-}
-
-impl TypeKey {
-    fn new(package: usize, name: &str) -> Self {
-        Self {
-            package,
-            name: name.to_owned(),
-        }
-    }
-}
-
-type Postings = HashMap<String, HashMap<Option<Arity>, HashSet<TypeKey>>>;
 type FileSpellings = HashMap<PathBuf, Option<Arc<InterfaceSpellings>>>;
 type PackageSummaries = HashMap<String, Arc<PackageSpellings>>;
 
-#[derive(Default)]
+static NEXT_POSTINGS_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 pub(in crate::semantic) struct TypePostings {
     pub(super) disk_proofs: Arc<HashMap<PathBuf, CachedNavigationText>>,
-    package_ids: Vec<String>,
-    package_numbers: HashMap<String, usize>,
-    receivers: Postings,
-    interfaces: Postings,
-    declarations: HashMap<TypeKey, Vec<PathBuf>>,
-    derived: HashMap<TypeKey, HashSet<TypeKey>>,
-    implicit_error: HashSet<TypeKey>,
-    unknown_types: HashSet<TypeKey>,
-    uncertain: HashSet<usize>,
-    local_types: HashSet<PathBuf>,
+    generation: u64,
+    index: PostingsIndex,
+}
+
+enum PostingsIndex {
+    Compact(DensePostings<u32>),
+    Wide(DensePostings<usize>),
 }
 
 #[derive(Default)]
@@ -124,7 +108,11 @@ impl InterfaceSources {
         self.invalidate_with(key, None);
     }
 
-    pub(in crate::semantic) fn invalidate_after_edit(&mut self, key: &Path, cache: &SharedDiskCache) {
+    pub(in crate::semantic) fn invalidate_after_edit(
+        &mut self,
+        key: &Path,
+        cache: &SharedDiskCache,
+    ) {
         self.invalidate_with(key, Some(cache));
     }
 
@@ -136,15 +124,24 @@ impl InterfaceSources {
         if owners.is_some() {
             self.build = None;
             self.probe = None;
-            if let Some(mut retired) = self.postings.take()
-                && let Some(cache) = reclaimer
-                && let Some(postings) = Arc::get_mut(&mut retired)
-            {
-                // The current proof map can stay uniquely owned through the edit.
-                if Arc::ptr_eq(&postings.disk_proofs, &self.disk_proofs) {
-                    postings.disk_proofs = Arc::default();
+            if let Some(mut retired) = self.postings.take() {
+                let readers = Arc::strong_count(&retired) - 1;
+                let background = reclaimer.is_some() && readers == 0;
+                telemetry::event!("postings_generation", {
+                    "phase": "invalidated", "generation": retired.generation(),
+                    "readers": readers, "background": background,
+                });
+                if let Some(cache) = reclaimer
+                    && background
+                {
+                    // The current proof map can stay uniquely owned through the edit.
+                    if let Some(postings) = Arc::get_mut(&mut retired)
+                        && Arc::ptr_eq(&postings.disk_proofs, &self.disk_proofs)
+                    {
+                        postings.disk_proofs = Arc::default();
+                    }
+                    cache.retire_implementation_postings(retired);
                 }
-                cache.retire_implementation_postings(retired);
             }
             self.idle_failure = None;
         }
@@ -178,28 +175,35 @@ impl InterfaceSources {
         self.directories.clear();
         self.pending.clear();
         self.partial = None;
-        self.postings = None;
+        if let Some(retired) = self.postings.take() {
+            telemetry::event!("postings_generation", {
+                "phase": "workspace_replaced", "generation": retired.generation(),
+                "readers": Arc::strong_count(&retired) - 1,
+            });
+        }
         self.stats = IndexStats::new();
         Arc::make_mut(&mut self.packages).retain(|id, summary| {
             workspace.package(id).is_some_and(|package| {
-                package.files.as_slice() == summary.files.as_ref()
+                workspace
+                    .package_files(package)
+                    .eq(summary.files.iter().map(PathBuf::as_path))
                     && package.load_error == summary.load_error
             })
         });
         for package in workspace.navigation_packages() {
-            if !self.packages.contains_key(&package.id) {
-                self.pending.push_back(package.id.clone());
+            if !self.packages.contains_key(package.id()) {
+                self.pending.push_back(package.id().to_owned());
             }
-            for file in &package.files {
+            for &file in package.file_ids() {
                 self.owners
-                    .entry(path_key(file))
+                    .entry(workspace.file_key_arc(file).to_path_buf())
                     .or_default()
-                    .push(package.id.clone());
+                    .push(package.id().to_owned());
             }
             self.directories
                 .entry(path_key(package.directory_and_name().0))
                 .or_default()
-                .push(package.id.clone());
+                .push(package.id().to_owned());
         }
         Arc::make_mut(&mut self.files).retain(|key, _| self.owners.contains_key(key));
         Arc::make_mut(&mut self.disk_proofs).retain(|key, _| self.owners.contains_key(key));
@@ -274,56 +278,33 @@ impl InterfaceSources {
             };
             let package = resolver.workspace.package(id).expect("active package");
             let summary = self.partial.get_or_insert_with(|| PackageSpellings {
-                files: Arc::from(resolver.indexes.files(package).as_ref()),
+                files: resolver
+                    .indexes
+                    .files(package)
+                    .iter()
+                    .map(Path::to_owned)
+                    .collect(),
                 next: 0,
                 load_error: package.load_error,
             });
             if let Some(file) = summary.files.get(summary.next) {
-                summary.next += 1;
                 let key = path_key(file);
-                let overlay = resolver.indexes.documents.get(&key);
                 #[cfg(test)]
-                if overlay.is_none() {
+                if !resolver.indexes.documents.contains_key(&key) {
                     self.file_probes += 1;
                 }
-                if !self.files.contains_key(&key) {
+                let probed = if !self.files.contains_key(&key) {
                     #[cfg(test)]
                     {
                         self.sync_file_probes += 1;
                     }
-                    let spellings = match overlay {
-                        Some(document) => InterfaceSpellings::for_overlay(document),
-                        None => {
-                            let disk = resolver
-                                .indexes
-                                .disk_index
-                                .get(&key)
-                                .map(|index| index.fingerprint);
-                            let input = resolver.indexes.navigation_text(file, &key);
-                            let spellings = input.as_ref().ok().and_then(|(text, read)| {
-                                if *read {
-                                    self.stats.read(text.len());
-                                }
-                                if disk.is_some_and(|fingerprint| {
-                                    fingerprint != text_fingerprint(text)
-                                }) {
-                                    return None;
-                                }
-                                interface_spellings(text)
-                            });
-                            if !resolver.indexes.has_overlay(&key) {
-                                let proof = resolver.indexes.navigation_texts.get(&key);
-                                let stamp = proof.and_then(|text| text.stamp);
-                                if let Some(proof) = proof.filter(|_| input.is_ok()) {
-                                    Arc::make_mut(&mut self.disk_proofs)
-                                        .insert(key.clone(), proof.clone());
-                                }
-                                self.disk_stamps.insert(key.clone(), stamp);
-                            }
-                            spellings
-                        }
-                    };
-                    Arc::make_mut(&mut self.files).insert(key, spellings.map(Arc::new));
+                    Some(probe::scan_file(file, key, package, resolver)?)
+                } else {
+                    None
+                };
+                summary.next += 1;
+                if let Some(probed) = probed {
+                    self.install_probed_file(probed);
                 }
             } else {
                 let id = self.pending.pop_front().expect("completed package probe");
@@ -407,6 +388,12 @@ impl InterfaceSources {
         }
         let measurement = result.map(|mut result| {
             result.index.disk_proofs = self.disk_proofs.clone();
+            if telemetry::verbose() {
+                result.index.report_layout(workspace.includes_tests());
+                telemetry::event!("postings_generation", {
+                    "phase": "published", "generation": result.index.generation(),
+                });
+            }
             self.postings = Some(Arc::new(result.index));
             self.build = None;
             (result.duration, result.finished)
@@ -434,6 +421,23 @@ impl InterfaceSources {
         local_only: bool,
     ) -> Option<HashSet<PathBuf>> {
         let postings = self.postings.as_ref()?;
+        Some(match &postings.index {
+            PostingsIndex::Compact(index) => {
+                self.collect_embedding_files(index, file, name, local_only)
+            }
+            PostingsIndex::Wide(index) => {
+                self.collect_embedding_files(index, file, name, local_only)
+            }
+        })
+    }
+
+    fn collect_embedding_files<W: IndexWidth>(
+        &self,
+        postings: &DensePostings<W>,
+        file: &Path,
+        name: &str,
+        local_only: bool,
+    ) -> HashSet<PathBuf> {
         let types = if local_only {
             HashSet::new()
         } else {
@@ -441,31 +445,25 @@ impl InterfaceSources {
                 let directory = path_key(file.parent()?);
                 self.directories.get(&directory)
             });
-            let seeds = ids.into_iter().flatten().filter_map(|id| {
-                postings
-                    .package_numbers
-                    .get(id)
-                    .map(|&package| TypeKey::new(package, name))
-            });
+            let seeds = ids
+                .into_iter()
+                .flatten()
+                .filter_map(|id| postings.type_id(id, name));
             postings.inherited(seeds.chain(postings.unknown_seeds()))
         };
-        Some(
-            types
-                .iter()
-                .filter_map(|ty| postings.declarations.get(ty))
-                .flatten()
-                .cloned()
-                .chain(
-                    postings
-                        .uncertain
-                        .iter()
-                        .filter_map(|&number| self.packages.get(postings.package_id(number)))
-                        .flat_map(|p| p.files.iter().cloned()),
-                )
-                .chain(postings.local_types.iter().cloned())
-                .map(|file| path_key(&file))
-                .collect(),
-        )
+        types
+            .into_iter()
+            .flat_map(|ty| postings.files(ty))
+            .chain(
+                postings
+                    .uncertain
+                    .iter()
+                    .filter_map(|&number| self.packages.get(postings.package_id(number)))
+                    .flat_map(|p| p.files.iter().map(PathBuf::as_path)),
+            )
+            .chain(postings.local_types())
+            .map(path_key)
+            .collect()
     }
 }
 
@@ -680,225 +678,49 @@ impl TypePostings {
         files: &FileSpellings,
         cancelled: &AtomicBool,
     ) -> Option<Self> {
-        let package_ids: Vec<_> = workspace
-            .navigation_packages()
-            .map(|package| package.id.clone())
-            .collect();
-        let package_numbers = package_ids
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(number, id)| (id, number))
-            .collect();
-        let mut index = Self {
-            package_ids,
-            package_numbers,
-            ..Self::default()
+        let index = match DensePostings::build(workspace, packages, files, cancelled) {
+            Ok(index) => PostingsIndex::Compact(index),
+            Err(BuildError::Width) => PostingsIndex::Wide(
+                DensePostings::build(workspace, packages, files, cancelled).ok()?,
+            ),
+            Err(BuildError::Cancelled) => return None,
         };
-        for (id, summary) in packages {
-            if cancelled.load(Relaxed) {
-                return None;
-            }
-            let package = workspace.package(id).expect("active package");
-            let number = index.package_numbers[id];
-            if summary.load_error {
-                index.uncertain.insert(number);
-            }
-            for file in summary.files.iter() {
-                if cancelled.load(Relaxed) {
-                    return None;
-                }
-                let key = path_key(file);
-                let Some(source) = files.get(&key).and_then(Option::as_deref) else {
-                    index.uncertain.insert(number);
-                    continue;
-                };
-                index.add_file(workspace, package, number, file, source, cancelled)?;
-            }
-        }
-        Some(index)
-    }
-
-    fn package_id(&self, number: usize) -> &str {
-        &self.package_ids[number]
-    }
-
-    fn add_file(
-        &mut self,
-        workspace: &Workspace,
-        package: &Package,
-        number: usize,
-        file: &Path,
-        source: &InterfaceSpellings,
-        cancelled: &AtomicBool,
-    ) -> Option<()> {
-        if source.has_local_types {
-            self.local_types.insert(file.to_owned());
-        }
-        for (methods, postings) in [
-            (&source.receiver_methods, &mut self.receivers),
-            (&source.interface_methods, &mut self.interfaces),
-        ] {
-            for method in methods {
-                if cancelled.load(Relaxed) {
-                    return None;
-                }
-                postings
-                    .entry(method.name.clone())
-                    .or_default()
-                    .entry(method.arity)
-                    .or_default()
-                    .insert(TypeKey::new(number, &method.receiver));
-            }
-        }
-        for name in &source.type_names {
-            if cancelled.load(Relaxed) {
-                return None;
-            }
-            self.declarations
-                .entry(TypeKey::new(number, name))
-                .or_default()
-                .push(file.to_owned());
-        }
-        for name in &source.uncertain_types {
-            if cancelled.load(Relaxed) {
-                return None;
-            }
-            self.unknown_types.insert(TypeKey::new(number, name));
-        }
-        if source.type_references.is_empty() {
-            return Some(());
-        }
-
-        // Resolve qualifiers using the package's import map so each edge uses the
-        // same build group and test view as full method-set resolution.
-        let mut qualified: HashMap<&str, Vec<usize>> = HashMap::new();
-        if source
-            .type_references
-            .iter()
-            .any(|reference| reference.qualifier.is_some())
-        {
-            for path in &source.default_imports {
-                if cancelled.load(Relaxed) {
-                    return None;
-                }
-                if let Some(target) = workspace.resolve_import(package, path) {
-                    qualified
-                        .entry(&target.name)
-                        .or_default()
-                        .push(self.package_numbers[&target.id]);
-                }
-            }
-            for (name, path) in &source.alias_imports {
-                if cancelled.load(Relaxed) {
-                    return None;
-                }
-                if let Some(target) = workspace.resolve_import(package, path) {
-                    qualified
-                        .entry(name)
-                        .or_default()
-                        .push(self.package_numbers[&target.id]);
-                }
-            }
-        }
-        let dots: Vec<_> = source
-            .dot_imports
-            .iter()
-            .filter_map(|path| workspace.resolve_import(package, path))
-            .map(|target| self.package_numbers[&target.id])
-            .collect();
-        for reference in &source.type_references {
-            if cancelled.load(Relaxed) {
-                return None;
-            }
-            let owner = TypeKey::new(number, &reference.owner);
-            if let Some(qualifier) = &reference.qualifier {
-                if let Some(targets) = qualified.get(qualifier.as_str()) {
-                    for &target in targets {
-                        self.add_reference(target, &reference.target, &owner, reference.alias);
-                    }
-                } else {
-                    // Incomplete imports or source recovery can resolve differently
-                    // in the semantic layer. Keep the declaring type and its users.
-                    self.unknown_types.insert(owner);
-                }
-            } else {
-                if reference.target == "error" {
-                    self.implicit_error.insert(owner.clone());
-                }
-                for target in std::iter::once(number).chain(dots.iter().copied()) {
-                    self.add_reference(target, &reference.target, &owner, reference.alias);
-                }
-            }
-        }
-        Some(())
-    }
-
-    fn add_reference(&mut self, package: usize, name: &str, owner: &TypeKey, alias: bool) {
-        let target = TypeKey::new(package, name);
-        if alias {
-            self.derived
-                .entry(owner.clone())
-                .or_default()
-                .insert(target.clone());
-        }
-        self.derived
-            .entry(target)
-            .or_default()
-            .insert(owner.clone());
-    }
-
-    fn inherited(&self, seeds: impl IntoIterator<Item = TypeKey>) -> HashSet<TypeKey> {
-        let mut pending: Vec<_> = seeds.into_iter().collect();
-        let mut types = HashSet::new();
-        while let Some(ty) = pending.pop() {
-            if types.insert(ty.clone()) {
-                pending.extend(self.derived.get(&ty).into_iter().flatten().cloned());
-            }
-        }
-        types
-    }
-
-    fn unknown_seeds(&self) -> impl Iterator<Item = TypeKey> + '_ {
-        // An unreadable file or incomplete package can supply any named type.
-        // Follow every reference to such a package, including references to names
-        // missing from its own declaration summary.
-        self.derived
-            .keys()
-            .filter(|ty| self.uncertain.contains(&ty.package))
-            .chain(&self.unknown_types)
-            .cloned()
-    }
-
-    fn matching<'a>(
-        postings: &'a Postings,
-        name: &str,
-        arity: Option<Arity>,
-    ) -> impl Iterator<Item = &'a TypeKey> {
-        postings.get(name).into_iter().flat_map(move |shapes| {
-            shapes
-                .iter()
-                .filter(move |(candidate, _)| {
-                    arity.is_none() || candidate.is_none() || **candidate == arity
-                })
-                .flat_map(|(_, types)| types)
+        Some(Self {
+            disk_proofs: Arc::default(),
+            generation: 0,
+            index,
         })
     }
 
-    fn shape_matches(&self, shape: &MethodShape) -> impl Iterator<Item = &TypeKey> {
-        let arity = Some((shape.parameters, shape.results, shape.variadic));
-        Self::matching(&self.receivers, &shape.name, arity)
-            .chain(self.interface_shape_matches(shape))
+    pub(in crate::semantic) fn generation(&self) -> u64 {
+        self.generation
     }
 
-    fn interface_shape_matches(&self, shape: &MethodShape) -> impl Iterator<Item = &TypeKey> {
-        let arity = Some((shape.parameters, shape.results, shape.variadic));
-        Self::matching(&self.interfaces, &shape.name, arity).chain(
-            (shape.name == "Error" && arity == Some((0, 1, false)))
-                .then_some(&self.implicit_error)
-                .into_iter()
-                .flatten(),
-        )
+    fn report_layout(&mut self, include_tests: bool) {
+        self.generation = NEXT_POSTINGS_GENERATION.fetch_add(1, Relaxed);
+        let owner_bytes = size_of::<Self>() + 2 * size_of::<usize>();
+        match &self.index {
+            PostingsIndex::Compact(index) => {
+                index.report_layout(self.generation, include_tests, owner_bytes)
+            }
+            PostingsIndex::Wide(index) => {
+                index.report_layout(self.generation, include_tests, owner_bytes)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn has_receiver_method(&self, name: &str) -> bool {
+        match &self.index {
+            PostingsIndex::Compact(index) => index
+                .matching(&index.receivers, name, None)
+                .next()
+                .is_some(),
+            PostingsIndex::Wide(index) => index
+                .matching(&index.receivers, name, None)
+                .next()
+                .is_some(),
+        }
     }
 }
 
@@ -929,6 +751,18 @@ impl CandidatePackages {
         index: &TypePostings,
         groups: &[usize],
     ) {
+        match &index.index {
+            PostingsIndex::Compact(index) => self.collect_index(workspace, index, groups),
+            PostingsIndex::Wide(index) => self.collect_index(workspace, index, groups),
+        }
+    }
+
+    fn collect_index<W: IndexWidth>(
+        &mut self,
+        workspace: &Workspace,
+        index: &DensePostings<W>,
+        groups: &[usize],
+    ) {
         let in_group = |number| {
             workspace
                 .package(index.package_id(number))
@@ -957,30 +791,34 @@ impl CandidatePackages {
         match &self.key {
             PackageProbeKey::Implementations(shapes) => {
                 // Select the rarest required shape among this group's packages.
-                if let Some(anchor) = shapes.iter().min_by_key(|shape| {
-                    index
-                        .shape_matches(shape)
-                        .filter(|ty| in_group(ty.package))
-                        .map(|ty| ty.package)
-                        .collect::<HashSet<_>>()
-                        .len()
-                }) {
-                    seeds.extend(index.shape_matches(anchor).cloned());
+                let anchor = match shapes.as_slice() {
+                    [shape] => Some(shape),
+                    _ => shapes.iter().min_by_key(|shape| {
+                        let mut seen = HashSet::new();
+                        index
+                            .shape_matches(shape)
+                            .map(|ty| index.type_package(ty))
+                            .filter(|&package| seen.insert(package) && in_group(package))
+                            .count()
+                    }),
+                };
+                if let Some(anchor) = anchor {
+                    seeds.extend(index.shape_matches(anchor));
                 }
             }
             PackageProbeKey::Interface(shapes) => {
                 for shape in shapes {
-                    seeds.extend(index.interface_shape_matches(shape).cloned());
+                    seeds.extend(index.interface_shape_matches(shape));
                 }
             }
             PackageProbeKey::InterfaceMethod(name) => {
-                seeds.extend(TypePostings::matching(&index.interfaces, name, None).cloned());
+                seeds.extend(index.matching(&index.interfaces, name, None));
                 if name == "Error" {
-                    seeds.extend(index.implicit_error.iter().cloned());
+                    seeds.extend(index.implicit_error.iter().copied());
                 }
             }
             PackageProbeKey::InterfaceContract { shape, .. } => {
-                seeds.extend(index.interface_shape_matches(shape).cloned());
+                seeds.extend(index.interface_shape_matches(shape));
             }
         }
         seeds.extend(index.unknown_seeds());
@@ -988,16 +826,23 @@ impl CandidatePackages {
             self.key,
             PackageProbeKey::Implementations(_) | PackageProbeKey::InterfaceContract { .. }
         );
-        for ty in index.inherited(seeds.into_iter().filter(|ty| in_group(ty.package))) {
-            if !in_scope(ty.package) {
+        for ty in index.inherited(
+            seeds
+                .into_iter()
+                .filter(|&ty| in_group(index.type_package(ty))),
+        ) {
+            let package = index.type_package(ty);
+            if !in_scope(package) {
                 continue;
             }
-            let id = index.package_id(ty.package);
+            let id = index.package_id(package);
             if filter_types {
-                if let Some(files) = index.declarations.get(&ty) {
+                let mut files = index.files(ty);
+                if let Some(first) = files.next() {
                     let types = self.types.entry(id.to_owned()).or_default();
-                    types.names.insert(ty.name);
-                    types.files.extend(files.iter().cloned());
+                    types.names.insert(index.type_name(ty).to_owned());
+                    types.files.insert(first.to_owned());
+                    types.files.extend(files.map(Path::to_owned));
                 }
             } else {
                 self.eligible.insert(id.to_owned());

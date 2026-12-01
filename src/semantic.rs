@@ -90,7 +90,7 @@ impl GraphChanges {
     fn affects(&self, package: &Package) -> bool {
         match self {
             Self::Clean => false,
-            Self::Packages(packages) => packages.contains(&package.id),
+            Self::Packages(packages) => packages.contains(package.id()),
             Self::Global => true,
         }
     }
@@ -159,7 +159,7 @@ struct EngineState {
     shared_disk: Arc<SharedDiskCache>,
     hover_docs: RefCell<hover::HoverDocCache>,
     navigation_texts: HashMap<PathBuf, CachedNavigationText>,
-    completion_names: HashMap<PathBuf, FileNames>,
+    completion_names: HashMap<Arc<Path>, FileNames>,
     completion_weights: HashMap<completion::InferredMemo, i32>,
     diagnostic_file_changes: Arc<HashMap<PathBuf, DiagnosticFileObservation>>,
     pending_package_watches: HashSet<PathBuf>,
@@ -495,7 +495,7 @@ impl Engine {
         }
         if self.state.navigation_texts.contains_key(&key)
             || self.state.disk_index.contains_key(&key)
-            || self.state.completion_names.contains_key(&key)
+            || self.state.completion_names.contains_key(key.as_path())
         {
             let text = fs::read_to_string(path).ok();
             if self
@@ -519,10 +519,10 @@ impl Engine {
             if self
                 .state
                 .completion_names
-                .get(&key)
-                .is_some_and(|names| Some(names.fingerprint) != fingerprint)
+                .get(key.as_path())
+                .is_some_and(|names| Some(names.fingerprint()) != fingerprint)
             {
-                self.state.completion_names.remove(&key);
+                self.state.completion_names.remove(key.as_path());
                 self.completion_imports.source_changed(&key);
             }
         }
@@ -633,7 +633,7 @@ impl Engine {
                 && self.state.workspace.as_ref().is_some_and(|graph| {
                     graph.affected_packages(path).is_some_and(|affected| {
                         graph.navigation_packages().any(|package| {
-                            affected.contains(&package.id)
+                            affected.contains(package.id())
                                 && self.state.pending_documents.keys().any(|pending| {
                                     pending.parent() == Some(package.directory_and_name().0)
                                 })
@@ -922,7 +922,7 @@ impl Engine {
                 .map(Into::into),
             old_observation.map_or(1, |change| change.epoch + 1),
         );
-        self.state.completion_names.remove(&key);
+        self.state.completion_names.remove(key.as_path());
         self.state.navigation_texts.remove(&key);
         self.completion_imports.source_changed(&key);
         self.workspace_symbol_index.disk_changed(&key, is_open);
@@ -1231,7 +1231,7 @@ impl EngineState {
             }
             let (graph, package) = workspace.zip(package)?;
             let affected = graph.affected_packages(pending)?;
-            let depends = affected.contains(&package.id)
+            let depends = affected.contains(package.id())
                 || source.is_some_and(|source| {
                     source.diagnostic_imports.iter().any(|import| {
                         import
@@ -1239,7 +1239,7 @@ impl EngineState {
                             .as_deref()
                             .or(import.decoded_path.as_deref())
                             .and_then(|path| graph.resolve_import(package, path))
-                            .is_some_and(|dependency| affected.contains(&dependency.id))
+                            .is_some_and(|dependency| affected.contains(dependency.id()))
                     })
                 });
             depends.then(|| open.ready.pending())

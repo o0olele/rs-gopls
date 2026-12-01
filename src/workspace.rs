@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{OnceLock, atomic::AtomicBool};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -12,10 +14,16 @@ use serde::Deserialize;
 use crate::go_environment::GoEnvironment;
 use crate::workspace_roots::{folder_groups, use_module_auto};
 
+mod capacity;
+mod graph;
 mod inputs;
 mod load_trace;
 mod process;
 mod stub_context;
+use capacity::RetainedGraphCapacity;
+pub(crate) use capacity::{StorageCapacity, trace_storage_capacity};
+use graph::{Directories, FileBuilder, Files, NameId, Names, PackageId};
+pub(crate) use graph::{FileId, PackageFiles};
 use inputs::PackageInputs;
 pub(crate) use load_trace::{CommandTrace, LoadTrace};
 pub(crate) use process::{CancelToken, check_load_cancelled, command_output};
@@ -57,19 +65,21 @@ pub(crate) struct PackageLoadError {
 }
 
 pub struct Package {
-    pub id: String,
-    raw_import_path: String,
-    raw_for_test: String,
-    pub name: String,
-    pub files: Vec<PathBuf>,
+    number: PackageId,
+    id: Arc<str>,
+    raw_import_path: Arc<str>,
+    raw_for_test: Option<Arc<str>>,
+    import_path: Arc<str>,
+    name: Arc<str>,
+    files: Box<[FileId]>,
     pub(crate) load_error: bool,
-    directory: PathBuf,
-    import_map: HashMap<String, Option<String>>,
-    for_test: String,
+    directory: Arc<Path>,
+    import_map: Box<[(NameId, Option<PackageId>)]>,
+    for_test: Option<Arc<str>>,
     external: bool,
     groups: Vec<usize>,
     standard: bool,
-    module_path: Option<String>,
+    module_path: Option<Arc<str>>,
     direct_dependency: bool,
 }
 
@@ -80,17 +90,19 @@ pub struct Workspace {
     module_paths: Vec<String>,
     package_errors: Vec<PackageLoadError>,
     group_scopes: Vec<GroupScope>,
-    group_imports: Vec<HashMap<String, String>>,
+    group_imports: Vec<Box<[(NameId, PackageId)]>>,
     stub_contexts: Vec<Option<stub_context::Context>>,
-    packages: BTreeMap<String, Package>,
-    file_packages: HashMap<PathBuf, String>,
-    importers: HashMap<String, Vec<String>>,
-    diagnostic_file_stamps: HashMap<PathBuf, DiagnosticFileStamp>,
+    packages: Vec<Package>,
+    package_order: Box<[PackageId]>,
+    names: Names,
+    files: Files,
+    importers: Vec<Box<[PackageId]>>,
     diagnostic_observed_at: Instant,
     load_started_at: SystemTime,
     includes_tests: bool,
     sdk_root: OnceLock<PathBuf>,
     builtin_source: OnceLock<Result<PathBuf, String>>,
+    retained_capacity: RetainedGraphCapacity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -215,6 +227,7 @@ impl Workspace {
         let mut roots = BTreeSet::new();
         let mut scopes = Vec::with_capacity(groups.len());
         let mut listing = PackageListing::default();
+        let mut listing_ms = 0.0;
         let mut stub_contexts = Vec::with_capacity(groups.len());
         for group in groups {
             check_load_cancelled(cancelled)?;
@@ -258,9 +271,13 @@ impl Workspace {
                 roots.extend(keys);
                 Ok(packages)
             });
+            let listing_started = crate::telemetry::now();
             match packages {
                 Ok(packages) => listing.add_group(folder, packages, cancelled)?,
                 Err(error) => listing.add_failed_group(error),
+            }
+            if let Some(started) = listing_started {
+                listing_ms += crate::telemetry::elapsed(started);
             }
             scope.roots.sort_unstable();
             scope.roots.dedup();
@@ -268,6 +285,10 @@ impl Workspace {
             stub_contexts.push(stub_context);
         }
         check_load_cancelled(cancelled)?;
+        if trace_storage_capacity() {
+            load_trace::graph_staging(&listing);
+        }
+        let graph_started = crate::telemetry::now();
         let mut workspace = Self::from_listing(
             roots.into_iter().collect(),
             scopes,
@@ -280,7 +301,8 @@ impl Workspace {
         workspace.rename_inputs = inputs;
         workspace.stub_contexts = stub_contexts;
         check_load_cancelled(cancelled)?;
-        load_trace::graph_built(&workspace);
+        let finish_ms = graph_started.map(crate::telemetry::elapsed);
+        load_trace::graph_built(&mut workspace, listing_ms, finish_ms);
         Ok(workspace)
     }
 
@@ -294,57 +316,74 @@ impl Workspace {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Self> {
         let PackageListing {
-            packages,
-            mut importers,
+            packages: staged,
+            importers,
             sdk_root,
             module_paths,
             mut errors,
             group_imports,
+            names,
+            files: FileBuilder { mut files, .. },
             ..
         } = listing;
         errors.sort_unstable();
         errors.dedup();
-        for importers in importers.values_mut() {
-            importers.sort_unstable();
-            importers.dedup();
-        }
-        let mut file_packages = HashMap::<PathBuf, String>::new();
+        let packages: Vec<_> = staged
+            .into_iter()
+            .map(|staged| staged.finish(&names))
+            .collect();
+        let mut package_order: Vec<_> = packages.iter().map(|package| package.number).collect();
+        package_order.sort_unstable_by_key(|number| packages[number.index()].id());
+        let mut importers = importers;
+        let importers = packages
+            .iter()
+            .map(|package| {
+                let mut edges = importers
+                    .remove(&names.ids[package.id()])
+                    .unwrap_or_default();
+                edges.sort_unstable_by_key(|number| packages[number.index()].id());
+                edges.dedup();
+                edges.into_boxed_slice()
+            })
+            .collect();
+        let group_imports = group_imports
+            .into_iter()
+            .map(|aliases| {
+                let mut edges: Vec<_> = aliases
+                    .into_iter()
+                    .filter_map(|(name, target)| Some((name, names.package(target)?)))
+                    .collect();
+                edges.sort_unstable_by_key(|&(name, _)| name);
+                edges.into_boxed_slice()
+            })
+            .collect();
         // Ordinary files belong to their normal package, even when the Go
         // command also reports an in-package test compilation of those files.
-        let ordinary = packages
-            .iter()
-            .filter(|(_, package)| package.for_test.is_empty());
-        let testing = packages
-            .iter()
-            .filter(|(_, package)| !package.for_test.is_empty());
-        for (id, package) in ordinary.chain(testing) {
+        let ordered = package_order.iter().map(|id| &packages[id.index()]);
+        let ordinary = ordered.clone().filter(|package| package.is_production());
+        let testing = ordered.filter(|package| !package.is_production());
+        for package in ordinary.chain(testing) {
             check_load_cancelled(cancelled)?;
-            for file in &package.files {
-                let key = path_key(file);
-                match file_packages.entry(key) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(id.clone());
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        let previous = &packages[slot.get()];
-                        if package.is_production() == previous.is_production()
-                            && package.groups != previous.groups
-                            && scoped_group(&group_scopes, slot.key(), None).is_some_and(|group| {
-                                package.groups.contains(&group) && !previous.groups.contains(&group)
-                            })
-                        {
-                            slot.insert(id.clone());
-                        }
-                    }
+            for &file in &package.files {
+                let key = &mut files.keys[files.paths[file.index()].key.index()];
+                if key.owner.is_none_or(|owner| {
+                    let previous = &packages[owner.index()];
+                    package.is_production() == previous.is_production()
+                        && package.groups != previous.groups
+                        && scoped_group(&group_scopes, &key.path, None).is_some_and(|group| {
+                            package.groups.contains(&group) && !previous.groups.contains(&group)
+                        })
+                }) {
+                    key.owner = Some(package.number);
                 }
             }
         }
         let diagnostic_observed_at = Instant::now();
-        let mut diagnostic_file_stamps = HashMap::with_capacity(file_packages.len());
-        for path in file_packages.keys() {
+        for id in files.by_key.values() {
             check_load_cancelled(cancelled)?;
-            if let Ok(metadata) = fs::metadata(path) {
-                diagnostic_file_stamps.insert(path.clone(), metadata.into());
+            let key = &mut files.keys[id.index()];
+            if key.owner.is_some() {
+                key.stamp = fs::metadata(&key.path).ok().map(Into::into);
             }
         }
         Ok(Self {
@@ -357,14 +396,16 @@ impl Workspace {
             group_imports,
             stub_contexts: Vec::new(),
             packages,
-            file_packages,
+            package_order: package_order.into_boxed_slice(),
+            names,
+            files,
             importers,
-            diagnostic_file_stamps,
             diagnostic_observed_at,
             load_started_at,
             includes_tests,
             sdk_root: sdk_root.map_or_else(OnceLock::new, OnceLock::from),
             builtin_source: OnceLock::new(),
+            retained_capacity: RetainedGraphCapacity::default(),
         })
     }
 
@@ -461,12 +502,12 @@ impl Workspace {
     ) -> Option<DiagnosticFileStamp> {
         match change {
             Some(change) if change.observed_at >= self.diagnostic_observed_at => change.stamp,
-            _ => self.diagnostic_file_stamps.get(key).copied(),
+            _ => self.files.key(key).and_then(|file| file.stamp),
         }
     }
 
     pub(crate) fn selection_baseline_stamp(&self, key: &Path) -> Option<DiagnosticFileStamp> {
-        let stamp = self.diagnostic_file_stamps.get(key).copied()?;
+        let stamp = self.files.key(key)?.stamp?;
         // Package discovery may have read a previous revision before the
         // post-listing metadata scan sampled this file.
         (stamp.modified? <= self.load_started_at).then_some(stamp)
@@ -518,28 +559,28 @@ impl Workspace {
                 }) else {
                     return false;
                 };
-                previous.group_imports[index].iter().all(|(import, id)| {
-                    previous.package(id).is_none_or(|old| {
-                        !old.is_production()
-                            || old.load_error
-                            || self
-                                .package_in_group_by_import(group, import)
-                                .is_some_and(|new| {
-                                    new.is_production()
-                                        && !new.load_error
-                                        && new.directory == old.directory
-                                        && new.files == old.files
-                                })
-                    })
+                previous.group_imports[index].iter().all(|&(import, id)| {
+                    let old = &previous.packages[id.index()];
+                    !old.is_production()
+                        || old.load_error
+                        || self
+                            .package_in_group_by_import(group, previous.names.value(import))
+                            .is_some_and(|new| {
+                                new.is_production()
+                                    && !new.load_error
+                                    && new.directory == old.directory
+                                    && self.package_files(new).eq(previous.package_files(old))
+                            })
                 })
             })
     }
 
     pub(crate) fn group_for_path(&self, path: &Path) -> Option<usize> {
-        let package = self.package_of_file(path);
+        let key = path_key(path);
+        let package = self.package_of_key(&key);
         scoped_group(
             &self.group_scopes,
-            &path_key(path),
+            &key,
             package.map(|package| package.groups.as_slice()),
         )
         .or_else(|| package.map(Package::group_id))
@@ -558,7 +599,27 @@ impl Workspace {
         group: usize,
         import_path: &str,
     ) -> Option<&Package> {
-        self.package(self.group_imports.get(group)?.get(import_path)?)
+        let name = self.names.ids.get(import_path)?;
+        let id = self.group_import_by_id(group, *name)?;
+        Some(&self.packages[id.index()])
+    }
+
+    fn group_import_by_id(&self, group: usize, name: NameId) -> Option<PackageId> {
+        let aliases = self.group_imports.get(group)?;
+        let pos = aliases
+            .binary_search_by_key(&name, |&(name, _)| name)
+            .ok()?;
+        Some(aliases[pos].1)
+    }
+
+    pub(crate) fn diagnostic_import_paths<'w>(
+        &'w self,
+        package: &'w Package,
+    ) -> impl Iterator<Item = &'w str> {
+        package
+            .import_map
+            .iter()
+            .map(|&(name, _)| self.names.value(name).as_ref())
     }
 
     pub(crate) fn builtin_source(&self, root: &Path) -> Result<&Path> {
@@ -626,35 +687,69 @@ impl Workspace {
     }
 
     pub(crate) fn selected_file_stamp(&self, key: &Path) -> Option<Option<DiagnosticFileStamp>> {
-        self.file_packages
-            .contains_key(key)
-            .then(|| self.diagnostic_file_stamps.get(key).copied())
+        let file = self.files.key(key)?;
+        file.owner.map(|_| file.stamp)
+    }
+
+    pub(crate) fn package_files<'w>(&'w self, package: &'w Package) -> PackageFiles<'w> {
+        PackageFiles::new(package.file_ids(), &self.files)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_id(&self, path: &Path) -> Option<FileId> {
+        self.file_id_at(&path_key(path), path)
+    }
+
+    pub(crate) fn file_id_at(&self, key: &Path, path: &Path) -> Option<FileId> {
+        self.files.original_id_at(key, path)
+    }
+
+    pub(crate) fn file_path(&self, id: FileId) -> &Path {
+        self.file_path_arc(id)
+    }
+
+    pub(crate) fn file_path_arc(&self, id: FileId) -> &Arc<Path> {
+        self.files.path(id)
+    }
+
+    pub(crate) fn file_key_arc(&self, id: FileId) -> &Arc<Path> {
+        &self.files.key_of_file(id).path
     }
 
     pub fn package_of_file(&self, path: &Path) -> Option<&Package> {
-        self.package(self.file_packages.get(&path_key(path))?)
+        self.package_of_key(&path_key(path))
+    }
+
+    fn package_of_key(&self, key: &Path) -> Option<&Package> {
+        let owner = self.files.key(key)?.owner?;
+        Some(&self.packages[owner.index()])
     }
 
     pub fn package(&self, import_path: &str) -> Option<&Package> {
-        self.packages.get(import_path)
+        let name = self.names.ids.get(import_path)?;
+        let id = self.names.package(*name)?;
+        Some(&self.packages[id.index()])
     }
 
     pub(crate) fn navigation_packages(&self) -> impl Iterator<Item = &Package> {
-        self.packages.values()
+        self.package_order
+            .iter()
+            .map(|id| &self.packages[id.index()])
     }
 
     pub fn resolve_import(&self, from: &Package, import_path: &str) -> Option<&Package> {
-        if let Some(target) = from.import_map.get(import_path) {
-            return self.package(target.as_deref()?);
+        let name = *self.names.ids.get(import_path)?;
+        if let Some(target) = from.import_target(name) {
+            return Some(&self.packages[target?.index()]);
         }
         // A shared package can resolve a new import when its groups agree on the target.
         let (first, others) = from.groups.split_first()?;
-        let id = self.group_imports[*first].get(import_path)?;
+        let id = self.group_import_by_id(*first, name)?;
         if others
             .iter()
-            .all(|&group| self.group_imports[group].get(import_path) == Some(id))
+            .all(|&group| self.group_import_by_id(group, name) == Some(id))
         {
-            return self.package(id);
+            return Some(&self.packages[id.index()]);
         }
         None
     }
@@ -668,10 +763,11 @@ impl Workspace {
         if !self.package_in_group(from, group) {
             return None;
         }
-        match from.import_map.get(import_path) {
-            Some(id) => self.package(id.as_deref()?),
-            None => self.package_in_group_by_import(group, import_path),
-        }
+        let name = *self.names.ids.get(import_path)?;
+        let id = from
+            .import_target(name)
+            .unwrap_or_else(|| self.group_import_by_id(group, name))?;
+        Some(&self.packages[id.index()])
     }
 
     pub(crate) fn matches_import_variant(
@@ -680,20 +776,21 @@ impl Workspace {
         import_path: &str,
         id: &str,
     ) -> bool {
-        from.groups
-            .iter()
-            .any(|&group| match self.group_imports[group].get(import_path) {
-                Some(selected) => selected == id,
+        let name = self.names.ids.get(import_path);
+        from.groups.iter().any(|&group| {
+            match name.and_then(|&name| self.group_import_by_id(group, name)) {
+                Some(selected) => self.packages[selected.index()].id() == id,
                 None => self
                     .package(id)
                     .is_some_and(|package| self.package_in_group(package, group)),
-            })
+            }
+        })
     }
 
     pub(crate) fn package_of_draft(&self, path: &Path, name: &str) -> Option<&Package> {
         let directory = path_key(path.parent()?);
-        let mut packages = self.packages.values().filter(|package| {
-            package.for_test.is_empty() && package.directory == directory && package.name == name
+        let mut packages = self.navigation_packages().filter(|package| {
+            package.is_production() && *package.directory == directory && package.name() == name
         });
         let package = packages.next()?;
         packages.next().is_none().then_some(package)
@@ -703,18 +800,19 @@ impl Workspace {
         &'w self,
         owner: &'w Package,
     ) -> impl Iterator<Item = &'w Package> {
-        let id = if owner.for_test.is_empty() {
-            &owner.id
-        } else {
-            &owner.for_test
-        };
-        self.packages.values().filter(move |package| {
-            package.directory == owner.directory && (&package.id == id || &package.for_test == id)
+        let id = owner.for_test.as_deref().unwrap_or(owner.id());
+        self.navigation_packages().filter(move |package| {
+            package.directory == owner.directory
+                && (package.id() == id || package.for_test.as_deref() == Some(id))
         })
     }
 
     pub(crate) fn is_project_package(&self, package: &Package) -> bool {
         self.contains_project_path(&package.directory)
+    }
+
+    pub(crate) fn is_project_source(&self, package: &Package, key: &Path) -> bool {
+        !package.external && self.contains_project_path(key)
     }
 
     pub(crate) fn contains_project_path(&self, key: &Path) -> bool {
@@ -734,12 +832,14 @@ impl Workspace {
     pub(crate) fn project_symbol_files(&self) -> HashMap<PathBuf, PathBuf> {
         let mut files = HashMap::new();
         for package in self.project_symbol_packages() {
-            for path in &package.files {
-                let key = path_key(path);
+            for &id in package.file_ids() {
+                let key = self.file_key_arc(id);
                 // The synthetic test main may have an absolute Go build-cache
                 // path in GoFiles. A package's source files share its directory.
-                if key.parent() == Some(package.directory.as_path()) && is_symbol_source(&key) {
-                    files.entry(key).or_insert_with(|| path.clone());
+                if key.parent() == Some(package.directory.as_ref()) && is_symbol_source(key) {
+                    files
+                        .entry(key.to_path_buf())
+                        .or_insert_with(|| self.file_path(id).to_path_buf());
                 }
             }
         }
@@ -750,11 +850,9 @@ impl Workspace {
         &'a self,
         package: &Package,
     ) -> impl Iterator<Item = &'a Package> {
-        self.importers
-            .get(&package.id)
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.package(id))
+        self.importers[package.number.index()]
+            .iter()
+            .map(|id| &self.packages[id.index()])
     }
 
     pub(crate) fn affected_packages(&self, path: &Path) -> Option<HashSet<String>> {
@@ -765,12 +863,11 @@ impl Workspace {
             .file_stem()
             .is_some_and(|name| name.to_string_lossy().ends_with("_test"));
         let mut queue: Vec<_> = self
-            .packages
-            .values()
+            .navigation_packages()
             .filter(|package| {
-                package.directory == directory && (!only_tests || !package.is_production())
+                *package.directory == directory && (!only_tests || !package.is_production())
             })
-            .map(|package| package.id.as_str())
+            .map(|package| package.number)
             .collect();
         if queue.is_empty() && !only_tests {
             return None;
@@ -778,13 +875,16 @@ impl Workspace {
 
         let mut dirty = HashSet::new();
         while let Some(id) = queue.pop() {
-            if dirty.insert(id.to_owned())
-                && let Some(importers) = self.importers.get(id)
-            {
-                queue.extend(importers.iter().map(String::as_str));
+            if dirty.insert(id) {
+                queue.extend(self.importers[id.index()].iter().copied());
             }
         }
-        Some(dirty)
+        Some(
+            dirty
+                .into_iter()
+                .map(|id| self.packages[id.index()].id().to_owned())
+                .collect(),
+        )
     }
 }
 
@@ -807,70 +907,73 @@ fn scoped_group(scopes: &[GroupScope], key: &Path, groups: Option<&[usize]>) -> 
 }
 
 impl Package {
-    pub(crate) fn diagnostic_import_paths(&self) -> impl Iterator<Item = &str> {
-        self.import_map.keys().map(String::as_str)
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
-    fn remap_imports(&mut self, aliases: &HashMap<String, String>) {
-        if let Some(id) = aliases.get(&self.for_test) {
-            self.for_test.clone_from(id);
-        }
-        for target in self.import_map.values_mut().flatten() {
-            if let Some(id) = aliases.get(target) {
-                target.clone_from(id);
-            }
-        }
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    fn same_build(&self, other: &Self) -> bool {
-        self.directory == other.directory
-            && self.files == other.files
-            && self.import_map == other.import_map
-            && self.for_test == other.for_test
-            && self.name == other.name
-            && self.load_error == other.load_error
-            && self.external == other.external
-            && self.standard == other.standard
-            && self.module_path == other.module_path
+    pub(crate) fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    pub(crate) fn file_ids(&self) -> &[FileId] {
+        &self.files
+    }
+
+    pub(crate) fn shared_id(&self) -> &Arc<str> {
+        &self.id
+    }
+
+    pub(crate) fn shared_name(&self) -> &Arc<str> {
+        &self.name
+    }
+
+    pub(crate) fn shared_import_path(&self) -> &Arc<str> {
+        &self.import_path
+    }
+
+    pub(crate) fn shared_directory(&self) -> &Arc<Path> {
+        &self.directory
+    }
+
+    fn import_target(&self, name: NameId) -> Option<Option<PackageId>> {
+        let pos = self
+            .import_map
+            .binary_search_by_key(&name, |&(name, _)| name)
+            .ok()?;
+        Some(self.import_map[pos].1)
     }
 
     pub(crate) fn directory_and_name(&self) -> (&Path, &str) {
-        (&self.directory, &self.name)
+        (&self.directory, self.name())
     }
 
     pub(crate) fn import_path(&self) -> &str {
-        let path = self
-            .id
-            .split_once(':')
-            .map_or(self.id.as_str(), |(_, path)| path);
-        path.split_once(" [").map_or(path, |(path, _)| path)
+        &self.import_path
     }
 
     pub(crate) fn private_name_owner(&self) -> &str {
         // An in-package test view shares the regular package's private names.
         // Its own display ID may lack the build-group prefix when only this
         // module has tests; ForTest retains the remapped production ID.
-        let tested_path = self
-            .for_test
-            .split_once(':')
-            .map_or(self.for_test.as_str(), |(_, path)| path);
-        if !self.is_production() && self.import_path() == tested_path {
-            &self.for_test
-        } else {
-            &self.id
+        if let Some(for_test) = self.for_test.as_deref()
+            && self.test_of() == Some(self.import_path())
+        {
+            return for_test;
         }
+        self.id()
     }
 
     pub(crate) fn is_production(&self) -> bool {
-        self.for_test.is_empty()
+        self.for_test.is_none()
     }
 
     pub(crate) fn test_of(&self) -> Option<&str> {
-        (!self.is_production()).then(|| {
-            self.for_test
-                .split_once(':')
-                .map_or(self.for_test.as_str(), |(_, path)| path)
-        })
+        let for_test = self.for_test.as_deref()?;
+        Some(for_test.split_once(':').map_or(for_test, |(_, path)| path))
     }
 
     pub(crate) fn group_id(&self) -> usize {
@@ -892,6 +995,11 @@ impl Package {
     pub(crate) fn is_direct_dependency(&self) -> bool {
         self.direct_dependency
     }
+}
+
+fn import_path(id: &str) -> &str {
+    let path = id.split_once(':').map_or(id, |(_, path)| path);
+    path.split_once(" [").map_or(path, |(path, _)| path)
 }
 
 pub(crate) fn find_builtin_source(root: &Path, environment: &GoEnvironment) -> Result<PathBuf> {
@@ -1138,13 +1246,64 @@ fn error_path(file: &str, root: &Path, dir: &Path) -> Option<PathBuf> {
 
 #[derive(Default)]
 struct PackageListing {
-    packages: BTreeMap<String, Package>,
+    packages: Vec<StagedPackage>,
+    names: Names,
+    files: FileBuilder,
+    directories: Directories,
     sdk_root: Option<PathBuf>,
-    group_imports: Vec<HashMap<String, String>>,
-    alternate_ids: HashMap<String, Vec<String>>,
-    importers: HashMap<String, Vec<String>>,
+    group_imports: Vec<HashMap<NameId, NameId>>,
+    alternate_ids: HashMap<NameId, Vec<PackageId>>,
+    importers: HashMap<NameId, Vec<PackageId>>,
     module_paths: BTreeSet<String>,
     errors: Vec<PackageLoadError>,
+}
+
+struct StagedPackage {
+    data: Package,
+    imports: HashMap<NameId, Option<NameId>>,
+    tested: Option<NameId>,
+}
+
+impl StagedPackage {
+    fn finish(mut self, names: &Names) -> Package {
+        let mut imports: Vec<_> = self
+            .imports
+            .into_iter()
+            .map(|(name, target)| (name, target.and_then(|target| names.package(target))))
+            .collect();
+        imports.sort_unstable_by_key(|&(name, _)| name);
+        self.data.import_map = imports.into_boxed_slice();
+        self.data.for_test = self.tested.map(|id| Arc::clone(names.value(id)));
+        self.data
+    }
+
+    fn remap_imports(&mut self, aliases: &HashMap<NameId, NameId>) {
+        if let Some(target) = &mut self.tested
+            && let Some(&id) = aliases.get(target)
+        {
+            *target = id;
+        }
+        for target in self.imports.values_mut().flatten() {
+            if let Some(&id) = aliases.get(target) {
+                *target = id;
+            }
+        }
+    }
+
+    fn same_build(&self, other: &Self, files: &Files) -> bool {
+        let a = &self.data;
+        let b = &other.data;
+        a.directory == b.directory
+            && (a.files == b.files
+                || PackageFiles::new(&a.files, files).eq(PackageFiles::new(&b.files, files)))
+            && self.imports == other.imports
+            && self.tested == other.tested
+            && a.name == b.name
+            && a.load_error == b.load_error
+            && a.external == b.external
+            && a.standard == b.standard
+            && a.module_path == b.module_path
+    }
 }
 
 impl PackageListing {
@@ -1173,19 +1332,17 @@ impl PackageListing {
         cancelled: Option<&AtomicBool>,
     ) -> Result<()> {
         let group = self.group_imports.len();
-        let mut aliases: HashMap<_, _> = packages
-            .iter()
-            .filter(|package| package.has_sources())
-            .map(|package| {
-                let raw = &package.import_path;
-                let id = if self.packages.contains_key(raw) {
-                    format!("{group}:{raw}")
-                } else {
-                    raw.clone()
-                };
-                (raw.clone(), id)
-            })
-            .collect();
+        let mut aliases = HashMap::new();
+        for package in packages.iter().filter(|package| package.has_sources()) {
+            let raw = self.names.intern(&package.import_path)?;
+            let id = if self.names.package(raw).is_some() {
+                self.names
+                    .intern(&format!("{group}:{}", package.import_path))?
+            } else {
+                raw
+            };
+            aliases.insert(raw, id);
+        }
         let first_error = self.errors.len();
         let mut reused = HashMap::new();
         let mut added = Vec::new();
@@ -1229,7 +1386,11 @@ impl PackageListing {
             {
                 self.module_paths.insert(module.path.clone());
             }
-            if !package.has_sources() || !seen.insert(package.import_path.clone()) {
+            if !package.has_sources() {
+                continue;
+            }
+            let raw = self.names.ids[package.import_path.as_str()];
+            if !seen.insert(raw) {
                 continue;
             }
 
@@ -1242,94 +1403,146 @@ impl PackageListing {
                 .collect();
             files.sort_unstable();
             files.dedup();
-            let raw = package.import_path;
-            let mut import_map: HashMap<_, _> = package
-                .import_map
+            let files = files
                 .into_iter()
-                .map(|(path, id)| (path, aliases.get(&id).cloned()))
-                .collect();
-            for import in &package.imports {
-                import_map
-                    .entry(import.clone())
-                    .or_insert_with(|| aliases.get(import).cloned());
+                .map(|file| self.files.intern(file))
+                .collect::<Result<Box<_>>>()?;
+            let mut import_map = HashMap::new();
+            for (path, id) in package.import_map {
+                let target = self
+                    .names
+                    .ids
+                    .get(id.as_str())
+                    .and_then(|id| aliases.get(id))
+                    .copied();
+                import_map.insert(self.names.intern(&path)?, target);
             }
-            let raw_for_test = package.for_test.clone();
-            let for_test = if package.for_test.is_empty() {
-                package.for_test
+            let mut imports = Vec::with_capacity(package.imports.len());
+            for import in package.imports {
+                let import = self.names.intern(&import)?;
+                import_map
+                    .entry(import)
+                    .or_insert_with(|| aliases.get(&import).copied());
+                imports.push(import);
+            }
+            let (raw_for_test, tested) = if package.for_test.is_empty() {
+                (None, None)
             } else {
                 // A test-only directory can omit its production graph node.
                 // Its private names still belong to this build group.
-                aliases
-                    .get(&package.for_test)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{group}:{}", package.for_test))
+                let raw = self.names.intern(&package.for_test)?;
+                let id = match aliases.get(&raw) {
+                    Some(&id) => id,
+                    None => self
+                        .names
+                        .intern(&format!("{group}:{}", package.for_test))?,
+                };
+                (Some(Arc::clone(self.names.value(raw))), Some(id))
             };
-            let owner = Package {
-                id: aliases[&raw].clone(),
-                raw_import_path: raw.clone(),
-                raw_for_test,
-                name: package.name,
-                files,
-                load_error,
-                directory: path_key(&package.dir),
-                import_map,
-                for_test,
-                external,
-                groups: vec![group],
-                standard: package.goroot,
-                direct_dependency: package
-                    .module
-                    .as_ref()
-                    .is_some_and(|m| !m.main && !m.indirect),
-                module_path: package.module.map(|m| m.path).filter(|p| !p.is_empty()),
+            // Persisted package proofs use these exact normalized bytes.
+            let directory = self.directories.intern(path_key(&package.dir));
+            let id = aliases[&raw];
+            let canonical_path = import_path(self.names.value(id));
+            let canonical = match self.names.ids.get(canonical_path) {
+                Some(&name) => name,
+                None => {
+                    let path = canonical_path.to_owned();
+                    self.names.intern(&path)?
+                }
             };
-            if let Some(id) = self.reuse_package(&raw, &owner, group) {
-                reused.insert(owner.id, id.clone());
-                aliases.insert(raw, id);
+            let name = self.names.intern(&package.name)?;
+            let module_path = package
+                .module
+                .as_ref()
+                .filter(|module| !module.path.is_empty())
+                .map(|module| self.names.intern(&module.path))
+                .transpose()?;
+            let number = PackageId::new(self.packages.len())?;
+            let owner = StagedPackage {
+                data: Package {
+                    number,
+                    id: Arc::clone(self.names.value(id)),
+                    raw_import_path: Arc::clone(self.names.value(raw)),
+                    raw_for_test,
+                    import_path: Arc::clone(self.names.value(canonical)),
+                    name: Arc::clone(self.names.value(name)),
+                    files,
+                    load_error,
+                    directory,
+                    import_map: Box::default(),
+                    for_test: None,
+                    external,
+                    groups: vec![group],
+                    standard: package.goroot,
+                    direct_dependency: package
+                        .module
+                        .as_ref()
+                        .is_some_and(|m| !m.main && !m.indirect),
+                    module_path: module_path.map(|path| Arc::clone(self.names.value(path))),
+                },
+                imports: import_map,
+                tested,
+            };
+            if let Some(selected) = self.reuse_package(raw, id, &owner, group) {
+                let selected = self.names.ids[self.packages[selected.index()].data.id()];
+                reused.insert(id, selected);
+                aliases.insert(raw, selected);
             } else {
-                added.push((owner.id.clone(), package.imports));
-                self.packages.insert(owner.id.clone(), owner);
+                added.push((number, imports));
+                self.names.set_package(id, number);
+                self.packages.push(owner);
             }
         }
         for (id, imports) in added {
             check_load_cancelled(cancelled)?;
-            let owner = self.packages.get_mut(&id).expect("newly inserted package");
+            let owner = &mut self.packages[id.index()];
             owner.remap_imports(&reused);
             for import in &imports {
-                let selected = owner.import_map.get(import).and_then(Option::as_ref);
+                let selected = owner.imports.get(import).and_then(Option::as_ref);
                 // Keep reverse edges both to the selected test variant and to
                 // the ordinary imported package used by project-wide searches.
                 for dependency in selected.into_iter().chain(aliases.get(import)) {
-                    self.importers
-                        .entry(dependency.clone())
-                        .or_default()
-                        .push(id.clone());
+                    self.importers.entry(*dependency).or_default().push(id);
                 }
             }
         }
         for error in &mut self.errors[first_error..] {
-            error.package_id = aliases.get(&error.import_path).cloned();
+            error.package_id = self
+                .names
+                .ids
+                .get(error.import_path.as_str())
+                .and_then(|raw| aliases.get(raw))
+                .map(|&id| self.names.value(id).to_string());
         }
         self.group_imports.push(aliases);
         Ok(())
     }
 
-    fn reuse_package(&mut self, raw: &str, owner: &Package, group: usize) -> Option<String> {
-        if raw == owner.id {
+    fn reuse_package(
+        &mut self,
+        raw: NameId,
+        id: NameId,
+        owner: &StagedPackage,
+        group: usize,
+    ) -> Option<PackageId> {
+        if raw == id {
             return None;
         }
         // Independent modules may bind the same Go import path to different sources.
-        let variants = self.alternate_ids.entry(raw.to_owned()).or_default();
-        let selected = std::iter::once(raw)
-            .chain(variants.iter().map(String::as_str))
-            .find(|id| self.packages[*id].same_build(owner));
+        let variants = self.alternate_ids.entry(raw).or_default();
+        let selected = self
+            .names
+            .package(raw)
+            .into_iter()
+            .chain(variants.iter().copied())
+            .find(|id| self.packages[id.index()].same_build(owner, &self.files.files));
         if let Some(id) = selected {
-            let existing = self.packages.get_mut(id).expect("existing package variant");
-            existing.direct_dependency |= owner.direct_dependency;
+            let existing = &mut self.packages[id.index()].data;
+            existing.direct_dependency |= owner.data.direct_dependency;
             existing.groups.push(group);
-            return Some(id.to_owned());
+            return Some(id);
         }
-        variants.push(owner.id.clone());
+        variants.push(owner.data.number);
         None
     }
 }
@@ -1377,6 +1590,200 @@ mod tests {
     use crate::test_support::TestProject;
     use lsp_types::{Position, Range};
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn file_pool_preserves_windows_spellings_and_merges_disk_and_unc_keys() {
+        let mut pool = FileBuilder::default();
+        for (first, second, expected) in [
+            (r"C:\SRC\File.go", r"\\?\C:\src\FILE.go", r"c:\src\file.go"),
+            (
+                r"\\Server\Share\File.go",
+                r"\\?\UNC\SERVER\SHARE\FILE.go",
+                r"\\server\share\file.go",
+            ),
+            (
+                r"C:/mixed/File.go",
+                r"c:\mixed\file.go",
+                r"c:\mixed\file.go",
+            ),
+        ] {
+            let a = pool.intern(first.into()).unwrap();
+            let b = pool.intern(second.into()).unwrap();
+            assert_ne!(a, b);
+            assert_eq!(pool.intern(first.into()).unwrap(), a);
+            assert_eq!(pool.files.path(a).as_os_str(), first);
+            assert_eq!(pool.files.path(b).as_os_str(), second);
+            assert_eq!(
+                pool.files
+                    .original_id_at(Path::new(expected), Path::new(first)),
+                Some(a)
+            );
+            assert_eq!(
+                pool.files
+                    .original_id_at(Path::new(expected), Path::new(second)),
+                Some(b)
+            );
+            let key = &pool.files.key_of_file(a).path;
+            assert_eq!(key.as_os_str(), expected);
+            assert!(Arc::ptr_eq(key, &pool.files.key_of_file(b).path));
+        }
+    }
+
+    #[test]
+    fn promoted_graph_retains_variant_ownership_edges_and_stable_spelling() {
+        let project = TestProject::new();
+        let file = project.write("primary.go", "package sample\n");
+        let dir = &project.root;
+        let missing = dir.join("missing_test.go");
+        let main = dir.join("generated").join("main.go");
+        let base = json!({
+            "Dir": dir, "ImportPath": "example.test/sample", "Name": "sample",
+            "GoFiles": ["primary.go"], "CgoFiles": ["z_cgo.go"],
+            "Imports": ["example.test/unresolved"],
+            "ImportMap": {"example.test/unresolved": "absent"}
+        });
+        let internal = json!({
+            "Dir": dir, "ImportPath": "example.test/sample [example.test/sample.test]",
+            "Name": "sample", "ForTest": "example.test/sample",
+            "GoFiles": ["primary.go", "missing_test.go"], "CgoFiles": ["z_cgo.go"]
+        });
+        let external = json!({
+            "Dir": dir, "ImportPath": "example.test/sample_test [example.test/sample.test]",
+            "Name": "sample_test", "ForTest": "example.test/sample",
+            "GoFiles": ["external_test.go"], "Imports": ["example.test/sample"],
+            "ImportMap": {"example.test/sample": "example.test/sample [example.test/sample.test]"}
+        });
+        let generated = json!({
+            "Dir": dir, "ImportPath": "example.test/sample.test", "Name": "main",
+            "GoFiles": [&main]
+        });
+        let unresolved = json!({
+            "Dir": dir.join("unresolved"), "ImportPath": "example.test/unresolved",
+            "Name": "unresolved", "GoFiles": ["dep.go"]
+        });
+        let root = std::slice::from_ref(dir);
+        let previous = Arc::new(Workspace::from_test_listing(root, &base.to_string(), false));
+        let listing = format!("{generated}\n{external}\n{internal}\n{base}\n{unresolved}");
+        let promoted = Workspace::from_test_listing(root, &listing, true);
+        assert!(promoted.covers_production_groups(&previous));
+        assert!(!previous.covers_production_groups(&promoted));
+        assert_eq!(
+            promoted
+                .selected_file_stamp(&path_key(&file))
+                .flatten()
+                .unwrap()
+                .len,
+            15
+        );
+        assert_eq!(
+            promoted.selected_file_stamp(&path_key(&missing)),
+            Some(None)
+        );
+        assert_eq!(previous.selected_file_stamp(&path_key(&missing)), None);
+        assert_eq!(
+            promoted.selected_file_stamp(&path_key(&dir.join("outside.go"))),
+            None
+        );
+        let base = promoted.package_of_file(&file).unwrap();
+        let internal = promoted.package_of_file(&missing).unwrap();
+        let external = promoted
+            .package_of_file(&dir.join("external_test.go"))
+            .unwrap();
+        let generated = promoted.package_of_file(&main).unwrap();
+        assert!(base.is_production());
+        assert_eq!(internal.private_name_owner(), base.id());
+        assert_ne!(external.private_name_owner(), base.id());
+        assert_eq!(generated.id(), "example.test/sample.test");
+        assert_eq!(
+            promoted
+                .same_package_variants(internal)
+                .map(Package::id)
+                .collect::<Vec<_>>(),
+            [base.id(), internal.id(), external.id()]
+        );
+        assert_eq!(
+            promoted.package_files(internal).collect::<Vec<_>>(),
+            [&missing, &file, &dir.join("z_cgo.go")]
+        );
+        let raw = promoted.file_id(&file).unwrap();
+        assert!(base.file_ids().contains(&raw) && internal.file_ids().contains(&raw));
+        assert!(
+            promoted
+                .resolve_import(base, "example.test/unresolved")
+                .is_none()
+        );
+        assert!(
+            promoted
+                .package_in_group_by_import(0, "example.test/unresolved")
+                .is_some()
+        );
+        assert_eq!(
+            promoted
+                .resolve_import(external, base.import_path())
+                .unwrap()
+                .id(),
+            internal.id()
+        );
+        for target in [base, internal] {
+            assert_eq!(
+                promoted
+                    .direct_importers(target)
+                    .map(Package::id)
+                    .collect::<Vec<_>>(),
+                [external.id()]
+            );
+        }
+
+        let old_package = previous.package(base.id()).unwrap();
+        let old_id = Arc::downgrade(old_package.shared_id());
+        let old_path = Arc::downgrade(previous.file_path_arc(previous.file_id(&file).unwrap()));
+        let snapshot = Arc::clone(&previous);
+        drop(previous);
+        assert!(old_id.upgrade().is_some());
+        assert!(old_path.upgrade().is_some());
+        drop(snapshot);
+        assert!(old_id.upgrade().is_none());
+        assert!(old_path.upgrade().is_none());
+        assert_eq!(promoted.file_path(raw).as_os_str(), file.as_os_str());
+    }
+
+    #[test]
+    fn workspace_graph_keeps_vendor_selection_and_build_tags() {
+        let project = TestProject::new();
+        project.write(
+            "go.mod",
+            "module example.test/app\n\ngo 1.22\n\nrequire example.test/dep v1.0.0\n",
+        );
+        project.write(
+            "vendor/modules.txt",
+            "# example.test/dep v1.0.0\n## explicit; go 1.22\nexample.test/dep\n",
+        );
+        let dep = project.write("vendor/example.test/dep/dep.go", "package dep\n");
+        let baseline = project.write("default.go", "package app\nimport _ \"example.test/dep\"\n");
+        let tagged = project.write("tagged.go", "//go:build sampletag\n\npackage app\n");
+        let environment = GoEnvironment::capture().with_overrides(BTreeMap::from([
+            ("GOWORK".into(), "off".into()),
+            ("GOFLAGS".into(), "-mod=vendor".into()),
+        ]));
+        let folders = std::slice::from_ref(&project.root);
+        let graph = Workspace::load_roots_in_environment(folders, false, &environment).unwrap();
+        let app = graph.package_of_file(&baseline).unwrap();
+        assert!(graph.package_of_file(&tagged).is_none());
+        let vendor = graph.resolve_import(app, "example.test/dep").unwrap();
+        assert_eq!(graph.package_files(vendor).collect::<Vec<_>>(), [&dep]);
+        let tagged_environment = environment.with_overrides(BTreeMap::from([
+            ("GOWORK".into(), "off".into()),
+            ("GOFLAGS".into(), "-mod=vendor -tags=sampletag".into()),
+        ]));
+        let tagged_graph =
+            Workspace::load_roots_in_environment(folders, false, &tagged_environment).unwrap();
+        assert_eq!(
+            tagged_graph.package_of_file(&tagged).unwrap().id(),
+            app.id()
+        );
+        assert!(graph.package_of_file(&tagged).is_none());
+    }
 
     #[test]
     fn rename_detects_parent_module_changes_for_each_independent_folder() {
@@ -1467,12 +1874,12 @@ mod tests {
                 Workspace::load_roots_in_environment(&folders, false, &environment).unwrap();
             assert!(workspace.package_errors().is_empty(), "{folders:?}");
             let owner = workspace.package_of_file(&caller).unwrap();
-            assert_eq!(owner.id, "example.test/server");
+            assert_eq!(owner.id(), "example.test/server");
             assert_eq!(
                 workspace
                     .resolve_import(owner, "example.test/serverbase")
                     .unwrap()
-                    .id,
+                    .id(),
                 "example.test/serverbase"
             );
         }
@@ -1630,7 +2037,7 @@ mod tests {
         assert_eq!(
             workspace
                 .direct_importers(common)
-                .map(|p| p.id.as_str())
+                .map(Package::id)
                 .collect::<Vec<_>>(),
             ["example.test/one", "example.test/two"]
         );
@@ -1642,31 +2049,29 @@ mod tests {
             assert_eq!(dep.module_path(), Some("example.test/dep"));
             assert!(dep.is_direct_dependency());
             let dep_file = project.root.join(format!("dep-{folder}/dep.go"));
-            assert_eq!(dep.id, workspace.package_of_file(&dep_file).unwrap().id);
+            assert_eq!(dep.id(), workspace.package_of_file(&dep_file).unwrap().id());
             assert_eq!(
                 workspace
                     .direct_importers(dep)
-                    .map(|p| &p.id)
+                    .map(Package::id)
                     .collect::<Vec<_>>(),
-                [&owner.id]
+                [owner.id()]
             );
             assert_eq!(
                 workspace
                     .resolve_import(owner, "example.test/common")
                     .unwrap()
-                    .id,
-                common.id
+                    .id(),
+                common.id()
             );
             assert!(
                 workspace
                     .package_errors()
                     .iter()
-                    .any(
-                        |error| error.package_id.as_deref() == Some(owner.id.as_str())
-                            && error.kind == PackageErrorKind::Dependency
-                            && error.path.as_ref() == Some(&file)
-                            && error.line == Some(5)
-                    )
+                    .any(|error| error.package_id.as_deref() == Some(owner.id())
+                        && error.kind == PackageErrorKind::Dependency
+                        && error.path.as_ref() == Some(&file)
+                        && error.line == Some(5))
             );
         }
     }
@@ -1705,10 +2110,10 @@ mod tests {
             .unwrap();
         let path = error.path.as_deref().unwrap();
         let owner = workspace.package_of_file(path).unwrap();
-        assert_eq!(owner.id, "example.test/two");
+        assert_eq!(owner.id(), "example.test/two");
         assert_eq!(
             crate::protocol::path_uri(path).unwrap(),
-            crate::protocol::path_uri(&owner.files[0]).unwrap()
+            crate::protocol::path_uri(workspace.package_files(owner).next().unwrap()).unwrap()
         );
 
         let overlapping = [project.root.clone(), folders[0].clone()];
@@ -1812,7 +2217,7 @@ mod tests {
                 .iter()
                 .filter(|error| error.group_id == group);
             let attributed = errors.next().unwrap();
-            assert_eq!(attributed.package_id.as_deref(), Some(package.id.as_str()));
+            assert_eq!(attributed.package_id.as_deref(), Some(package.id()));
             assert_eq!(attributed.import_path, raw);
             assert_eq!(attributed.import_stack, [raw, "example.test/missing"]);
             let missing = errors.next().unwrap();

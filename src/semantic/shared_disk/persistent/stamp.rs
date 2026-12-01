@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(super) use windows::directory::DirectoryBatch;
+pub(super) use windows::directory::{DirectoryBatch, ScanDirectory};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::semantic) struct SourceRevision {
@@ -111,6 +111,24 @@ impl<'a> SourceProbe<'a> {
 
     pub fn metadata(&self) -> io::Result<fs::Metadata> {
         self.file.metadata()
+    }
+
+    pub fn loaded_file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn loaded_revision(&self, bytes: &[u8]) -> io::Result<SourceRevision> {
+        self.check_unchanged()?;
+        Ok(self.revision(Sha256::digest(bytes).into()))
+    }
+
+    pub(in crate::semantic) fn confirms_strong(&self, saved: SourceRevision) -> bool {
+        self.stamp == saved.stamp
+            && self
+                .journal
+                .zip(saved.journal)
+                .is_some_and(|(current, previous)| current.confirms(previous))
+            && self.check_unchanged().is_ok()
     }
 
     pub fn verify(
@@ -273,9 +291,17 @@ fn finish_stamp(mut hash: Sha256, key: &Path) -> [u8; 32] {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
+        let mut bytes = [0; 512];
+        let mut len = 0;
         for unit in key.as_os_str().encode_wide() {
-            hash.update(unit.to_le_bytes());
+            bytes[len..len + 2].copy_from_slice(&unit.to_le_bytes());
+            len += 2;
+            if len == bytes.len() {
+                hash.update(bytes);
+                len = 0;
+            }
         }
+        hash.update(&bytes[..len]);
     }
     #[cfg(not(windows))]
     hash.update(key.as_os_str().as_encoded_bytes());

@@ -100,7 +100,7 @@ pub(crate) struct QueryReadMemo {
     pub(super) pending_type_locations: RefCell<HashSet<LivePackageKey>>,
     generation: Cell<Option<u64>>,
     persistent: RefCell<HashMap<PathBuf, ReadState<Option<PreparedDeclarations>>>>,
-    confirmed_stub_text: RefCell<HashSet<PathBuf>>,
+    confirmed_stub_text: RefCell<HashSet<(PathBuf, usize)>>,
     collecting_batch: Cell<bool>,
     inline_reads: RefCell<HashMap<(PathBuf, bool), InlineDeclarations>>,
     inline_checks: RefCell<HashSet<ValidationKey>>,
@@ -110,6 +110,7 @@ pub(crate) struct QueryReadMemo {
     full: RefCell<HashMap<ContentKey, ReadState<Arc<IndexedSourceRevision>>>>,
     declarations: RefCell<HashMap<ContentKey, ReadState<Arc<SharedDeclarations>>>>,
     presentation: RefCell<HashMap<ContentKey, ReadState<Arc<SharedPresentation>>>>,
+    display_verification: RefCell<HashMap<ProjectionContentKey, ReadState<bool>>>,
     builtin: RefCell<HashMap<BuiltinKey, ReadState<Arc<PathBuf>>>>,
     validated: RefCell<HashMap<ValidationKey, ReadState<()>>>,
     retention: Retention,
@@ -139,21 +140,29 @@ struct Retention {
     bytes: Cell<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum ReadOrigin {
+    Cached,
+    Joined,
+    Produced,
+}
+
 enum ReadState<T> {
     InFlight {
         flight: Arc<Flight<T>>,
         subscribed: Option<Instant>,
+        origin: ReadOrigin,
     },
     Ready {
         value: T,
-        from_flight: bool,
+        origin: ReadOrigin,
     },
     Failed(Arc<anyhow::Error>),
 }
 
 impl<T: Clone> ReadState<T> {
     fn poll(&mut self, retention: &Retention, weight: impl FnOnce(&T) -> usize) -> Result<T> {
-        if let Self::InFlight { flight, subscribed } = self {
+        if let Self::InFlight { flight, subscribed, origin } = self {
             let result = flight
                 .result
                 .get()
@@ -167,7 +176,7 @@ impl<T: Clone> ReadState<T> {
                 trace.wait(*subscribed, outcome);
             }
             *self = match result {
-                Ok(value) => Self::retain(value.clone(), true, retention, weight),
+                Ok(value) => Self::retain(value.clone(), *origin, retention, weight),
                 Err(error) => Self::Failed(error.clone()),
             };
         }
@@ -180,7 +189,7 @@ impl<T: Clone> ReadState<T> {
 
     fn retain(
         value: T,
-        from_flight: bool,
+        origin: ReadOrigin,
         retention: &Retention,
         weight: impl FnOnce(&T) -> usize,
     ) -> Self {
@@ -189,7 +198,7 @@ impl<T: Clone> ReadState<T> {
             return Self::Failed(Arc::new(QueryReadLimit::Bytes.into()));
         }
         retention.bytes.set(bytes);
-        Self::Ready { value, from_flight }
+        Self::Ready { value, origin }
     }
 }
 
@@ -241,6 +250,22 @@ impl QueryReadMemo {
         Ok(generation)
     }
 
+    pub(super) fn verified_stub_in_request(&self, ticket: &FileReadTicket) -> bool {
+        // A completed load flight validated the disk revision for its result.
+        // A process-wide Stub cache hit still needs its own proof check.
+        matches!(
+            self.persistent.borrow().get(&ticket.key),
+            Some(ReadState::Ready {
+                value: Some(prepared),
+                origin: ReadOrigin::Joined | ReadOrigin::Produced,
+            }) if prepared.ticket.as_ref().is_some_and(|loaded| {
+                loaded.persistent_revision == ticket.persistent_revision
+                    && loaded.generation == ticket.generation
+                    && loaded.same_revision(ticket)
+            })
+        )
+    }
+
     fn product<K: Clone + Eq + Hash, T: Clone>(
         &self,
         entries: &RefCell<HashMap<K, ReadState<T>>>,
@@ -255,13 +280,20 @@ impl QueryReadMemo {
         if self.retention.entries.get() == QUERY_ENTRIES {
             return Err(QueryReadLimit::Sources.into());
         }
-        let state = match start()? {
+        let request = start()?;
+        let origin = match &request {
+            SourceRequest::Join(_) => ReadOrigin::Joined,
+            SourceRequest::Produce(_) => ReadOrigin::Produced,
+            _ => ReadOrigin::Cached,
+        };
+        let state = match request {
             SourceRequest::Cached(value) => {
-                ReadState::retain(value, false, &self.retention, weight)
+                ReadState::retain(value, origin, &self.retention, weight)
             }
             SourceRequest::Join(flight) | SourceRequest::Produce(flight) => ReadState::InFlight {
                 subscribed: flight.trace.and_then(|_| trace::verbose_now()),
                 flight,
+                origin,
             },
             SourceRequest::Busy(pending) => return Err(pending.into()),
         };
@@ -278,6 +310,7 @@ enum ParsedArtifact {
     Full,
     Declarations,
     Presentation,
+    ScanText(usize),
 }
 
 impl ParsedArtifact {
@@ -286,6 +319,7 @@ impl ParsedArtifact {
             Self::Full => Artifact::FullAst,
             Self::Declarations => Artifact::Declarations,
             Self::Presentation => Artifact::Presentation,
+            Self::ScanText(_) => Artifact::Text,
         }
     }
 }
@@ -605,7 +639,7 @@ impl SharedDiskCache {
                                 }
                                 Ok(text)
                             });
-                        cache.publish_read(&load_key, &produce, result);
+                        cache.publish_read(&load_key, &produce, result, TextAdmission::Interactive);
                         #[cfg(test)]
                         cache.test_event(&load_key, CacheEvent::ReadPublished);
                         if declarations.is_some()
@@ -621,16 +655,47 @@ impl SharedDiskCache {
         )?;
         let text = text.ok_or_else(|| changed_source(path))?;
         memo.check_generation(self, path)?;
+        let mut reply = text.navigation_text(&key, generation);
         if let Some(ReadState::Ready {
             value: Some(stub), ..
         }) = memo.persistent.borrow().get(&key)
             && let Some(ticket) = &stub.ticket
-            && !memo.confirmed_stub_text.borrow().contains(&key)
         {
-            self.validate_stub_ticket_text(path, ticket, &text.text.text)?;
-            memo.confirmed_stub_text.borrow_mut().insert(key.clone());
+            // Both ordinary and verified products may coexist. Confirm the
+            // Stub against the actual bytes held by this query product.
+            let identity = (key.clone(), Arc::as_ptr(&text.text.text) as usize);
+            if !memo.confirmed_stub_text.borrow().contains(&identity) {
+                self.validate_stub_ticket_text(path, ticket, &text.text.text)?;
+                memo.confirmed_stub_text.borrow_mut().insert(identity);
+            }
+            if let Some(proof) = ticket.persistent_revision
+                && ticket.key == key
+                && ticket.observation == text.observation
+                && ticket.fingerprint == text.fingerprint
+            {
+                reply.read_ticket.as_mut().unwrap().persistent_revision = Some(proof);
+            }
         }
-        Ok(text.navigation_text(&key, generation))
+        // A foreground-owned read observes metadata before returning an
+        // already-admitted hot scan. Only a joined scan can still need promotion.
+        if text.scanned
+            && matches!(
+                entries.borrow().get(&key),
+                Some(ReadState::Ready {
+                    origin: ReadOrigin::Joined,
+                    ..
+                })
+            )
+        {
+            self.validate_artifact(
+                path,
+                &reply,
+                memo,
+                ParsedArtifact::ScanText(Arc::as_ptr(&text.text.text) as usize),
+                None,
+            )?;
+        }
+        Ok(reply)
     }
 
     fn produce_inline_declarations(
@@ -724,7 +789,14 @@ impl SharedDiskCache {
                 }
                 telemetry::enabled() && files.stubs.has_ready(key)
             };
-            if let Some(text) = self.read_observed_text(path, key, observation, trace, on_demand)? {
+            if let Some(text) = self.read_observed_text(
+                path,
+                key,
+                observation,
+                trace,
+                on_demand,
+                TextAdmission::Interactive,
+            )? {
                 return Ok(Some(text));
             }
         }
@@ -781,7 +853,7 @@ impl SharedDiskCache {
             && matches!(
                 memo.full.borrow().get(&key),
                 Some(ReadState::Ready {
-                    from_flight: true,
+                    origin: ReadOrigin::Joined | ReadOrigin::Produced,
                     ..
                 })
             )
@@ -821,12 +893,18 @@ impl SharedDiskCache {
         memo: &QueryReadMemo,
     ) -> Result<Arc<SharedPresentation>> {
         let key = ContentKey::new(text);
-        let presentation = self.project_presentation_foreground(path, &key, memo, None)?;
+        let presentation = self.project_presentation_foreground(
+            path,
+            &key,
+            text.read_ticket.as_ref(),
+            memo,
+            None,
+        )?;
         if text.read_ticket.is_some()
             && matches!(
                 memo.presentation.borrow().get(&key),
                 Some(ReadState::Ready {
-                    from_flight: true,
+                    origin: ReadOrigin::Joined | ReadOrigin::Produced,
                     ..
                 })
             )
@@ -842,13 +920,55 @@ impl SharedDiskCache {
         memo: &QueryReadMemo,
     ) -> Result<Arc<SharedPresentation>> {
         let key = ContentKey::for_source(source);
-        self.project_presentation_foreground(&source.path, &key, memo, Some(source))
+        self.project_presentation_foreground(&source.path, &key, None, memo, Some(source))
+    }
+
+    pub(super) fn verify_presentation_foreground(
+        &self,
+        path: &Path,
+        key: &ProjectionContentKey,
+        ticket: &FileReadTicket,
+        memo: &QueryReadMemo,
+    ) -> Result<bool> {
+        memo.check_generation(self, path)?;
+        let verified = memo.product(
+            &memo.display_verification,
+            key,
+            |_| 0,
+            || {
+                let slot = memo.try_reserve(&self.queue_wake)?;
+                let flight = Arc::new(Flight::validation(&self.wake.0, Artifact::Presentation));
+                let producer = flight.clone();
+                let path = path.to_owned();
+                let ticket = ticket.clone();
+                let abort = AbortOnDrop(Some({
+                    let flight = flight.clone();
+                    move || flight.finish(Ok(false))
+                }));
+                slot.submit_traced(
+                    flight.trace,
+                    Box::new(move |_| {
+                        let mut abort = abort;
+                        let verified =
+                            trace::measure(producer.trace, FlightPhase::Metadata, None, || {
+                                ticket.confirms_presentation(&path)
+                            });
+                        producer.finish(Ok(verified));
+                        abort.0.take();
+                    }),
+                )?;
+                Ok(SourceRequest::Produce(flight))
+            },
+        )?;
+        memo.check_generation(self, path)?;
+        Ok(verified)
     }
 
     fn project_presentation_foreground(
         &self,
         path: &Path,
         key: &ContentKey,
+        ticket: Option<&FileReadTicket>,
         memo: &QueryReadMemo,
         overlay: Option<&IndexedSource>,
     ) -> Result<Arc<SharedPresentation>> {
@@ -858,13 +978,13 @@ impl SharedDiskCache {
             |display| display.cache_weight(),
             || {
                 let mut slot = None;
-                let request = self
-                    .presentation
-                    .foreground()?
-                    .request(key, &self.wake.0, || self.reserve(memo, &mut slot));
+                let request =
+                    self.presentation
+                        .foreground()?
+                        .request(key, ticket, &self.wake.0, || self.reserve(memo, &mut slot));
                 request.trace(Artifact::Presentation);
                 if let (Some(slot), SourceRequest::Produce(flight)) = (slot, &request) {
-                    let job = self.presentation_job(path, key, overlay, flight.trace);
+                    let job = self.presentation_job(path, key, ticket, overlay, flight.trace);
                     slot.submit_traced(flight.trace, Box::new(job))?;
                 }
                 Ok(request)
@@ -905,7 +1025,7 @@ impl SharedDiskCache {
                     .borrow()
                     .get(&path_key),
                 Some(ReadState::Ready {
-                    from_flight: true,
+                    origin: ReadOrigin::Joined | ReadOrigin::Produced,
                     ..
                 })
             );
@@ -915,7 +1035,7 @@ impl SharedDiskCache {
         let projected_by_worker = matches!(
             memo.declarations.borrow().get(&key),
             Some(ReadState::Ready {
-                from_flight: true,
+                origin: ReadOrigin::Joined | ReadOrigin::Produced,
                 ..
             })
         );
@@ -967,11 +1087,12 @@ impl SharedDiskCache {
         }
         let state = match inline {
             InlineDeclaration::Cached(value) => {
-                ReadState::retain(value.clone(), false, &memo.retention, |value| {
+                ReadState::retain(value.clone(), ReadOrigin::Cached, &memo.retention, |value| {
                     value.cache_weight()
                 })
             }
             InlineDeclaration::Flight { flight, .. } => ReadState::InFlight {
+                origin: ReadOrigin::Joined,
                 flight: flight.clone(),
                 subscribed: flight.trace.and_then(|_| trace::verbose_now()),
             },
@@ -1090,6 +1211,11 @@ impl SharedDiskCache {
                 let text = TextRevision {
                     observation: key.observation,
                     text: text.clone(),
+                    scanned: matches!(artifact, ParsedArtifact::ScanText(_)),
+                    proof: text
+                        .read_ticket
+                        .as_ref()
+                        .and_then(|ticket| ticket.persistent_revision),
                     fingerprint: text
                         .read_ticket
                         .as_ref()
@@ -1115,6 +1241,27 @@ impl SharedDiskCache {
                     flight.trace,
                     Box::new(move |_| {
                         let mut abort = abort;
+                        if text.scanned {
+                            let result = cache
+                                .promote_scanned_text(
+                                    &path,
+                                    &key.path,
+                                    &Arc::new(text),
+                                    key.generation,
+                                )
+                                .and_then(|promoted| {
+                                    if promoted {
+                                        Ok(())
+                                    } else {
+                                        Err(changed_source(&path))
+                                    }
+                                });
+                            let mut files = cache.files.lock().unwrap();
+                            files.checking.remove(&key);
+                            producing.finish(result);
+                            abort.0.take();
+                            return;
+                        }
                         let matches =
                             trace::measure(producing.trace, FlightPhase::Metadata, None, || {
                                 FileObservation::read(&path)

@@ -52,7 +52,7 @@ pub(in crate::semantic::rename) fn method_destinations(
         let owner = snapshot
             .active_package(workspace, document.indexed())
             .context("method is outside the active package graph")?;
-        namespaces.insert(owner.id.clone(), owner);
+        namespaces.insert(owner.id().to_owned(), owner);
         // Exported methods use one namespace across Go packages.
         if is_exported(name) {
             break;
@@ -66,7 +66,7 @@ pub(in crate::semantic::rename) fn method_destinations(
     let mut seen = HashSet::new();
     let mut result = MethodDestinations::default();
     while let Some(package) = pending.pop() {
-        if !seen.insert(&package.id) {
+        if !seen.insert(package.id()) {
             continue;
         }
         pending.extend(workspace.direct_importers(package));
@@ -78,7 +78,7 @@ pub(in crate::semantic::rename) fn method_destinations(
                 let mut insert = |pointer| {
                     let selection = Selection {
                         namespace: namespace.clone(),
-                        package: package.id.clone(),
+                        package: package.id().to_owned(),
                         receiver: receiver.name.clone(),
                         pointer,
                     };

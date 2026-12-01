@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -123,21 +125,26 @@ impl Context {
         let mut hash = Sha256::new();
         part(&mut hash, &self.build);
         for name in [
-            &package.raw_import_path,
-            &package.raw_for_test,
-            &package.name,
+            package.raw_import_path.as_ref(),
+            package.raw_for_test.as_deref().unwrap_or(""),
+            package.name(),
         ] {
             part(&mut hash, name.as_bytes());
         }
         path(&mut hash, &package.directory);
         part(&mut hash, &[u8::from(package.external)]);
-        for file in &package.files {
+        for file in workspace.package_files(package) {
             path(&mut hash, file);
         }
-        let imports: BTreeMap<_, _> = package.import_map.iter().collect();
+        let mut imports: Vec<_> = package
+            .import_map
+            .iter()
+            .map(|&(name, target)| (workspace.names.value(name).as_ref(), target))
+            .collect();
+        imports.sort_unstable_by_key(|&(import, _)| import);
         for (import, resolved) in imports {
             part(&mut hash, import.as_bytes());
-            if let Some(target) = resolved.as_ref().and_then(|id| workspace.packages.get(id)) {
+            if let Some(target) = resolved.map(|id| &workspace.packages[id.index()]) {
                 part(&mut hash, target.raw_import_path.as_bytes());
                 path(&mut hash, &target.directory);
             } else {

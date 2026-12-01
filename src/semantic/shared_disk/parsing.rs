@@ -3,6 +3,8 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
+const INLINE_IMPLEMENTATION_DECLARATION_BYTES: usize = 64 * 1024;
+
 struct DeclarationPublication {
     retired: Retired<ContentKey, DeclarationProjection>,
     pool: CacheKind,
@@ -25,15 +27,46 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
+        self.project_snapshot(parser, path, text, cancelled, probe, false, false)
+    }
+
+    pub(in crate::semantic) fn implementation_declarations_snapshot(
+        &self,
+        parser: &mut Parser,
+        path: &Path,
+        text: NavigationText,
+        cancelled: Option<&AtomicBool>,
+        probe: Option<&NavigationProbe>,
+        stub_checked: bool,
+    ) -> Result<PreparedDeclarations> {
+        let inline = text.text.len() <= INLINE_IMPLEMENTATION_DECLARATION_BYTES;
+        self.project_snapshot(parser, path, text, cancelled, probe, inline, stub_checked)
+    }
+
+    fn project_snapshot(
+        &self,
+        parser: &mut Parser,
+        path: &Path,
+        text: NavigationText,
+        cancelled: Option<&AtomicBool>,
+        probe: Option<&NavigationProbe>,
+        inline: bool,
+        stub_checked: bool,
+    ) -> Result<PreparedDeclarations> {
         let key = ContentKey::new(&text);
         let mut produced = false;
         let declarations =
-            self.project_declarations(path, &key, cancelled, probe, |slot, trace| {
+            self.project_declarations(path, &key, cancelled, probe, inline, |slot, trace| {
                 produced = true;
+                // A postings or exact read has already checked this file's
+                // Stub. Revisit it when another reader has since offered one.
+                let ticket = text.read_ticket.as_ref().filter(|ticket| {
+                    !stub_checked || self.has_pending_or_ready_file_stub(&ticket.key)
+                });
                 let produce = self.declaration_job(
                     path.to_owned(),
                     key.clone(),
-                    text.read_ticket.clone(),
+                    ticket.cloned(),
                     trace,
                 );
                 Self::dispatch_parse(parser, slot, trace, produce)
@@ -50,7 +83,7 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Arc<SharedDeclarations>> {
         let key = ContentKey::for_source(source);
-        self.project_declarations(&source.path, &key, cancelled, None, |slot, trace| {
+        self.project_declarations(&source.path, &key, cancelled, None, false, |slot, trace| {
             let abort = self.abort_parse(&key, DeclarationProducer::Stub);
             let produce = move |source: &IndexedSource, cache: &Self, key: &ContentKey| {
                 let mut abort = abort;
@@ -89,6 +122,7 @@ impl SharedDiskCache {
         key: &ContentKey,
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
+        inline: bool,
         produce: impl FnOnce(Option<LoadSlot>, Option<FlightTrace>) -> Result<()>,
     ) -> Result<Arc<SharedDeclarations>> {
         loop {
@@ -97,7 +131,14 @@ impl SharedDiskCache {
             let request = {
                 let mut parsed = self.parsed.lock().unwrap();
                 parsed.request_declarations(key, &self.wake.0, DeclarationProducer::Stub, || {
-                    self.reserve_for(cancelled, &mut slot)
+                    // The implementation worker already has a parser. Avoid a
+                    // second worker dispatch for a bounded source, while
+                    // keeping shared flights and cancellable joins.
+                    if inline {
+                        Ok(())
+                    } else {
+                        self.reserve_for(cancelled, &mut slot)
+                    }
                 })
             };
             request.trace(Artifact::Declarations);
@@ -279,7 +320,14 @@ impl SharedDiskCache {
 
         #[cfg(test)]
         self.test_event(&path_key(path), CacheEvent::Declarations);
-        let projected = scan_function_bodies(key.disk_text())
+        // Generated tables can be megabytes of declarations without any
+        // function bodies. The same syntax checks still run on the full tree.
+        let bodies = if key.disk_text().contains("func") {
+            scan_function_bodies(key.disk_text())
+        } else {
+            Some(Vec::new())
+        };
+        let projected = bodies
             .map(|bodies| {
                 self.note_stub_parse(path);
                 let mode = if bodies.is_empty() {

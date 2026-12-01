@@ -18,8 +18,21 @@ const PRESENTATION_ENTRIES: usize = 1024;
 const PRESENTATION_BYTES: usize = 32 * 1024 * 1024;
 type PresentationFlight = Flight<Arc<SharedPresentation>>;
 
+fn presentation_key(
+    content: &ContentKey,
+    ticket: Option<&FileReadTicket>,
+) -> Option<ProjectionContentKey> {
+    // A captured scan still carries the SHA-256 of its own bytes. Reuse the
+    // projection for that exact revision without keeping the source text.
+    let verified = ticket.and_then(ProjectionContentKey::verified_ticket);
+    verified.or_else(|| {
+        (!ticket.is_some_and(FileReadTicket::is_scanned))
+            .then(|| ProjectionContentKey::Exact(content.clone()))
+    })
+}
+
 pub(super) struct PresentationCache {
-    cached: Lru<ContentKey, Arc<SharedPresentation>>,
+    cached: Lru<ProjectionContentKey, Arc<SharedPresentation>>,
     loading: HashMap<ContentKey, Arc<PresentationFlight>>,
     overlays: ActiveOverlays,
 }
@@ -41,17 +54,22 @@ impl PresentationCache {
         source: Option<&IndexedSource>,
     ) -> Option<(ContentKey, Arc<SharedPresentation>)> {
         let previous = self.overlays.update(path, source)?;
-        self.cached.remove_entry(&previous)
+        self.cached
+            .remove(&ProjectionContentKey::Exact(previous.clone()))
+            .map(|display| (previous, display))
     }
 
     pub(super) fn request(
         &mut self,
         key: &ContentKey,
+        ticket: Option<&FileReadTicket>,
         wake: &Sender<()>,
         reserve: impl FnOnce() -> Result<(), SharedLoadPending>,
     ) -> SourceRequest<Arc<SharedPresentation>> {
-        if let Some(presentation) = self.cached.get(key) {
-            return SourceRequest::Cached(presentation.clone());
+        if let Some(cached) = presentation_key(key, ticket)
+            && let Some(display) = self.cached.get(&cached)
+        {
+            return SourceRequest::Cached(display.clone());
         }
         if let Some(flight) = self.loading.get(key) {
             return SourceRequest::Join(flight.clone());
@@ -71,19 +89,22 @@ impl PresentationCache {
     fn finish(
         &mut self,
         key: ContentKey,
+        cached: Option<ProjectionContentKey>,
         result: Result<Arc<SharedPresentation>>,
     ) -> (
-        Retired<ContentKey, Arc<SharedPresentation>>,
+        Retired<ProjectionContentKey, Arc<SharedPresentation>>,
         Arc<PresentationFlight>,
     ) {
         let flight = self
             .loading
             .remove(&key)
             .expect("registered display flight");
-        let retired = match &result {
-            Ok(display) if self.overlays.admits(&key) => {
-                let weight = display.cache_weight().saturating_add(key.source_capacity());
-                self.cached.insert(key, display.clone(), weight)
+        let retired = match (&result, cached) {
+            (Ok(display), Some(cached)) if self.overlays.admits(&key) => {
+                let weight = display
+                    .cache_weight()
+                    .saturating_add(cached.source_weight());
+                self.cached.insert(cached, display.clone(), weight)
             }
             _ => Retired::empty(),
         };
@@ -93,6 +114,68 @@ impl PresentationCache {
 }
 
 impl SharedDiskCache {
+    pub(in crate::semantic) fn attach_presentation_proof(
+        &self,
+        path: &Path,
+        text: &mut NavigationText,
+        stub: &FileReadTicket,
+    ) -> Result<()> {
+        if let Some(ticket) = &mut text.read_ticket
+            && !ticket.captured
+            && ticket.persistent_revision.is_none()
+            && let Some(saved) = stub.persistent_revision
+            && ticket.same_revision(stub)
+        {
+            self.validate_stub_ticket_text(path, stub, &text.text)?;
+            ticket.persistent_revision = Some(saved);
+        }
+        Ok(())
+    }
+
+    pub(in crate::semantic) fn stub_presentation(
+        &self,
+        path: &Path,
+        ticket: &FileReadTicket,
+        memo: Option<&QueryReadMemo>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<Arc<SharedPresentation>>> {
+        let Some(saved) = ticket.persistent_revision else {
+            return Ok(None);
+        };
+        if ticket.captured || ticket.key != path_key(path) {
+            return Ok(None);
+        }
+        let fresh_stub = memo.is_some_and(|memo| memo.verified_stub_in_request(ticket));
+        if !fresh_stub && saved.journal.is_none() {
+            return Ok(None);
+        }
+        let key = ProjectionContentKey::verified_ticket(ticket).expect("Stub revision");
+        let mut cache = match memo {
+            Some(_) => self.presentation.foreground()?,
+            None => self.presentation.lock().unwrap(),
+        };
+        let display = cache.cached.get(&key).cloned();
+        drop(cache);
+        let Some(display) = display else {
+            return Ok(None);
+        };
+        let verified = if fresh_stub {
+            self.generation() == ticket.generation
+        } else if let Some(memo) = memo {
+            self.verify_presentation_foreground(path, &key, ticket, memo)?
+        } else {
+            check_cancelled(cancelled.unwrap_or(&SHARED_LOAD))?;
+            let generation = self.generation();
+            let verified = ticket.confirms_presentation(path);
+            check_cancelled(cancelled.unwrap_or(&SHARED_LOAD))?;
+            verified && self.generation() == generation
+        };
+        if verified {
+            trace::lookup(Artifact::Presentation, telemetry::DiskLookup::Hit, None);
+        }
+        Ok(verified.then_some(display))
+    }
+
     #[cfg(test)]
     pub(in crate::semantic) fn clear_presentation_cache(&self) {
         let mut presentation = self.presentation.lock().unwrap();
@@ -131,7 +214,7 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Arc<SharedPresentation>> {
         let key = ContentKey::for_source(source);
-        self.project_presentation(parser, &source.path, &key, Some(source), cancelled)
+        self.project_presentation(parser, &source.path, &key, None, Some(source), cancelled)
     }
 
     pub(in crate::semantic) fn presentation_snapshot(
@@ -141,7 +224,14 @@ impl SharedDiskCache {
         text: &NavigationText,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Arc<SharedPresentation>> {
-        self.project_presentation(parser, path, &ContentKey::new(text), None, cancelled)
+        self.project_presentation(
+            parser,
+            path,
+            &ContentKey::new(text),
+            text.read_ticket.as_ref(),
+            None,
+            cancelled,
+        )
     }
 
     fn project_presentation(
@@ -149,23 +239,26 @@ impl SharedDiskCache {
         parser: &mut Parser,
         path: &Path,
         key: &ContentKey,
+        ticket: Option<&FileReadTicket>,
         overlay: Option<&IndexedSource>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Arc<SharedPresentation>> {
         loop {
             check_cancelled(cancelled.unwrap_or(&SHARED_LOAD))?;
             let mut slot = None;
-            let request = self
-                .presentation
-                .lock()
-                .unwrap()
-                .request(key, &self.wake.0, || self.reserve_for(cancelled, &mut slot));
+            let request =
+                self.presentation
+                    .lock()
+                    .unwrap()
+                    .request(key, ticket, &self.wake.0, || {
+                        self.reserve_for(cancelled, &mut slot)
+                    });
             request.trace(Artifact::Presentation);
             match request {
                 SourceRequest::Cached(display) => return Ok(display),
                 SourceRequest::Join(flight) => return flight.wait(cancelled),
                 SourceRequest::Produce(flight) => {
-                    let job = self.presentation_job(path, key, overlay, flight.trace);
+                    let job = self.presentation_job(path, key, ticket, overlay, flight.trace);
                     if let Some(slot) = slot {
                         slot.submit_traced(flight.trace, Box::new(job))?;
                     } else {
@@ -182,12 +275,14 @@ impl SharedDiskCache {
         &self,
         path: &Path,
         key: &ContentKey,
+        ticket: Option<&FileReadTicket>,
         overlay: Option<&IndexedSource>,
         trace: Option<FlightTrace>,
     ) -> impl FnOnce(&mut Parser) + Send + 'static + use<> {
         let cache = self.clone();
         let path = path.to_owned();
         let key = key.clone();
+        let ticket = ticket.cloned();
         let overlay = overlay.map(IndexedSource::revision);
         let abort = AbortOnDrop(Some({
             let cache = cache.presentation.clone();
@@ -204,7 +299,19 @@ impl SharedDiskCache {
         move |parser| {
             let mut abort = abort;
             let result = cache.build_presentation(parser, &path, &key, overlay, trace);
-            let (retired, _flight) = cache.presentation.lock().unwrap().finish(key, result);
+            let current = ticket
+                .as_ref()
+                .is_none_or(|ticket| ticket.captured || cache.generation() == ticket.generation);
+            let cached = if current {
+                presentation_key(&key, ticket.as_ref())
+            } else {
+                None
+            };
+            let (retired, _flight) = cache
+                .presentation
+                .lock()
+                .unwrap()
+                .finish(key, cached, result);
             abort.0.take();
             retired.report(CacheKind::Presentation);
         }
@@ -265,6 +372,17 @@ impl SharedDiskCache {
             let mut display = SharedPresentation::collect(&source, &SHARED_LOAD)?;
             display.recovered_without_ast = recovered_without_ast;
             Ok(Arc::new(display))
+        })
+    }
+}
+
+impl FileReadTicket {
+    pub(super) fn confirms_presentation(&self, path: &Path) -> bool {
+        self.persistent_revision.is_some_and(|saved| {
+            persistent::SourceProbe::open(path, &self.key).is_ok_and(|source| {
+                source.metadata().ok().map(FileObservation::from_metadata) == Some(self.observation)
+                    && source.confirms_strong(saved)
+            })
         })
     }
 }
@@ -498,7 +616,7 @@ mod tests {
             .lock()
             .unwrap()
             .cached
-            .peek(key)
+            .peek(&ProjectionContentKey::Exact(key.clone()))
             .is_some();
         (ordinary, large, presentation)
     }
@@ -631,12 +749,12 @@ mod tests {
             .presentation
             .lock()
             .unwrap()
-            .request(&old_key, &cache.wake.0, || Ok(()))
+            .request(&old_key, None, &cache.wake.0, || Ok(()))
         else {
             panic!("first overlay presentation request must produce");
         };
         let presentation =
-            cache.presentation_job(&path, &old_key, Some(&old), presentation_flight.trace);
+            cache.presentation_job(&path, &old_key, None, Some(&old), presentation_flight.trace);
         engine.close(&path);
         engine
             .open(path.clone(), "package p\nvar New int\n".to_owned(), 1)
@@ -751,23 +869,29 @@ mod tests {
             .range;
         let text = prepared.text.unwrap();
         let key = ContentKey::new(&text);
+        let ticket = text.read_ticket.as_ref();
 
         let flight = {
             let mut pool = cache.presentation.lock().unwrap();
-            assert!(pool.cached.peek(&key).is_none());
-            let SourceRequest::Produce(flight) = pool.request(&key, &cache.wake.0, || Ok(()))
+            assert!(
+                pool.cached
+                    .peek(&presentation_key(&key, ticket).unwrap())
+                    .is_none()
+            );
+            let SourceRequest::Produce(flight) =
+                pool.request(&key, ticket, &cache.wake.0, || Ok(()))
             else {
                 panic!("first display request must produce");
             };
-            let SourceRequest::Join(waiter) =
-                pool.request(&key, &cache.wake.0, || panic!("no slot needed to join"))
-            else {
+            let SourceRequest::Join(waiter) = pool.request(&key, ticket, &cache.wake.0, || {
+                panic!("no slot needed to join")
+            }) else {
                 panic!("concurrent display request must join");
             };
             assert!(Arc::ptr_eq(&flight, &waiter));
             flight
         };
-        cache.presentation_job(&file, &key, None, flight.trace)(&mut parser);
+        cache.presentation_job(&file, &key, ticket, None, flight.trace)(&mut parser);
         let display = flight.wait(None).unwrap();
         let cached = cache
             .presentation_snapshot(&mut parser, &file, &text, None)
@@ -797,12 +921,14 @@ mod tests {
         let texts = files
             .each_ref()
             .map(|file| cache.read(file, None, None).unwrap());
-        let keys = texts.each_ref().map(ContentKey::new);
+        let keys = texts.each_ref().map(|text| {
+            presentation_key(&ContentKey::new(text), text.read_ticket.as_ref()).unwrap()
+        });
 
         let display = cache
             .presentation_snapshot(&mut parser, &files[0], &texts[0], None)
             .unwrap();
-        let weight = display.cache_weight() + keys[0].source_capacity();
+        let weight = display.cache_weight() + keys[0].source_weight();
         for (entries, bytes) in [(2, usize::MAX), (usize::MAX, 2 * weight)] {
             cache.presentation.lock().unwrap().cached = Lru::new(entries, bytes);
             for ordinal in [0, 1, 0, 2] {
@@ -831,6 +957,90 @@ mod tests {
                 .peek(&keys[0])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn live_display_keeps_its_digest_and_releases_scanned_source_bytes() {
+        let project = TestProject::new();
+        let file = project.write(
+            "sample.go",
+            "package sample\n\n// Value is documented.\nvar Value int\n",
+        );
+        let cache = SharedDiskCache::default();
+        let mut parser = super::super::tests::parser();
+        let (text, _) = cache.read_scan(&file, None, None).unwrap();
+        let ticket = text.read_ticket.as_ref().unwrap().clone();
+        let source = Arc::downgrade(&text.text);
+        let key = ProjectionContentKey::verified_ticket(&ticket).unwrap();
+        let captured = text.clone().capture();
+        let display = cache
+            .presentation_snapshot(&mut parser, &file, &captured, None)
+            .unwrap();
+        let reused = cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&display, &reused));
+        drop(captured);
+        drop(text);
+        assert!(source.upgrade().is_none());
+        {
+            let presentations = cache.presentation.lock().unwrap();
+            assert!(Arc::ptr_eq(
+                &display,
+                presentations.cached.peek(&key).unwrap()
+            ));
+            let mut wrong = ticket.clone();
+            wrong.persistent_revision.as_mut().unwrap().source_sha256 = [0; 32];
+            let wrong = ProjectionContentKey::verified_ticket(&wrong).unwrap();
+            assert!(presentations.cached.peek(&wrong).is_none());
+        }
+        let verified = cache.stub_presentation(&file, &ticket, None, None).unwrap();
+        if ticket.confirms_presentation(&file) {
+            assert!(Arc::ptr_eq(&display, &verified.unwrap()));
+        } else {
+            assert!(verified.is_none());
+        }
+    }
+
+    #[test]
+    fn scan_without_proof_delivers_display_without_retaining_its_bytes() {
+        let project = TestProject::new();
+        let file = project.write("sample.go", "package sample\nvar Value int\n");
+        let cache = SharedDiskCache::default();
+        let mut parser = super::super::tests::parser();
+        let (mut text, _) = cache.read_scan(&file, None, None).unwrap();
+        text.read_ticket.as_mut().unwrap().persistent_revision = None;
+        let source = Arc::downgrade(&text.text);
+        cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .unwrap();
+        drop(text);
+        assert!(source.upgrade().is_none());
+        assert_eq!(cache.presentation.lock().unwrap().cached.len(), 0);
+    }
+
+    #[test]
+    fn live_display_checks_exact_source_bytes_when_only_observation_matches() {
+        let project = TestProject::new();
+        let file = project.write("sample.go", "package sample\nvar Old int\n");
+        let cache = SharedDiskCache::default();
+        let mut parser = super::super::tests::parser();
+        let text = cache.read(&file, None, None).unwrap();
+        let first = cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .unwrap();
+
+        let mut rewritten = text.clone();
+        rewritten.text = Arc::new("package sample\nvar New int\n".into());
+        let second = cache
+            .presentation_snapshot(&mut parser, &file, &rewritten, None)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        let first_again = cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .unwrap();
+        assert_eq!(first_again.workspace_symbols, first.workspace_symbols);
+        assert_ne!(second.workspace_symbols, first.workspace_symbols);
     }
 
     #[test]

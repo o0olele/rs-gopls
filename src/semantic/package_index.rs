@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -10,6 +9,7 @@ use anyhow::Result;
 use lsp_types::Range;
 
 use super::diagnostics::DiagnosticPackageNames;
+use super::index::PackageSources;
 use super::shared_disk::SharedDeclarations;
 use super::source::check_cancelled;
 use crate::symbols::{FileSymbols, SymbolKind};
@@ -68,7 +68,7 @@ impl PackageDeclKey {
         origin: PackageDeclOrigin,
     ) -> Self {
         let (directory, name) = package.directory_and_name();
-        let imports = package.diagnostic_import_paths().chain(
+        let imports = workspace.diagnostic_import_paths(package).chain(
             files
                 .iter()
                 .flat_map(|file| file.declarations.index.imports.iter())
@@ -77,7 +77,7 @@ impl PackageDeclKey {
         let imports = imports
             .map(|path| {
                 let target = workspace.resolve_import(package, path);
-                (path.to_owned(), target.map(|target| target.id.clone()))
+                (path.to_owned(), target.map(|target| target.id().to_owned()))
             })
             .collect();
         let environment = workspace.build_environment();
@@ -88,7 +88,7 @@ impl PackageDeclKey {
             .map(|(ordinal, file)| (ordinal, file.path.clone()))
             .collect();
         Self {
-            id: package.id.clone(),
+            id: package.id().to_owned(),
             directory: directory.to_owned(),
             name: name.to_owned(),
             origin,
@@ -214,19 +214,19 @@ impl PackageLookup<&str> {
 
 pub(super) enum PackageLookupFiles<'a> {
     Indexed(Arc<PackageDeclIndex>),
-    All(Cow<'a, [PathBuf]>),
+    All(PackageSources<'a>),
 }
 
 impl PackageLookupFiles<'_> {
     pub(super) fn iter(&self, lookup: PackageLookup<&str>) -> impl Iterator<Item = &Path> {
         let (candidates, paths, fallback) = match self {
-            Self::Indexed(index) => (index.candidates(lookup), index.files.as_slice(), &[][..]),
-            Self::All(files) => (&[][..], &[][..], files.as_ref()),
+            Self::Indexed(index) => (index.candidates(lookup), index.files.as_slice(), None),
+            Self::All(files) => (&[][..], &[][..], Some(files.iter())),
         };
         candidates
             .iter()
             .map(move |&ordinal| paths[ordinal as usize].as_path())
-            .chain(fallback.iter().map(PathBuf::as_path))
+            .chain(fallback.into_iter().flatten())
     }
 }
 
@@ -606,7 +606,7 @@ mod tests {
             let mut snapshot = engine.snapshot();
             let workspace = snapshot.workspace().unwrap();
             let package = workspace.package(id).unwrap();
-            assert!(package.files.contains(&missing));
+            assert!(workspace.package_files(package).any(|file| file == missing));
             assert!(
                 snapshot
                     .diagnostic_resolver(workspace, None)

@@ -17,7 +17,7 @@ use super::{
 };
 use crate::go_environment::GoEnvironment;
 use crate::semantic::index::{CachedNavigationText, ImplementationRead, IndexedSourceRevision};
-use crate::semantic::shared_disk::SharedDiskCache;
+use crate::semantic::shared_disk::{SharedDiskCache, defer_stub_writes};
 use crate::semantic::source::check_cancelled;
 use crate::semantic::{Engine, EngineState, GraphChanges, QueryProgress, SemanticTask};
 use crate::telemetry;
@@ -395,6 +395,7 @@ impl WorkerInput {
         postings: impl FnOnce() -> Result<Arc<TypePostings>>,
     ) -> Result<WorkerOutput> {
         check_cancelled(cancelled)?;
+        let _deferred_writes = defer_stub_writes();
         let mut state = EngineState::new(self.roots, self.environment, self.shared_disk);
         state.workspace = Some(self.workspace.clone());
         state.graph_changes = GraphChanges::Clean;

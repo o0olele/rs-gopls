@@ -8,7 +8,8 @@ use lsp_types::{Position, Range};
 use tree_sitter::Node;
 
 use super::index::{
-    ImplementationRead, IndexedSource, active_package, unreadable_candidate_source,
+    IMPLEMENTATION_PREFETCH_FILES, ImplementationRead, IndexedSource, active_package,
+    unreadable_candidate_source,
 };
 use super::query::{QueryProgress, SemanticTask};
 use super::resolver::{Resolver, TypeIdentity, TypeKind, is_exported};
@@ -32,9 +33,9 @@ pub(super) mod method_sets;
 pub(super) mod stats;
 mod worker;
 
-pub(super) use candidates::{InterfaceSources, TypePostings};
 use candidates::{CandidatePackages, CandidateTypes, PackageProbeKey};
-use interface_index::{IndexedInterface, InterfaceIndex};
+pub(super) use candidates::{InterfaceSources, TypePostings};
+use interface_index::{InterfaceCandidates, InterfaceIndex, InterfaceIndexBuilder};
 use lexical_scope::ImplementationScope;
 pub(in crate::semantic) use method_sets::RenameMethod;
 use method_sets::{InterfaceMethods, MethodKey, MethodShape};
@@ -96,7 +97,7 @@ impl ImplementationCache {
         self.results.clear();
         self.contracts.clear();
         self.packages.clear();
-        self.interfaces.clear();
+        self.clear_interfaces();
     }
 
     fn remember(&mut self, key: QueryKey, result: Vec<Location>) {
@@ -119,7 +120,7 @@ impl ImplementationCache {
             return;
         }
         // Method signatures in this index can contain declaration ranges.
-        self.interfaces.clear();
+        self.clear_interfaces();
         self.contracts.clear();
         self.results = std::mem::take(&mut self.results)
             .into_iter()
@@ -136,6 +137,13 @@ impl ImplementationCache {
                 Some(((query_path, position, hierarchy), locations))
             })
             .collect();
+    }
+
+    fn clear_interfaces(&mut self) {
+        if !self.interfaces.is_empty() && stats::index_memory_enabled() {
+            crate::telemetry::event!("interface_index_reset", {"indexes": self.interfaces.len()});
+        }
+        self.interfaces.clear();
     }
 }
 
@@ -284,11 +292,12 @@ impl Direction {
 struct PackageSearch {
     id: String,
     files: Vec<PathBuf>,
+    prefetch_at: Option<usize>,
     direct_owners: HashSet<String>,
     candidate_names: Option<HashSet<String>>,
     candidates: Vec<Candidate>,
-    interface_index: Option<InterfaceIndex>,
-    indexed_interfaces: Vec<Arc<IndexedInterface>>,
+    interface_index: Option<InterfaceIndexBuilder>,
+    indexed_interfaces: Option<InterfaceCandidates>,
 }
 
 struct Candidate {
@@ -529,7 +538,7 @@ impl ImplementationSearch {
                     matches.push((file.to_owned(), symbol.range));
                 }
                 Direction::Interfaces {
-                    package_id: subject.owner.package.id.clone(),
+                    package_id: subject.owner.package.id().to_owned(),
                     name: name.clone(),
                     shapes: Some(required.method_shapes().collect()),
                 }
@@ -550,7 +559,7 @@ impl ImplementationSearch {
                 return Ok(None);
             }
             Direction::Interfaces {
-                package_id: subject.owner.package.id.clone(),
+                package_id: subject.owner.package.id().to_owned(),
                 name: name.clone(),
                 shapes,
             }
@@ -615,7 +624,7 @@ impl ImplementationSearch {
                             && (!package_only
                                 || candidate.directory_and_name() == package.directory_and_name())
                     })
-                    .map(|candidate| candidate.id.clone())
+                    .map(|candidate| candidate.id().to_owned())
                     .collect();
                 (packages, None)
             }
@@ -660,7 +669,10 @@ impl ImplementationSearch {
                 .package_in_group_by_import(group, package.import_path())
                 .filter(|candidate| {
                     candidate.directory_and_name() == package.directory_and_name()
-                        && candidate.files.iter().any(|file| path_key(file) == key.0)
+                        && resolver
+                            .workspace
+                            .package_files(candidate)
+                            .any(|file| path_key(file) == key.0)
                 })
             else {
                 return Ok(None);
@@ -699,7 +711,7 @@ impl ImplementationSearch {
             interface_contract: true,
             groups: vec![group],
             direction: Direction::Interfaces {
-                package_id: package.id.clone(),
+                package_id: package.id().to_owned(),
                 name: owner,
                 shapes: None,
             },
@@ -804,6 +816,13 @@ impl SemanticTask<Vec<Location>> for ImplementationSearch {
                 }
             }
             let postings = sources.postings().expect("completed implementation index");
+            resolver.memoize_implementation();
+            resolver.indexes.attach_implementation_read(&mut self.read);
+            let proof = resolver
+                .indexes
+                .set_implementation_probe_sources(postings.disk_proofs.clone());
+            resolver.indexes.detach_implementation_read(&mut self.read);
+            proof?;
             self.select_packages(workspace, &postings, &mut engine.implementation_cache);
             return Ok(false);
         }
@@ -894,16 +913,20 @@ impl ImplementationSearch {
                     None if existing.is_some() => (Vec::new(), None),
                     None => (resolver.indexes.files(package).into_owned(), None),
                 };
+                let prefetch_at = (!files.is_empty()
+                    && resolver.indexes.prefetch_implementation_package(package))
+                .then_some(files.len());
                 self.current = Some(PackageSearch {
                     id,
                     files,
+                    prefetch_at,
                     direct_owners: HashSet::new(),
                     candidate_names,
                     candidates: Vec::new(),
                     interface_index: (index_interfaces && existing.is_none())
-                        .then(InterfaceIndex::default),
+                        .then(InterfaceIndexBuilder::default),
                     indexed_interfaces: existing
-                        .map_or_else(Vec::new, |index| index.candidates(receiver_shapes)),
+                        .map(|index| Arc::clone(index).candidates(receiver_shapes)),
                 });
             }
             let current = self.current.as_mut().expect("initialized package search");
@@ -916,6 +939,16 @@ impl ImplementationSearch {
                 .indexes
                 .implementation_parse_time
                 .unwrap_or_default();
+            if current.prefetch_at == Some(current.files.len()) {
+                resolver.indexes.prefetch_implementation_files(
+                    current.files.iter().rev().map(PathBuf::as_path),
+                )?;
+                current.prefetch_at = current
+                    .files
+                    .len()
+                    .checked_sub(IMPLEMENTATION_PREFETCH_FILES)
+                    .filter(|remaining| *remaining != 0);
+            }
             if let Some(file) = current.files.pop() {
                 if let Some(stats) = &mut self.stats {
                     stats.candidate_files += 1;
@@ -956,22 +989,31 @@ impl ImplementationSearch {
                     }
                 }
             } else if let Some(index) = current.interface_index.take() {
-                current.indexed_interfaces = index.candidates(receiver_shapes);
+                let index = Arc::new(index.finish(|| resolver.check_cancelled())?);
                 if resolver.indexes.implementation_read_is_complete() {
+                    index.report_memory(
+                        &current.id,
+                        hierarchy.map(|direction| match direction {
+                            TypeHierarchyDirection::Super => "super",
+                            TypeHierarchyDirection::Sub => "sub",
+                        }),
+                    );
                     cache
                         .interfaces
-                        .insert((current.id.clone(), hierarchy), Arc::new(index));
+                        .insert((current.id.clone(), hierarchy), Arc::clone(&index));
                 }
-            } else if let Some(candidate) = current.indexed_interfaces.pop() {
-                if let Some(package) = workspace.package(&current.id)
-                    && let Some(target) = resolver.match_interface(
-                        package,
-                        self,
-                        &candidate.methods,
-                        &candidate.location,
-                    )?
-                {
-                    self.matches.push(target);
+                current.indexed_interfaces = Some(index.candidates(receiver_shapes));
+            } else if let Some(mut interfaces) = current.indexed_interfaces.take() {
+                if let Some((methods, location)) = interfaces.next() {
+                    if let Some(package) = workspace.package(&current.id)
+                        && let Some(target) =
+                            resolver.match_interface(package, self, methods, location)?
+                    {
+                        self.matches.push(target);
+                    }
+                    self.current.as_mut().unwrap().indexed_interfaces = Some(interfaces);
+                } else {
+                    self.current = None;
                 }
             } else {
                 self.current = None;
@@ -1189,7 +1231,12 @@ impl<'w> Resolver<'w, '_> {
                 let Some(required) = self.interface_methods(&ty)? else {
                     return Ok(None);
                 };
-                return self.match_interface(package, search, &required, &candidate.location);
+                return self.match_interface(
+                    package,
+                    search,
+                    &required,
+                    (&candidate.location.0, candidate.location.1),
+                );
             }
         };
         Ok(target.filter(|target| !same_location(target, &search.declaration)))
@@ -1200,7 +1247,7 @@ impl<'w> Resolver<'w, '_> {
         package: &'w Package,
         search: &ImplementationSearch,
         required: &InterfaceMethods,
-        location: &Location,
+        (file, range): (&Path, Range),
     ) -> Result<Option<Location>> {
         let Direction::Interfaces {
             package_id, name, ..
@@ -1212,7 +1259,7 @@ impl<'w> Resolver<'w, '_> {
             return Ok(None);
         };
         let (_, _, hierarchy) = search.key;
-        if same_location(location, &search.declaration)
+        if (range == search.declaration.1 && path_key(file) == path_key(&search.declaration.0))
             || (hierarchy.is_none()
                 && owner.directory_and_name() != package.directory_and_name()
                 && !required.method_names().any(is_exported))
@@ -1238,7 +1285,7 @@ impl<'w> Resolver<'w, '_> {
         }
         let target = match selected {
             Some(method) => required.location(method),
-            None => Some(location.clone()),
+            None => Some((file.to_owned(), range)),
         };
         Ok(target.filter(|target| !same_location(target, &search.declaration)))
     }
