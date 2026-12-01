@@ -22,6 +22,7 @@ use super::index::{
     IndexedSource, IndexedSourceRevision, NavigationText, PreparedReferenceSource,
     ReferenceIdentifiers, text_fingerprint,
 };
+use super::large_file::LargeFileMemoryOpt;
 use super::navigation_trace::{NavigationProbe, record, sample};
 use super::package_index::{PackageDeclFile, PackageDeclIndex, PackageDeclKey};
 use super::source::{EditorNames, Source, check_cancelled};
@@ -254,6 +255,7 @@ impl Drop for OverlayReclaimer {
 
 #[derive(Clone)]
 pub(super) struct SharedDiskCache {
+    large_file_memory: LargeFileMemoryOpt,
     files: Arc<CacheLock<Files>>,
     parsed: Arc<CacheLock<Parsed>>,
     disk_generation: Arc<AtomicU64>,
@@ -831,6 +833,17 @@ impl SourceFlights {
 }
 
 impl SharedDiskCache {
+    pub(super) fn with_large_file_memory(large_file_memory: LargeFileMemoryOpt) -> Self {
+        Self {
+            large_file_memory,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn large_file_memory(&self) -> LargeFileMemoryOpt {
+        self.large_file_memory
+    }
+
     fn new(
         text_entries: usize,
         text_bytes: usize,
@@ -839,6 +852,7 @@ impl SharedDiskCache {
     ) -> Self {
         let wake = bounded(1);
         Self {
+            large_file_memory: LargeFileMemoryOpt::default(),
             files: Arc::new(CacheLock::new(
                 Files {
                     cached: Lru::new(text_entries, text_bytes),

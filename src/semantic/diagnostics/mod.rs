@@ -67,6 +67,11 @@ pub(super) fn analyze(
     stages: &mut Option<Stages>,
 ) -> Result<DiagnosticReport> {
     checkpoint(cancelled)?;
+    // Complete analysis must see the original element counts and values.
+    let full = document
+        .reparse_if_cropped(snapshot.parser(), cancelled)?
+        .map(|source| document.with_reparsed_overlay(source));
+    let document = full.as_ref().unwrap_or(document);
     let mut items = timed(stages, Stage::Syntax, || {
         syntax::collect_syntax_diagnostics(document, cancelled)
     })?;

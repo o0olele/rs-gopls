@@ -147,7 +147,7 @@ impl Engine {
         if let Some(memo) = memo {
             snapshot = snapshot.with_foreground(memo);
         }
-        let document = match snapshot.document(path) {
+        let document = match snapshot.document_at(path, position) {
             Ok(Some(document)) => document,
             Ok(None) => return Ok(QueryProgress::Ready(None)),
             Err(error)

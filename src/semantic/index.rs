@@ -240,6 +240,21 @@ impl IndexedSource {
         }
     }
 
+    pub(super) fn reparse_full(
+        &self,
+        parser: &mut Parser,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let mut full = Self::new(
+            self.source.reparse_full(parser, cancelled)?,
+            self.document_version,
+        );
+        full.open_generation = self.open_generation;
+        full.content_revision = self.content_revision;
+        full.declaration_revision = self.declaration_revision;
+        Ok(full)
+    }
+
     pub(super) fn edit(
         &mut self,
         parser: &mut Parser,
@@ -1682,16 +1697,22 @@ impl<'a> IndexReader<'a> {
             return Ok(Some(ReferenceSource::Disk(Rc::new(source.into_indexed()))));
         }
         let started = self.trace().map(|trace| (trace.clone(), Instant::now()));
+        let large_file_memory = self.shared_disk.large_file_memory();
         let elided = {
             let _parse = self.trace().map(|trace| trace.phase("tree_sitter"));
             match scan_function_bodies_cancellable(&text.text, self.cancelled)? {
-                Some(bodies) if !bodies.is_empty() => Source::try_parse_dependency_declarations(
-                    self.parser,
-                    path,
-                    text.text.clone(),
-                    &bodies,
-                    self.cancelled.unwrap_or(&UNCANCELLED),
-                )?,
+                Some(bodies)
+                    if !bodies.is_empty() || large_file_memory.applies_to(text.text.len()) =>
+                {
+                    Source::try_parse_dependency_declarations(
+                        self.parser,
+                        path,
+                        text.text.clone(),
+                        &bodies,
+                        self.cancelled.unwrap_or(&UNCANCELLED),
+                        large_file_memory,
+                    )?
+                }
                 _ => None,
             }
         };
@@ -2536,6 +2557,7 @@ impl<'a> IndexReader<'a> {
         let ticket = disk.ticket?;
         if ticket.is_captured()
             || ticket.observation().stamp != stamp
+            || revision.scalar_elided != disk.declarations.scalar_elided
             || revision.reliable_declarations != disk.declarations.reliable_declarations
             || revision.reliable_package_scope != disk.declarations.reliable_package_scope
         {
@@ -2669,6 +2691,7 @@ impl<'a> IndexReader<'a> {
         };
         let revision = PackageFileRevision {
             overlay,
+            scalar_elided: declarations.scalar_elided,
             reliable_declarations: declarations.reliable_declarations,
             reliable_package_scope: declarations.reliable_package_scope,
             content,

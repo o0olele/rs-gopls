@@ -435,31 +435,54 @@ struct Outgoing {
 }
 
 pub(super) fn responding(response: &Response) {
+    record_response(
+        &response.id,
+        response.error.as_ref().map(|error| error.code),
+        || match &response.result {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(results)) => Some(results.len()),
+            Some(_) => Some(1),
+        },
+        None,
+    );
+}
+
+pub(super) fn responding_typed(id: &RequestId, result_count: usize, response_bytes: usize) {
+    record_response(id, None, || Some(result_count), Some(response_bytes));
+}
+
+fn record_response(
+    id: &RequestId,
+    error_code: Option<i32>,
+    result_count: impl FnOnce() -> Option<usize>,
+    response_bytes: Option<usize>,
+) {
     if !telemetry::enabled() {
         return;
     }
     let Some(mut trace) =
-        REQUESTS.with_borrow_mut(|requests| requests.take_trace(&response.id, Instant::now()))
+        REQUESTS.with_borrow_mut(|requests| requests.take_trace(id, Instant::now()))
     else {
         return;
     };
-    let (outcome, result_count) = match (&response.error, &response.result) {
-        (Some(error), _) => (
-            match error.code {
+    let (outcome, result_count) = match error_code {
+        Some(code) => (
+            match code {
                 -32800 => "cancelled_-32800".into(),
                 -32801 => "content_modified_-32801".into(),
                 code => format!("error_{code}"),
             },
             0,
         ),
-        (None, None | Some(Value::Null)) => ("null".into(), 0),
-        (None, Some(Value::Array(results))) => ("ok".into(), results.len()),
-        (None, Some(_)) => ("ok".into(), 1),
+        None => match result_count() {
+            None => ("null".into(), 0),
+            Some(count) => ("ok".into(), count),
+        },
     };
     if let Some(navigation) = trace.navigation {
         navigation.finish(&outcome, result_count);
     }
-    if let Some(error) = &response.error {
+    if let Some(code) = error_code {
         discard_failed_delivery(&mut trace.fields);
         if trace.method == "textDocument/diagnostic" && trace.fields.get("delivery").is_none() {
             let fields = trace.fields.as_object_mut().unwrap();
@@ -478,7 +501,7 @@ pub(super) fn responding(response: &Response) {
             fields.insert("diagnostic_codes".into(), json!({}));
             fields.insert(
                 "delivery".into(),
-                json!(if error.code == -32801 {
+                json!(if code == -32801 {
                     "superseded"
                 } else {
                     "discarded"
@@ -488,6 +511,9 @@ pub(super) fn responding(response: &Response) {
     }
     trace.fields["outcome"] = json!(outcome);
     trace.fields["result_count"] = json!(result_count);
+    if let Some(bytes) = response_bytes {
+        trace.fields["response_bytes"] = json!(bytes);
+    }
     trace.fields["waited_workspace"] = json!(trace.wait_reason.is_some());
     trace.fields["wait_reason"] = json!(trace.wait_reason);
     trace.fields["replay_count"] = json!(trace.replay_count);
@@ -507,10 +533,7 @@ pub(super) fn responding(response: &Response) {
         exec_ms: (trace.active_ms - trace.serialize_ms).max(0.0),
         serialize_ms: trace.serialize_ms,
     };
-    OUTGOING
-        .lock()
-        .unwrap()
-        .insert(response.id.clone(), outgoing);
+    OUTGOING.lock().unwrap().insert(id.clone(), outgoing);
 }
 
 #[cfg(test)]
@@ -611,13 +634,34 @@ pub(super) fn write_message(message: &Message, output: &mut impl Write) -> io::R
         }
         _ => None,
     };
+    write_traced(output, outgoing, diagnostic, |output| message.write(output))
+}
+
+pub(super) fn write_encoded_response(
+    id: &RequestId,
+    output: &mut impl Write,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    if !telemetry::enabled() {
+        return write(output);
+    }
+    let outgoing = OUTGOING.lock().unwrap().remove(id);
+    write_traced(output, outgoing, None, |output| write(output))
+}
+
+fn write_traced<W: Write>(
+    output: &mut W,
+    outgoing: Option<Outgoing>,
+    diagnostic: Option<(&'static str, Value)>,
+    write: impl FnOnce(&mut TimedWrite<'_, W>) -> io::Result<()>,
+) -> io::Result<()> {
     let start = Instant::now();
     let mut stdout = TimedWrite {
         output,
         first_write: None,
         operation: None,
     };
-    let result = message.write(&mut stdout);
+    let result = write(&mut stdout);
     let end = Instant::now();
     drop(stdout.operation);
     if let Some(mut info) = outgoing {

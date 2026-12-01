@@ -15,6 +15,9 @@ wire_fields!(EditorNames, { raw_imports, imports, files, methods });
 
 impl Wire for SharedDeclarations {
     fn write<'a>(&'a self, out: &mut Writer<'a>) -> Option<()> {
+        if self.scalar_elided {
+            return None;
+        }
         out.item(&self.reliable_declarations)?;
         out.item(&self.reliable_package_scope)?;
         out.item(&self.index)?;
@@ -43,11 +46,13 @@ impl Wire for SharedDeclarations {
         let mut declarations = Self {
             index,
             summary,
+            scalar_elided: false,
             reliable_declarations,
             reliable_package_scope,
             editor_names,
             diagnostic_imports,
             outline,
+            workspace_symbols: None,
             source_digest: Default::default(),
             initializers,
             cache_weight: 0,

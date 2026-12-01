@@ -13,6 +13,9 @@ use super::wire::{Reader, Wire, Writer};
 
 impl Wire for PackageDeclIndex {
     fn write<'a>(&'a self, out: &mut Writer<'a>) -> Option<()> {
+        if !self.persistent_eligible {
+            return None;
+        }
         out.item(&self.files)?;
         write_candidates(&self.declarations, out)?;
         write_candidates(&self.types, out)?;
@@ -77,6 +80,7 @@ impl Wire for PackageDeclIndex {
         }
         Some(Self {
             files,
+            persistent_eligible: true,
             declarations,
             types,
             type_sites,

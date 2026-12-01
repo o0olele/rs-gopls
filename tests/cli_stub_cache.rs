@@ -161,10 +161,24 @@ struct Client {
 
 impl Client {
     fn start(project: &Project, name: &str, tagged: bool) -> Self {
+        Self::start_with_large_file_memory(project, name, tagged, None)
+    }
+
+    fn start_with_large_file_memory(
+        project: &Project,
+        name: &str,
+        tagged: bool,
+        large_file_memory: Option<&str>,
+    ) -> Self {
         let log = project.root.join(format!("{name}.jsonl"));
         let workspace = project.app.parent().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_rs-gopls"));
         configure_go(&mut command, &project.root, tagged);
+        if let Some(value) = large_file_memory {
+            command.env("RS_GOPLS_LARGE_FILE_MEMORY_OPT", value);
+        } else {
+            command.env_remove("RS_GOPLS_LARGE_FILE_MEMORY_OPT");
+        }
         let mut child = command
             .current_dir(workspace)
             .env("RS_GOPLS_STUB_CACHE", "1")
@@ -433,6 +447,41 @@ fn source_digest(path: &Path) -> [u8; 32] {
     Sha256::digest(fs::read(path).unwrap()).into()
 }
 
+fn records_for_source(project: &Project, digest: &[u8; 32]) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut records = Vec::new();
+    for kind in ["file", "package"] {
+        records.extend(
+            cache_record_paths(project, kind)
+                .into_iter()
+                .filter_map(|path| {
+                    let bytes = fs::read(&path).unwrap();
+                    contains_digest(&bytes, digest).then_some((path, bytes))
+                }),
+        );
+    }
+    records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    records
+}
+
+fn large_fixture(project: &Project) -> String {
+    let mut source = String::from(LOCAL_SOURCE);
+    source.push_str("var Payload = []byte{\n    0x42,\n");
+    source.push_str(&format!("{}\n", " ".repeat(256)).repeat(2048));
+    source.push_str("    0xff,\n}\n");
+    write(&project.local, &source);
+    source
+}
+
+fn query_large_fixture(client: &mut Client, project: &Project) {
+    assert!(
+        client
+            .definition(2, &project.app, APP_SOURCE, "MissingName")
+            .is_null()
+    );
+    let definition = client.definition(3, &project.app, APP_SOURCE, "local.OnlyHere");
+    assert_location(definition, &project.local, 2, 5, "OnlyHere".len());
+}
+
 fn warm_records(project: &Project, sdk_line: usize) {
     for attempt in 0..3 {
         let mut warm = Client::start(project, &format!("warm-{attempt}"), false);
@@ -471,6 +520,49 @@ fn warm_records(project: &Project, sdk_line: usize) {
                     .is_some_and(|drops| drops > 0),
             "missing file records {missing:?}, local package published {package_published}. Storage: {storage:?}",
         );
+    }
+}
+
+#[test]
+fn large_scalar_projection_interoperates_with_v3_file_and_package_records() {
+    let project = Project::new();
+    let source = large_fixture(&project);
+    let digest = source_digest(&project.local);
+    let mut cold_on = Client::start_with_large_file_memory(&project, "cold-on", false, Some("1"));
+    query_large_fixture(&mut cold_on, &project);
+    cold_on.open(&project.local, &source, 9);
+    let definition = cold_on.definition(4, &project.local, &source, "return localValue");
+    assert_location(definition, &project.local, 3, 1, "localValue".len());
+    cold_on.notify(
+        "textDocument/didSave",
+        json!({"textDocument": {"uri": uri(&project.local)}}),
+    );
+    cold_on.finish(&[]);
+    assert!(records_for_source(&project, &digest).is_empty());
+
+    let (sdk_line, _) = position(&fs::read_to_string(&project.sdk).unwrap(), "func New(");
+    warm_records(&project, sdk_line);
+    let full_records = records_for_source(&project, &digest);
+    assert_eq!(
+        full_records.len(),
+        2,
+        "one complete file and one package record"
+    );
+    for (label, mode) in [
+        ("warm-on", Some("1")),
+        ("warm-off", Some("0")),
+        ("warm-on-again", Some("1")),
+    ] {
+        let mut client = Client::start_with_large_file_memory(&project, label, false, mode);
+        query_large_fixture(&mut client, &project);
+        let rows = client.finish(&[&project.local]);
+        assert!(completed_before(&rows, 2).iter().any(|row| {
+            row["event"] == "stub_cache"
+                && row["outcome"] == "persistent_hit"
+                && row["kind"] == "package"
+        }));
+        assert_hydrated(&rows, completed_before(&rows, 3), 0);
+        assert_eq!(records_for_source(&project, &digest), full_records);
     }
 }
 

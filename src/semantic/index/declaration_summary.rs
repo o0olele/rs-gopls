@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use tree_sitter::Node;
 
 use super::Source;
+use crate::semantic::large_file::LiteralHole;
 use crate::semantic::source::node_text;
 
 // Large generated initializers and deeply nested expressions can remain
@@ -112,7 +113,7 @@ impl DeclarationSummary {
                 return None;
             }
 
-            records.node(node, &source.text, body, 0)?;
+            records.node(node, &source.text, body, source.scalar_holes(), 0)?;
         }
         if !seen_package || root.is_error() {
             return None;
@@ -141,6 +142,7 @@ impl Records {
         node: Node<'_>,
         text: &str,
         body: Option<Node<'_>>,
+        scalar_holes: &[LiteralHole],
         depth: usize,
     ) -> Option<()> {
         if depth == DEPTH_LIMIT || self.0.len() + 4 > BYTE_LIMIT {
@@ -166,18 +168,39 @@ impl Records {
             // The resolver compares array lengths using their source spelling.
             self.text(node_text(length, text))?;
         }
+        if !scalar_holes.is_empty()
+            && node.kind() == "literal_value"
+            && let Ok(index) =
+                scalar_holes.binary_search_by_key(&(node.start_byte() + 1), |hole| hole.range.start)
+        {
+            self.scalar_hole(&scalar_holes[index])?;
+        }
         if node.child_count() == 0 {
             self.0.push(2);
             self.text(node_text(node, text))?;
         } else {
             for child in node.children(&mut node.walk()) {
-                self.node(child, text, body, depth + 1)?;
+                self.node(child, text, body, scalar_holes, depth + 1)?;
             }
         }
         if self.0.len() == BYTE_LIMIT {
             return None;
         }
         self.0.push(3);
+        Some(())
+    }
+
+    fn scalar_hole(&mut self, hole: &LiteralHole) -> Option<()> {
+        const RECORD_BYTES: usize = 2 + size_of::<u64>() + 32;
+        if self.0.len() + RECORD_BYTES > BYTE_LIMIT {
+            return None;
+        }
+        // Keep coordinates with the source revision so edits before a
+        // declaration do not affect its summary.
+        self.0.push(4);
+        self.0.push(u8::from(hole.nonempty));
+        self.0.extend((hole.range.len() as u64).to_le_bytes());
+        self.0.extend(hole.digest);
         Some(())
     }
 

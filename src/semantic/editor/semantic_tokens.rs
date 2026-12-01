@@ -117,7 +117,12 @@ fn encode_deltas(data: &mut Vec<SemanticToken>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::semantic::Engine;
+    use crate::semantic::large_file::FILE_BYTES;
+    use crate::test_support::TestProject;
 
     #[test]
     fn delta_encoding_compacts_in_place_and_keeps_the_first_equal_start() {
@@ -151,5 +156,60 @@ mod tests {
                 token(3, 1, 2, 5, 8),
             ],
         );
+    }
+
+    #[test]
+    fn cropped_literals_keep_semantic_token_coordinates_and_modifiers() {
+        let mut text = "package sample\r\nvar blob = []string{\r\n".to_owned();
+        for _ in 0..8 {
+            text.push('"');
+            text.push_str(&"x".repeat(FILE_BYTES / 8));
+            text.push_str("\",\r\n");
+        }
+        text.push_str(concat!(
+            "}\r\n",
+            "type Note struct{ Value int }\r\n",
+            "const 雪 = 1\r\n",
+            "func write(n *Note) { /* 😀 */ n.Value = len(blob) + 雪 }\r\n",
+        ));
+        let project = TestProject::new();
+        let path = project.root.join("sample.go");
+        let mut off = Engine::new(project.root.clone());
+        let mut on = Engine::with_large_file_memory_for_test(
+            project.root.clone(),
+            true,
+            FILE_BYTES,
+            262_144,
+        );
+        off.open(path.clone(), text.clone(), 1).unwrap();
+        on.open(path.clone(), text, 1).unwrap();
+        for engine in [&mut off, &mut on] {
+            let ready = engine
+                .open_parse_wake()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(
+                engine.complete_open_parse(ready).unwrap().as_deref(),
+                Some(path.as_path())
+            );
+        }
+        let mut off_snapshot = off.snapshot();
+        let full = off_snapshot.document(&path).unwrap().unwrap();
+        let mut on_snapshot = on.snapshot();
+        let cropped = on_snapshot.document(&path).unwrap().unwrap();
+        assert_eq!(cropped.indexed().scalar_holes().len(), 1);
+
+        let expected = tokens(&Editor::new(&full));
+        let actual = tokens(&Editor::new(&cropped));
+        assert_eq!(actual, expected);
+        assert_eq!(actual.result_id, None);
+        for modifier in [DECLARATION, READONLY, DEFAULT_LIBRARY, MODIFICATION] {
+            assert!(
+                actual
+                    .data
+                    .iter()
+                    .any(|token| token.token_modifiers_bitset & modifier != 0)
+            );
+        }
     }
 }

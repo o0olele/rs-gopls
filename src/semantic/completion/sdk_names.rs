@@ -320,7 +320,7 @@ pub(super) fn next_nonnewline<'a>(
     tokens.find(|token| !matches!(token, Token::Newline))
 }
 
-pub(super) enum Token<'a> {
+pub(in crate::semantic) enum Token<'a> {
     Word(&'a str),
     Punct(u8, usize),
     Newline,
@@ -328,7 +328,7 @@ pub(super) enum Token<'a> {
     Invalid,
 }
 
-pub(super) struct Tokens<'a> {
+pub(in crate::semantic) struct Tokens<'a> {
     text: &'a str,
     offset: usize,
     cancelled: Option<&'a AtomicBool>,
@@ -341,6 +341,24 @@ impl<'a> Tokens<'a> {
             offset: usize::from(text.starts_with('\u{feff}')) * 3,
             cancelled: None,
         }
+    }
+
+    pub(in crate::semantic) fn cancellable(
+        text: &'a str,
+        cancelled: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            cancelled,
+            ..Self::new(text)
+        }
+    }
+
+    pub(in crate::semantic) fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub(in crate::semantic) fn advance_to(&mut self, offset: usize) {
+        self.offset = offset;
     }
 
     fn cancelled(&self) -> bool {
@@ -366,6 +384,36 @@ impl<'a> Tokens<'a> {
         Some(length)
     }
 
+    fn end_of_line(&self, text: &str) -> Option<usize> {
+        if self.cancelled.is_none() {
+            return Some(text.find('\n').unwrap_or(text.len()));
+        }
+        self.prefix_bytes(text, |byte| byte != b'\n')
+    }
+
+    fn raw_string_end(&self, text: &str) -> Option<Option<usize>> {
+        if self.cancelled.is_none() {
+            return Some(text.find('`'));
+        }
+        let end = self.prefix_bytes(text, |byte| byte != b'`')?;
+        Some((end < text.len()).then_some(end))
+    }
+
+    fn block_comment_end(&self, text: &str) -> Option<Option<usize>> {
+        if self.cancelled.is_none() {
+            return Some(text.find("*/"));
+        }
+        for (index, pair) in text.as_bytes().windows(2).enumerate() {
+            if index & 4095 == 0 && self.cancelled() {
+                return None;
+            }
+            if pair == b"*/" {
+                return Some(Some(index));
+            }
+        }
+        Some(None)
+    }
+
     fn next_observing_comments(
         &mut self,
         mut observe: impl FnMut(usize, &'a str),
@@ -387,24 +435,24 @@ impl<'a> Tokens<'a> {
                     Token::Newline
                 }
                 b'/' if rest.starts_with("//") => {
-                    let end = rest.find('\n').unwrap_or(rest.len());
+                    let end = self.end_of_line(rest)?;
                     observe(self.offset, &rest[..end]);
                     self.offset += end;
                     continue;
                 }
                 b'/' if rest.starts_with("/*") => {
-                    let Some(end) = rest[2..].find("*/").map(|end| end + 4) else {
+                    let Some(end) = self.block_comment_end(&rest[2..])?.map(|end| end + 4) else {
                         self.offset += rest.len();
                         return Some(Token::Invalid);
                     };
                     self.offset += end;
-                    if !rest[..end].contains('\n') {
+                    if self.end_of_line(&rest[..end])? == end {
                         continue;
                     }
                     Token::Newline
                 }
                 b'`' => {
-                    let Some(end) = rest[1..].find('`').map(|end| end + 2) else {
+                    let Some(end) = self.raw_string_end(&rest[1..])?.map(|end| end + 2) else {
                         self.offset += rest.len();
                         return Some(Token::Invalid);
                     };
@@ -436,7 +484,7 @@ impl<'a> Tokens<'a> {
                         }
                     }
                     self.offset += end;
-                    if closed && !rest[..end].contains('\n') {
+                    if closed && self.end_of_line(&rest[..end])? == end {
                         Token::Literal(&rest[..end])
                     } else {
                         Token::Invalid

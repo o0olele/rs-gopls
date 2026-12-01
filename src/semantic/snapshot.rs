@@ -67,6 +67,7 @@ pub(crate) struct DocumentSnapshot<'a> {
 enum DocumentSource<'a> {
     Borrowed(&'a IndexedSource),
     Disk(IndexedSource),
+    ReparsedOverlay(IndexedSource),
 }
 
 impl Engine {
@@ -164,6 +165,31 @@ impl<'a> EngineSnapshot<'a> {
         'a: 'd,
     {
         self.navigation_document(path, None)
+    }
+
+    pub(super) fn uses_large_file_memory(&self, document: &DocumentSnapshot<'_>) -> bool {
+        self.shared_disk
+            .large_file_memory()
+            .applies_to(document.text().len())
+    }
+
+    pub(super) fn document_at<'d>(
+        &mut self,
+        path: &'d Path,
+        position: Position,
+    ) -> Result<Option<DocumentSnapshot<'d>>>
+    where
+        'a: 'd,
+    {
+        self.document(path)?
+            .map(|document| {
+                if document.indexed().scalar_hole_at(position) {
+                    document.with_full_tree(self.parser, self.completion_cancelled)
+                } else {
+                    Ok(document)
+                }
+            })
+            .transpose()
     }
 
     pub(super) fn navigation_document<'d>(
@@ -522,14 +548,47 @@ impl<'a> DocumentSnapshot<'a> {
     pub(super) fn indexed(&self) -> &IndexedSource {
         match &self.source {
             DocumentSource::Borrowed(source) => source,
-            DocumentSource::Disk(source) => source,
+            DocumentSource::Disk(source) | DocumentSource::ReparsedOverlay(source) => source,
+        }
+    }
+
+    pub(super) fn with_full_tree(
+        self,
+        parser: &mut Parser,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let Some(source) = self.reparse_if_cropped(parser, cancelled)? else {
+            return Ok(self);
+        };
+        Ok(self.with_reparsed_overlay(source))
+    }
+
+    pub(super) fn reparse_if_cropped(
+        &self,
+        parser: &mut Parser,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<IndexedSource>> {
+        let source = self.indexed();
+        if source.scalar_holes().is_empty() {
+            return Ok(None);
+        }
+        // Keep the full overlay local to the request. It shares text and line
+        // offsets with the captured revision and never enters the disk cache.
+        source.reparse_full(parser, cancelled).map(Some)
+    }
+
+    pub(super) fn with_reparsed_overlay(&self, source: IndexedSource) -> Self {
+        Self {
+            path: self.path,
+            source: DocumentSource::ReparsedOverlay(source),
+            disk_ticket: self.disk_ticket.clone(),
         }
     }
 
     pub(super) fn into_disk(self) -> Option<(IndexedSource, FileReadTicket)> {
         match self.source {
             DocumentSource::Disk(source) => Some((source, self.disk_ticket?)),
-            DocumentSource::Borrowed(_) => None,
+            DocumentSource::Borrowed(_) | DocumentSource::ReparsedOverlay(_) => None,
         }
     }
 }

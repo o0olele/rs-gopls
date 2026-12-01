@@ -552,7 +552,8 @@ fn repair(
         old_end_position: source.lines.point(replace.end),
         new_end_position: tree_sitter::Point::new(start.row, start.column + marker.len()),
     });
-    let mut repaired = parse_probe(parser, &source.path, text, Some(&tree), cancelled)?;
+    let previous_full = source.scalar_holes().is_empty().then_some(&tree);
+    let mut repaired = parse_probe(parser, &source.path, text, previous_full, cancelled)?;
     let anchor = leaf(repaired.tree.root_node(), replace.start);
     if follow
         .trim_start_matches([' ', '\t', '\r'])

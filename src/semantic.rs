@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -37,6 +37,7 @@ mod implementation;
 pub(crate) use implementation::{ImplementationRevision, StaleImplementation};
 mod index;
 mod inference_memo;
+mod large_file;
 pub(crate) mod navigation_trace;
 mod open_overlay;
 mod package_index;
@@ -57,6 +58,7 @@ use disk_selection::DiskPackageSelection;
 pub(crate) use editor::{EditorFoldingOptions, legend as semantic_tokens_legend};
 pub(crate) use editor::{HighlightInput, HighlightOutput, HighlightPreparation};
 use index::{CachedNavigationText, DiskIndex, IndexedSource, text_fingerprint};
+use large_file::LargeFileMemoryOpt;
 pub(crate) use navigation_trace::NavigationTrace;
 pub(crate) use open_overlay::OpenParseResult;
 use open_overlay::{OpenParser, PendingOpen};
@@ -216,34 +218,58 @@ impl Engine {
         self.state.shared_disk.set_hook(hook);
     }
 
+    #[cfg(test)]
     pub(crate) fn semantic_tokens_full(&mut self, path: &Path) -> Result<SemanticTokens> {
-        Ok(self
-            .snapshot()
-            .document(path)?
-            .as_ref()
-            .map_or_else(SemanticTokens::default, editor::semantic_tokens_full))
+        self.semantic_tokens_for_response(path)
+            .map(|(tokens, _)| tokens)
+    }
+
+    pub(crate) fn semantic_tokens_for_response(
+        &mut self,
+        path: &Path,
+    ) -> Result<(SemanticTokens, bool)> {
+        let mut snapshot = self.snapshot();
+        let Some(document) = snapshot.document(path)? else {
+            return Ok((SemanticTokens::default(), false));
+        };
+        let typed = snapshot.uses_large_file_memory(&document);
+        Ok((editor::semantic_tokens_full(&document), typed))
     }
 
     pub(crate) fn inlay_hints(&mut self, path: &Path, range: Range) -> Result<Vec<InlayHint>> {
-        Ok(self
-            .snapshot()
+        let mut snapshot = self.snapshot();
+        Ok(snapshot
             .document(path)?
             .as_ref()
-            .map_or_else(Vec::new, |document| editor::inlay_hints(document, range)))
+            .map_or_else(Vec::new, |document| {
+                editor::inlay_hints(document, range, snapshot.uses_large_file_memory(document))
+            }))
     }
 
+    #[cfg(test)]
     pub(crate) fn folding_ranges(
         &mut self,
         path: &Path,
         options: EditorFoldingOptions,
     ) -> Result<Vec<FoldingRange>> {
-        Ok(self
-            .snapshot()
-            .document(path)?
-            .as_ref()
-            .map_or_else(Vec::new, |document| {
-                editor::folding_ranges(document, options)
-            }))
+        self.folding_ranges_for_response(path, options)
+            .map(|(ranges, _)| ranges)
+    }
+
+    pub(crate) fn folding_ranges_for_response(
+        &mut self,
+        path: &Path,
+        options: EditorFoldingOptions,
+    ) -> Result<(Vec<FoldingRange>, bool)> {
+        let mut snapshot = self.snapshot();
+        let Some(document) = snapshot.document(path)? else {
+            return Ok((Vec::new(), false));
+        };
+        let optimized = snapshot.uses_large_file_memory(&document);
+        Ok((
+            editor::folding_ranges(&document, options, optimized),
+            optimized,
+        ))
     }
 
     #[cfg(test)]
@@ -253,11 +279,45 @@ impl Engine {
 
     #[cfg(test)]
     pub(crate) fn with_roots(roots: Vec<PathBuf>) -> Self {
-        Self::with_environment(roots, GoEnvironment::capture())
+        Self::with_shared_disk(roots, GoEnvironment::capture(), Arc::default())
     }
 
     pub(crate) fn with_environment(roots: Vec<PathBuf>, environment: GoEnvironment) -> Self {
-        Self::with_shared_disk(roots, environment, Arc::default())
+        Self::with_shared_disk(
+            roots,
+            environment,
+            Arc::new(SharedDiskCache::with_large_file_memory(
+                Self::process_large_file_memory(),
+            )),
+        )
+    }
+
+    pub(crate) fn large_file_memory_enabled() -> bool {
+        Self::process_large_file_memory().applies_to(large_file::FILE_BYTES)
+    }
+
+    fn process_large_file_memory() -> LargeFileMemoryOpt {
+        static LARGE_FILE_MEMORY: OnceLock<LargeFileMemoryOpt> = OnceLock::new();
+        *LARGE_FILE_MEMORY.get_or_init(LargeFileMemoryOpt::from_env)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_large_file_memory_for_test(
+        root: PathBuf,
+        enabled: bool,
+        file_min: usize,
+        literal_min: usize,
+    ) -> Self {
+        let config = if enabled {
+            LargeFileMemoryOpt::with_thresholds(file_min, literal_min)
+        } else {
+            LargeFileMemoryOpt::default()
+        };
+        Self::with_shared_disk(
+            vec![root],
+            GoEnvironment::capture(),
+            Arc::new(SharedDiskCache::with_large_file_memory(config)),
+        )
     }
 
     fn with_shared_disk(
@@ -289,6 +349,7 @@ impl Engine {
         if path.extension().is_some_and(|extension| extension == "go") {
             self.implementation_sources.cancel_probe();
             let key = path_key(&path);
+            let large_file_memory = self.state.shared_disk.large_file_memory();
             let new_file = !path.is_file();
             if !new_file
                 && !self.state.disk_package_selections.contains_key(&key)
@@ -347,7 +408,7 @@ impl Engine {
                     key.clone(),
                     PendingOpen {
                         path,
-                        text: OpenText::new(text),
+                        text: OpenText::new(text, large_file_memory),
                         version,
                         open_generation: revision,
                         content_revision: revision,
@@ -357,7 +418,8 @@ impl Engine {
                 self.state.declarations_changed(&key, previous_draft);
                 return self.schedule_open_parse();
             }
-            let source = SyntaxSource::parse(&mut self.state.parser, path, text, None)?;
+            let source =
+                SyntaxSource::parse_open(&mut self.state.parser, path, text, large_file_memory)?;
             let mut source = IndexedSource::new(source, Some(version));
             let previous_draft = self.state.diagnostic_draft(&key);
             let same_declarations = self.state.new_documents.contains(&key) == new_file

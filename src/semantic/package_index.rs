@@ -48,6 +48,7 @@ pub(super) enum PackageDeclOrigin {
 #[derive(Eq, Hash, PartialEq)]
 pub(super) struct PackageFileRevision {
     pub(super) overlay: Option<(u64, u64)>,
+    pub(super) scalar_elided: bool,
     pub(super) reliable_declarations: bool,
     pub(super) reliable_package_scope: bool,
     pub(super) content: DeclarationIdentity,
@@ -144,6 +145,7 @@ impl PackageDeclKey {
 /// Locations and semantic payloads come from the chosen file's current revision.
 pub(super) struct PackageDeclIndex {
     pub(super) files: Vec<PathBuf>,
+    pub(super) persistent_eligible: bool,
     pub(super) declarations: FileCandidates,
     pub(super) types: FileCandidates,
     pub(super) type_sites: Option<HashMap<String, Range>>,
@@ -240,6 +242,7 @@ impl PackageDeclIndex {
     pub(super) fn captured(file_count: usize) -> Self {
         Self {
             files: Vec::with_capacity(file_count),
+            persistent_eligible: false,
             declarations: FileCandidates::new(),
             types: FileCandidates::new(),
             type_sites: Some(HashMap::new()),
@@ -257,7 +260,9 @@ impl PackageDeclIndex {
         cancelled: &AtomicBool,
     ) -> Result<Self> {
         let mut index = Self::captured(files.len());
+        index.persistent_eligible = true;
         for file in files {
+            index.persistent_eligible &= !file.declarations.scalar_elided;
             index.push_file(
                 file.path.clone(),
                 &file.declarations.index.symbols,

@@ -106,6 +106,14 @@ $target = (cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Js
 
 Open the Go project in a trusted workspace. Run **Preferences: Open Workspace Settings (JSON)** and merge the printed entry into the workspace settings. Run **Go: Restart Language Server**, then use **Go: Locate Configured Go Tools** to check the path shown for `gopls`.
 
+Large-file memory optimization is off by default. To enable it for Go files of at least 512 KiB, merge this setting into `.vscode/settings.json` and run **Go: Restart Language Server**.
+
+```json
+{
+  "go.toolsEnvVars": { "RS_GOPLS_LARGE_FILE_MEMORY_OPT": "1" }
+}
+```
+
 To try cross-package implementation navigation, open `tools/fixtures/implementation-navigation` as the Go workspace and apply the setting above. In `api/notifier.go`, press **Ctrl+F12** on `Notifier` to see the two `Sender` types in the `email` and `sms` packages. Press it on `Notify` to see their value- and pointer-receiver methods. [Example interface](tools/fixtures/implementation-navigation/api/notifier.go)
 
 ### Generic LSP Client
@@ -159,3 +167,18 @@ In your project's `.zed/settings.json`, select Zed's built-in `gopls` adapter fo
 ```
 
 `binary.env` contributes to the server's startup environment. The session's `initialization_options.env` overrides matching startup values. Empty strings are passed to Go as supplied, so `"GOWORK": ""` overrides an inherited value and lets Go discover its workspace.
+
+Large-file memory optimization is off by default. To enable it for Go files of at least 512 KiB, add `env` to the existing `lsp.gopls.binary` entry in `.zed/settings.json` and run **editor: restart language server**.
+
+```json
+{
+  "lsp": {
+    "gopls": {
+      "binary": {
+        "path": "<RS_GOPLS_BINARY>",
+        "env": { "RS_GOPLS_LARGE_FILE_MEMORY_OPT": "1" }
+      }
+    }
+  }
+}
+```

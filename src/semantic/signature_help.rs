@@ -141,7 +141,7 @@ impl Engine {
         load_workspace: bool,
     ) -> Result<QueryProgress<Option<SignatureHelp>>> {
         let mut snapshot = self.state.snapshot(self.include_tests);
-        let document = match snapshot.document(path) {
+        let document = match snapshot.document_at(path, position) {
             Ok(Some(document)) => document,
             Ok(None) => return Ok(QueryProgress::Ready(None)),
             Err(error)

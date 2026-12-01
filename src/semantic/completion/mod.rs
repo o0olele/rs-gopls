@@ -181,6 +181,11 @@ impl EngineSnapshot<'_> {
     ) -> Result<QueryProgress<CompletionResponse, CompletionTask>> {
         let mut request = CompletionRead::new(trace.cloned());
         let cancelled = self.completion_cancelled();
+        let document = if document.indexed().scalar_hole_at(position) {
+            document.with_full_tree(self.parser(), cancelled)?
+        } else {
+            document
+        };
         let phase = trace.map(|trace| trace.phase("cursor"));
         let Some(probe) = Probe::new(&document, self.parser(), position, trace, cancelled)? else {
             return Ok(empty());

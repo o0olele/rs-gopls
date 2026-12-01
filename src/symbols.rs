@@ -266,8 +266,13 @@ pub(crate) struct FileOutline {
     pub(crate) symbols: Vec<OutlineSymbol>,
 }
 
-pub(crate) fn collect_outline(tree: &Tree, text: &str) -> FileOutline {
-    collect_outline_with(tree, text, true, true, None, || {})
+pub(crate) fn collect_outline(tree: &Tree, text: &str, limit_initializers: bool) -> FileOutline {
+    let details = if limit_initializers {
+        OutlineDetails::BoundedInitializers
+    } else {
+        OutlineDetails::Full
+    };
+    collect_outline_with(tree, text, details, true, None, || {})
 }
 
 pub(crate) struct DiagnosticOutline {
@@ -437,7 +442,8 @@ pub(crate) fn collect_diagnostic_outline(
     text: &str,
     cancelled: Option<&AtomicBool>,
 ) -> anyhow::Result<DiagnosticOutline> {
-    let outline = collect_outline_with(tree, text, false, false, cancelled, || {});
+    let outline =
+        collect_outline_with(tree, text, OutlineDetails::Omitted, false, cancelled, || {});
     diagnostic_from_outline(outline, cancelled)
 }
 
@@ -448,7 +454,7 @@ pub(crate) fn collect_workspace_symbol_projection(
     position: impl FnMut(usize) -> Position,
 ) -> anyhow::Result<WorkspaceSymbolProjection> {
     let cancelled = Some(cancelled);
-    let outline = collect_outline_with(tree, text, false, true, cancelled, || {});
+    let outline = collect_outline_with(tree, text, OutlineDetails::Omitted, true, cancelled, || {});
     WorkspaceSymbolProjection::collect(&outline, cancelled, position)
 }
 
@@ -483,10 +489,23 @@ fn diagnostic_from_outline(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlineDetails {
+    Omitted,
+    Full,
+    BoundedInitializers,
+}
+
+impl OutlineDetails {
+    fn present(self) -> bool {
+        self != Self::Omitted
+    }
+}
+
 fn collect_outline_with(
     tree: &Tree,
     text: &str,
-    details: bool,
+    details: OutlineDetails,
     all_members: bool,
     cancelled: Option<&AtomicBool>,
     mut before_declaration: impl FnMut(),
@@ -530,13 +549,20 @@ fn diagnostic_declaration_collection_honors_cancellation_before_the_next_declara
     let cancelled = AtomicBool::new(false);
     let mut steps = 0;
     let mut signalled = None;
-    let outline = collect_outline_with(&tree, &text, false, false, Some(&cancelled), || {
-        steps += 1;
-        if steps == 5 {
-            signalled = Some(Instant::now());
-            cancelled.store(true, Relaxed);
-        }
-    });
+    let outline = collect_outline_with(
+        &tree,
+        &text,
+        OutlineDetails::Omitted,
+        false,
+        Some(&cancelled),
+        || {
+            steps += 1;
+            if steps == 5 {
+                signalled = Some(Instant::now());
+                cancelled.store(true, Relaxed);
+            }
+        },
+    );
     assert_eq!(steps, 5);
     assert_eq!(outline.symbols.len(), 3);
     assert!(signalled.unwrap().elapsed() <= Duration::from_millis(50));
@@ -544,7 +570,7 @@ fn diagnostic_declaration_collection_honors_cancellation_before_the_next_declara
 
 struct OutlineCollector<'a> {
     text: &'a str,
-    details: bool,
+    details: OutlineDetails,
     all_members: bool,
     cancelled: Option<&'a AtomicBool>,
 }
@@ -638,7 +664,7 @@ impl<'a> OutlineCollector<'a> {
             .children_by_field_name("name", &mut cursor)
             .filter(|node| node.kind() == "identifier")
             .take_while(|_| !is_cancelled(self.cancelled));
-        if !self.details {
+        if !self.details.present() {
             symbols.extend(names.filter_map(|name| self.symbol(name, declaration, kind)));
             return;
         }
@@ -659,15 +685,31 @@ impl<'a> OutlineCollector<'a> {
             let Some(mut symbol) = self.symbol(name, declaration, kind) else {
                 continue;
             };
+            let ty = ty.map(|node| self.text(node));
             symbol.detail = match (ty, value) {
-                (Some(ty), Some(value)) => {
-                    Some(format!("{} = {}", self.text(ty), self.text(value)))
-                }
-                (Some(ty), None) => Some(self.text(ty).to_owned()),
-                (None, Some(value)) => Some(format!("= {}", self.text(value))),
+                (ty, Some(value)) => Some(self.initializer_detail(ty, self.text(value))),
+                (Some(ty), None) => Some(ty.to_owned()),
                 (None, None) => None,
             };
             symbols.push(symbol);
+        }
+    }
+
+    fn initializer_detail(&self, ty: Option<&str>, expression: &str) -> String {
+        const BUDGET: usize = 512;
+        const ELLIPSIS: &str = "…";
+
+        if self.details == OutlineDetails::BoundedInitializers && expression.len() > BUDGET {
+            let end = expression.floor_char_boundary(BUDGET - ELLIPSIS.len());
+            let prefix = &expression[..end];
+            return match ty {
+                Some(ty) => format!("{ty} = {prefix}{ELLIPSIS}"),
+                None => format!("= {prefix}{ELLIPSIS}"),
+            };
+        }
+        match ty {
+            Some(ty) => format!("{ty} = {expression}"),
+            None => format!("= {expression}"),
         }
     }
 
@@ -682,7 +724,7 @@ impl<'a> OutlineCollector<'a> {
             _ => OutlineKind::Class,
         };
         let mut symbol = self.symbol(name, declaration, kind)?;
-        if self.details
+        if self.details.present()
             && let Some(ty) = ty
         {
             let detail = self.type_detail(ty, inline);
@@ -737,7 +779,7 @@ impl<'a> OutlineCollector<'a> {
             if let Some(syntax) = named_type_syntax(ty)
                 && let Some(mut symbol) = self.symbol(syntax.name, field, OutlineKind::Field)
             {
-                if self.details {
+                if self.details.present() {
                     let spelling = self.text(field);
                     symbol.detail = (spelling != symbol.name).then(|| spelling.to_owned());
                 }
@@ -765,7 +807,7 @@ impl<'a> OutlineCollector<'a> {
             })
             .and_then(outline_inline_type);
         let children = inline.and_then(|inline| self.members(inline));
-        let detail = self.details.then(|| {
+        let detail = self.details.present().then(|| {
             let ty_detail = self.type_detail(ty, inline);
             match field.child_by_field_name("tag") {
                 Some(tag) => format!("{ty_detail} {}", self.text(tag)),
@@ -791,7 +833,7 @@ impl<'a> OutlineCollector<'a> {
         }
         let syntax = named_type_syntax(term)?;
         let mut symbol = self.symbol(syntax.name, member, OutlineKind::EmbeddedInterface)?;
-        if self.details {
+        if self.details.present() {
             let spelling = self.text(term);
             symbol.detail = (spelling != symbol.name).then(|| spelling.to_owned());
         }
@@ -822,14 +864,14 @@ impl<'a> OutlineCollector<'a> {
             }
             symbol.receiver = Some(OutlineReceiver {
                 base: self.name(named.name)?.to_owned(),
-                spelling: if self.details {
+                spelling: if self.details.present() {
                     self.text(ty).to_owned()
                 } else {
                     String::new()
                 },
             });
         }
-        if self.details
+        if self.details.present()
             && let Some(parameters) = declaration.child_by_field_name("parameters")
         {
             let start = declaration
@@ -861,7 +903,7 @@ impl<'a> OutlineCollector<'a> {
         {
             return None;
         }
-        if self.details
+        if self.details.present()
             && range == selection_range
             && let Some(parent) = declaration.parent()
         {
@@ -1869,7 +1911,7 @@ mod outline_tests {
             "var (_, AfterBlank = 0, 1\nLeft, Right = pair()\nLabel string\n)\n",
             "var Single = 3\nvar _ = 9\n",
         );
-        let outline = collect_outline(&parse(text), text);
+        let outline = collect_outline(&parse(text), text, false);
         assert_eq!(outline.package.as_deref(), Some("p"));
         assert_eq!(
             labels(&outline.symbols),
@@ -1914,6 +1956,64 @@ mod outline_tests {
     }
 
     #[test]
+    fn bounds_initializer_details_by_utf8_bytes_without_bounding_explicit_types() {
+        let exact = format!("\"{}\"", "a".repeat(510));
+        let ascii = format!("\"{}\"", "a".repeat(511));
+        let ascii_prefix = format!("\"{}", "a".repeat(508));
+        let chinese_prefix = format!("\"{}", "中".repeat(169));
+        let chinese = format!("{chinese_prefix}😀后\"");
+        let emoji_prefix = format!("\"{}😀", "中".repeat(168));
+        let emoji = format!("{emoji_prefix}后\"");
+        let explicit_type = format!("[{}]string", "1 + ".repeat(130) + "0");
+        let text = format!(
+            "package p\nconst (\nChinese string = {chinese}\nInherited\n)\n\
+             var Exact = {exact}\nvar ASCII, Emoji = {ascii}, {emoji}\n\
+             var Typed {explicit_type} = other\n"
+        );
+        let tree = parse(&text);
+        let full = collect_outline(&tree, &text, false);
+        let bounded = collect_outline(&tree, &text, true);
+        assert_eq!(
+            labels(&bounded.symbols),
+            [
+                ("Chinese", Constant),
+                ("Inherited", Constant),
+                ("Exact", Variable),
+                ("ASCII", Variable),
+                ("Emoji", Variable),
+                ("Typed", Variable),
+            ]
+        );
+        assert_eq!(labels(&full.symbols), labels(&bounded.symbols));
+        assert_ranges(&text, &bounded.symbols, 0..text.len());
+
+        let typed = format!("{explicit_type} = other");
+        for ((full, bounded), (full_detail, bounded_detail)) in
+            full.symbols.iter().zip(&bounded.symbols).zip([
+                (
+                    format!("string = {chinese}"),
+                    format!("string = {chinese_prefix}…"),
+                ),
+                (
+                    format!("string = {chinese}"),
+                    format!("string = {chinese_prefix}…"),
+                ),
+                (format!("= {exact}"), format!("= {exact}")),
+                (format!("= {ascii}"), format!("= {ascii_prefix}…")),
+                (format!("= {emoji}"), format!("= {emoji_prefix}…")),
+                (typed.clone(), typed),
+            ])
+        {
+            assert_eq!(full.detail.as_deref(), Some(full_detail.as_str()));
+            assert_eq!(bounded.detail.as_deref(), Some(bounded_detail.as_str()));
+            assert_eq!(full.range, bounded.range);
+            assert_eq!(full.selection_range, bounded.selection_range);
+        }
+        assert_eq!(emoji_prefix.len() + "…".len(), 512);
+        assert_eq!(chinese_prefix.len() + "…".len(), 511);
+    }
+
+    #[test]
     fn describes_types_fields_constraints_and_receiver_signatures() {
         let text = concat!(
             "package p\n",
@@ -1935,7 +2035,7 @@ mod outline_tests {
             "{}",
             tree.root_node().to_sexp()
         );
-        let outline = collect_outline(&tree, text);
+        let outline = collect_outline(&tree, text, false);
         let symbols = &outline.symbols;
         assert_eq!(
             labels(symbols),
@@ -2021,7 +2121,7 @@ mod outline_tests {
             let text = format!("package p\nvar Before int\n@\nfunc AfterError() {{}}\n{tail}");
             let tree = parse(&text);
             assert!(tree.root_node().has_error());
-            let outline = collect_outline(&tree, &text);
+            let outline = collect_outline(&tree, &text, false);
             let labels = labels(&outline.symbols);
             assert!(
                 labels.contains(&("Before", Variable)),
@@ -2048,7 +2148,7 @@ mod outline_tests {
             let text = format!("package p\n{broken}func AfterError() {{}}\nvar Tail int\n");
             let tree = parse(&text);
             assert!(tree.root_node().has_error());
-            let outline = collect_outline(&tree, &text);
+            let outline = collect_outline(&tree, &text, false);
             let labels = labels(&outline.symbols);
             assert!(
                 labels.contains(&("Tail", Variable)),

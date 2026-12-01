@@ -14,6 +14,7 @@ use crate::scope::is_interface_method_name;
 use crate::symbols::{self, FileOutline};
 
 use super::editor::HighlightCache;
+use super::large_file::{self, LargeFileMemoryOpt, LiteralHole};
 
 pub(super) const LARGE_OPEN_BYTES: usize = 512 * 1024;
 static NEXT_SYNTAX_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -22,14 +23,16 @@ static NEXT_SYNTAX_REVISION: AtomicU64 = AtomicU64::new(1);
 pub(super) struct OpenText {
     pub(super) text: Arc<String>,
     lines: LineIndex,
+    large_file_memory: LargeFileMemoryOpt,
 }
 
 impl OpenText {
-    pub(super) fn new(text: String) -> Self {
+    pub(super) fn new(text: String, large_file_memory: LargeFileMemoryOpt) -> Self {
         let lines = LineIndex::new(&text);
         Self {
             text: Arc::new(text),
             lines,
+            large_file_memory,
         }
     }
 
@@ -52,9 +55,24 @@ impl OpenText {
         path: PathBuf,
         cancelled: &AtomicBool,
     ) -> Result<Source> {
-        check_cancelled(cancelled)?;
-        let tree = parse_cancellable_tree(parser, &self.text, None, cancelled, || {})?;
-        Source::from_tree(path, self.text, self.lines, tree, Some(cancelled))
+        self.parse_with_cancellation(parser, path, Some(cancelled))
+    }
+
+    fn parse_with_cancellation(
+        self,
+        parser: &mut Parser,
+        path: PathBuf,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Source> {
+        Source::parse_open_text(
+            parser,
+            path,
+            self.text,
+            self.lines,
+            self.large_file_memory,
+            None,
+            cancelled,
+        )
     }
 }
 
@@ -278,11 +296,18 @@ pub(super) struct TextEditDelta<'a> {
 #[derive(Default)]
 struct HighlightNames(Mutex<HashMap<String, Arc<[usize]>>>);
 
+struct EditedTree<'a> {
+    tree: &'a Tree,
+    cropped: bool,
+}
+
 pub(super) struct Source {
     pub(super) path: PathBuf,
     pub(super) text: Arc<String>,
     pub(super) lines: LineIndex,
     pub(super) tree: Tree,
+    scalar_holes: Option<Arc<[LiteralHole]>>,
+    large_file_memory: LargeFileMemoryOpt,
     pub(super) syntax_revision: u64,
     pub(super) imports: std::sync::Arc<[Import]>,
     pub(super) diagnostic_imports: std::sync::Arc<[DiagnosticImport]>,
@@ -300,6 +325,8 @@ pub(super) struct SourceRevision {
     text: Arc<String>,
     lines: LineIndex,
     tree: Tree,
+    scalar_holes: Option<Arc<[LiteralHole]>>,
+    large_file_memory: LargeFileMemoryOpt,
     syntax_revision: u64,
     imports: Arc<[Import]>,
     diagnostic_imports: Arc<[DiagnosticImport]>,
@@ -317,6 +344,8 @@ impl SourceRevision {
             text: self.text,
             lines: self.lines,
             tree: self.tree,
+            scalar_holes: self.scalar_holes,
+            large_file_memory: self.large_file_memory,
             syntax_revision: self.syntax_revision,
             imports: self.imports,
             diagnostic_imports: self.diagnostic_imports,
@@ -331,6 +360,99 @@ impl SourceRevision {
 }
 
 impl Source {
+    pub(super) fn parse_open(
+        parser: &mut Parser,
+        path: PathBuf,
+        text: String,
+        large_file_memory: LargeFileMemoryOpt,
+    ) -> Result<Self> {
+        OpenText::new(text, large_file_memory).parse_with_cancellation(parser, path, None)
+    }
+
+    fn parse_open_text(
+        parser: &mut Parser,
+        path: PathBuf,
+        text: Arc<String>,
+        lines: LineIndex,
+        config: LargeFileMemoryOpt,
+        previous: Option<EditedTree<'_>>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        check_optional_cancelled(cancelled)?;
+        let holes = large_file::scan(&text, config, &[], cancelled)?;
+        let (previous_full, previous_cropped) = match previous {
+            Some(EditedTree {
+                tree,
+                cropped: true,
+            }) => (None, Some(tree)),
+            Some(EditedTree {
+                tree,
+                cropped: false,
+            }) => (Some(tree), None),
+            None => (None, None),
+        };
+        if !holes.is_empty()
+            && let Some(tree) = Self::parse_with_holes(
+                parser,
+                &text,
+                &lines,
+                &[],
+                &holes,
+                previous_cropped,
+                cancelled,
+            )?
+        {
+            let mut source = Self::from_tree(path, text, lines, tree, cancelled)?;
+            source.scalar_holes = Some(holes.into());
+            source.large_file_memory = config;
+            return Ok(source);
+        }
+        let tree = parse_tree(parser, &text, previous_full, cancelled)?;
+        let mut source = Self::from_tree(path, text, lines, tree, cancelled)?;
+        source.large_file_memory = config;
+        Ok(source)
+    }
+
+    pub(super) fn scalar_holes(&self) -> &[LiteralHole] {
+        self.scalar_holes.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn set_large_file_memory(&mut self, config: LargeFileMemoryOpt) {
+        self.large_file_memory = config;
+    }
+
+    pub(super) fn scalar_hole_at(&self, position: Position) -> bool {
+        let Some(holes) = &self.scalar_holes else {
+            return false;
+        };
+        let Some(offset) = self.lines.offset(&self.text, position) else {
+            return false;
+        };
+        let next = holes.partition_point(|hole| hole.range.end <= offset);
+        holes
+            .get(next)
+            .is_some_and(|hole| hole.range.contains(&offset))
+    }
+
+    pub(super) fn reparse_full(
+        &self,
+        parser: &mut Parser,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        check_optional_cancelled(cancelled)?;
+        let tree = parse_tree(parser, &self.text, None, cancelled)?;
+        let mut source = Self::from_tree(
+            self.path.clone(),
+            self.text.clone(),
+            self.lines.clone(),
+            tree,
+            cancelled,
+        )?;
+        source.syntax_revision = self.syntax_revision;
+        source.large_file_memory = self.large_file_memory;
+        Ok(source)
+    }
+
     pub(super) fn parse(
         parser: &mut Parser,
         path: PathBuf,
@@ -378,9 +500,13 @@ impl Source {
         text: Arc<String>,
         bodies: &[std::ops::Range<usize>],
         cancelled: &AtomicBool,
+        config: LargeFileMemoryOpt,
     ) -> Result<Option<Self>> {
         let lines = LineIndex::new_cancellable(&text, cancelled)?;
-        let tree = if bodies.is_empty() {
+        let holes = large_file::scan(&text, config, bodies, Some(cancelled))?;
+        let tree = if !holes.is_empty() {
+            Self::parse_with_holes(parser, &text, &lines, bodies, &holes, None, Some(cancelled))?
+        } else if bodies.is_empty() {
             Some(parse_cancellable_tree(
                 parser,
                 &text,
@@ -422,7 +548,29 @@ impl Source {
         if bodies.next().is_some() {
             return Ok(None);
         }
-        Self::from_tree(path.to_owned(), text, lines, tree, Some(cancelled)).map(Some)
+        let mut source = Self::from_tree(path.to_owned(), text, lines, tree, Some(cancelled))?;
+        source.scalar_holes = (!holes.is_empty()).then(|| holes.into());
+        Ok(Some(source))
+    }
+
+    fn parse_with_holes(
+        parser: &mut Parser,
+        text: &str,
+        lines: &LineIndex,
+        bodies: &[std::ops::Range<usize>],
+        holes: &[LiteralHole],
+        previous: Option<&Tree>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<Tree>> {
+        let Some(included) = large_file::included_ranges(text.len(), lines, bodies, holes) else {
+            return Ok(None);
+        };
+        let previous = previous.filter(|tree| tree.included_ranges() == included);
+        let tree = parse_included(parser, text, &included, previous, cancelled)?;
+        let Some(tree) = tree else {
+            return Ok(None);
+        };
+        Ok(large_file::validate(&tree, holes, cancelled)?.then_some(tree))
     }
 
     fn parse_without_bodies(
@@ -454,18 +602,8 @@ impl Source {
             start_point: lines.point(start),
             end_point: lines.point(text.len()),
         });
-        if parser.set_included_ranges(&included).is_ok() {
-            let tree = if let Some(cancelled) = cancelled {
-                parse_cancellable_tree(parser, text, None, cancelled, || {}).map(Some)
-            } else {
-                Ok(parser.parse(text, None))
-            };
-            parser
-                .set_included_ranges(&[])
-                .expect("resetting Tree-sitter input ranges");
-            return Ok(tree?.filter(|tree| !tree.root_node().has_error()));
-        }
-        Ok(None)
+        Ok(parse_included(parser, text, &included, None, cancelled)?
+            .filter(|tree| !tree.root_node().has_error()))
     }
 
     fn from_tree(
@@ -482,6 +620,8 @@ impl Source {
             text,
             lines,
             tree,
+            scalar_holes: None,
+            large_file_memory: LargeFileMemoryOpt::default(),
             syntax_revision: NEXT_SYNTAX_REVISION.fetch_add(1, Ordering::Relaxed),
             imports: imports.into(),
             diagnostic_imports: diagnostic_imports.into(),
@@ -536,6 +676,8 @@ impl Source {
             text: Arc::clone(&self.text),
             lines: self.lines.clone(),
             tree: self.tree.clone(),
+            scalar_holes: self.scalar_holes.clone(),
+            large_file_memory: self.large_file_memory,
             syntax_revision: self.syntax_revision,
             imports: self.imports.clone(),
             diagnostic_imports: self.diagnostic_imports.clone(),
@@ -642,12 +784,19 @@ impl Source {
             text.replace_range(start..end, inserted);
         }
 
-        *self = Self::parse_with_lines(
+        // Reuse requires compatible parsing modes and, for a cropped tree,
+        // identical ranges after the edits have been applied to the old tree.
+        *self = Self::parse_open_text(
             parser,
             self.path.clone(),
             Arc::new(text),
             lines,
-            Some(&tree),
+            self.large_file_memory,
+            Some(EditedTree {
+                tree: &tree,
+                cropped: self.scalar_holes.is_some(),
+            }),
+            None,
         )?;
         Ok(())
     }
@@ -926,8 +1075,13 @@ impl Source {
     }
 
     pub(super) fn outline(&self) -> &FileOutline {
-        self.outline
-            .get_or_init(|| symbols::collect_outline(&self.tree, &self.text))
+        self.outline.get_or_init(|| {
+            symbols::collect_outline(
+                &self.tree,
+                &self.text,
+                self.large_file_memory.applies_to(self.text.len()),
+            )
+        })
     }
 }
 
@@ -1181,6 +1335,41 @@ fn parse_cancellable_tree(
     tree.context("parsing Go source")
 }
 
+fn parse_tree(
+    parser: &mut Parser,
+    text: &str,
+    previous: Option<&Tree>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Tree> {
+    match cancelled {
+        Some(cancelled) => parse_cancellable_tree(parser, text, previous, cancelled, || {}),
+        None => parser.parse(text, previous).context("parsing Go source"),
+    }
+}
+
+fn parse_included(
+    parser: &mut Parser,
+    text: &str,
+    ranges: &[tree_sitter::Range],
+    previous: Option<&Tree>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<Tree>> {
+    let result = if parser.set_included_ranges(ranges).is_ok() {
+        match cancelled {
+            Some(cancelled) => check_cancelled(cancelled)
+                .and_then(|()| parse_cancellable_tree(parser, text, previous, cancelled, || {}))
+                .map(Some),
+            None => Ok(parser.parse(text, previous)),
+        }
+    } else {
+        Ok(None)
+    };
+    parser
+        .set_included_ranges(&[])
+        .expect("resetting Tree-sitter input ranges");
+    result
+}
+
 #[cfg(test)]
 #[test]
 fn private_parse_cancellation_stops_at_the_progress_callback_and_resets_parser() {
@@ -1340,6 +1529,35 @@ mod tests {
             .set_language(&tree_sitter_go::LANGUAGE.into())
             .unwrap();
         parser
+    }
+
+    #[test]
+    fn cancelled_included_parse_restores_parser_input() {
+        let mut parser = parser();
+        let range = tree_sitter::Range {
+            start_byte: 0,
+            end_byte: 7,
+            start_point: Point::new(0, 0),
+            end_point: Point::new(0, 7),
+        };
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            parse_included(
+                &mut parser,
+                "package old\n",
+                &[range],
+                None,
+                Some(&cancelled)
+            )
+            .is_err()
+        );
+
+        let text = "package current\nvar value = []int{1, 2}\n";
+        let next = Source::parse(&mut parser, PathBuf::from("next.go"), text.into(), None).unwrap();
+        let root = next.tree.root_node();
+        assert!(!root.has_error());
+        assert_eq!(root.end_byte(), text.len());
+        assert!(root.to_sexp().contains("(int_literal)"));
     }
 
     #[test]

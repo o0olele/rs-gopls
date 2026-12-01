@@ -55,19 +55,21 @@ use lsp_server::{RequestId, Response};
 use lsp_types::request::{DocumentSymbolRequest, WorkspaceSymbolRequest};
 
 enum State {
-    Starting(GoEnvironment),
+    Starting(GoEnvironment, Option<transport::TypedResponses>),
     Running(Box<Running>),
     Shutdown,
 }
 
 impl State {
+    #[cfg(test)]
     fn starting() -> Self {
-        Self::Starting(GoEnvironment::capture())
+        Self::Starting(GoEnvironment::capture(), None)
     }
 }
 
 struct Running {
     engine: Engine,
+    typed_responses: Option<transport::TypedResponses>,
     watch_files: bool,
     client_features: dispatch::ClientFeatures,
     diagnostic_mode: DiagnosticMode,
@@ -93,6 +95,7 @@ impl Running {
             let _trace = rpc_telemetry::step(&request.id, false);
             dispatch::handle(
                 connection,
+                self.typed_responses.as_ref(),
                 &mut self.engine,
                 &mut self.scheduler,
                 self.client_features,
@@ -251,10 +254,11 @@ fn main() -> Result<()> {
     }
 
     let _telemetry = telemetry::Session::start();
-    let (connection, threads) = transport::stdio()?;
+    let (connection, threads, typed_responses) =
+        transport::stdio(Engine::large_file_memory_enabled())?;
     let result = serve_state_with_times(
         &connection,
-        State::starting(),
+        State::Starting(GoEnvironment::capture(), typed_responses),
         Some(&threads.notification_times),
     );
     drop(connection);
@@ -375,7 +379,7 @@ fn serve_state_with_times(
                 };
                 match message {
                     Message::Request(request) => {
-                        let initializing = matches!(state, State::Starting(_)) && request.method == Initialize::METHOD;
+                        let initializing = matches!(state, State::Starting(..)) && request.method == Initialize::METHOD;
                         handle_request(connection, &mut state, request)?;
                         if initializing && let State::Running(running) = &state {
                             running.engine.prewarm_completion_sdk(false);
@@ -494,7 +498,7 @@ fn serve_state_with_times(
 
 fn handle_request(connection: &Connection, state: &mut State, request: Request) -> Result<()> {
     let mut overrides = None;
-    if matches!(state, State::Starting(_)) && request.method == Initialize::METHOD {
+    if matches!(state, State::Starting(..)) && request.method == Initialize::METHOD {
         overrides = request
             .params
             .get("initializationOptions")
@@ -515,15 +519,17 @@ fn handle_request(connection: &Connection, state: &mut State, request: Request) 
     };
     let Request { id, method, params } = request;
     let result: RequestResult = match (&mut *state, method.as_str()) {
-        (State::Starting(environment), Initialize::METHOD) => {
-            initialize(params, environment.clone(), overrides)
-                .map(|(running, capabilities)| {
+        (State::Starting(environment, typed_responses), Initialize::METHOD) => {
+            match initialize(params, environment.clone(), overrides) {
+                Ok((mut running, capabilities)) => {
+                    running.typed_responses = typed_responses.take();
                     *state = State::Running(Box::new(running));
-                    capabilities
-                })
-                .map_err(invalid_params)
+                    Ok(capabilities)
+                }
+                Err(error) => Err(invalid_params(error)),
+            }
         }
-        (State::Starting(_), _) => Err((
+        (State::Starting(..), _) => Err((
             ErrorCode::ServerNotInitialized,
             "initialize must be called first".into(),
         )),
@@ -544,6 +550,7 @@ fn handle_request(connection: &Connection, state: &mut State, request: Request) 
         (State::Running(running), _) => {
             return dispatch::handle(
                 connection,
+                running.typed_responses.as_ref(),
                 &mut running.engine,
                 &mut running.scheduler,
                 running.client_features,
@@ -626,6 +633,7 @@ fn initialize(
     });
     Ok((
         Running {
+            typed_responses: None,
             watch_files,
             client_features,
             diagnostic_mode,
