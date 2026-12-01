@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use lsp_types::{
@@ -19,7 +19,8 @@ use crate::symbols::{
 };
 use crate::telemetry;
 use crate::workspace::{
-    DiagnosticFileObservation, Package, Workspace, WorkspaceLoad, is_go_manifest, path_key,
+    CancelToken, DiagnosticFileObservation, Package, Workspace, WorkspaceLoad, is_go_manifest,
+    path_key,
 };
 use completion::prefilter::FileNames;
 
@@ -151,6 +152,8 @@ struct EngineState {
     generation: u64,
     completion_graph_generation: u64,
     completion_source_generation: u64,
+    completion_change_generation: u64,
+    completion_source_changes: VecDeque<Option<PathBuf>>,
     declaration_generation: u64,
     parser: Parser,
     documents: HashMap<PathBuf, IndexedSource>,
@@ -403,7 +406,11 @@ impl Engine {
                     &path,
                     new_file,
                 );
-                self.implementation_sources.invalidate(&key);
+                self.implementation_sources.replace_overlay(
+                    &key,
+                    implementation::OverlayPostingsRevision::pending(revision, revision),
+                    Instant::now(),
+                );
                 self.state.pending_documents.insert(
                     key.clone(),
                     PendingOpen {
@@ -447,7 +454,11 @@ impl Engine {
                 &source.path,
                 new_file,
             );
-            self.implementation_sources.invalidate(&key);
+            self.implementation_sources.replace_overlay(
+                &key,
+                implementation::OverlayPostingsRevision::parsed(&source),
+                Instant::now(),
+            );
             self.state.pending_documents.remove(&key);
             self.state
                 .shared_disk
@@ -477,17 +488,24 @@ impl Engine {
         if let Some(pending) = self.state.pending_documents.get_mut(&key)
             && !edits.is_empty()
         {
-            self.implementation_sources.cancel_probe();
             pending.text.edit(edits)?;
             pending.version = version;
             pending.content_revision = self.state.completion_source_generation + 1;
+            let revision = implementation::OverlayPostingsRevision::pending(
+                pending.open_generation,
+                pending.content_revision,
+            );
             self.state.shared_disk.set_overlay(&key, None, false);
             self.diagnostics_cache.invalidate_reports(&key);
             self.state.completion_sources_changed(Some(path));
             self.state.declarations_changed(&key, None);
             self.workspace_symbol_index.document_edited(&key);
-            self.implementation_sources
-                .invalidate_after_edit(&key, &self.state.shared_disk);
+            self.implementation_sources.invalidate_after_edit(
+                &key,
+                &self.state.shared_disk,
+                revision,
+                Instant::now(),
+            );
             self.implementation_cache.clear();
             return self.schedule_open_parse();
         }
@@ -495,7 +513,6 @@ impl Engine {
         if let Some(source) = self.state.documents.get_mut(&key)
             && !edits.is_empty()
         {
-            self.implementation_sources.cancel_probe();
             let mut edit = implementation::ObservedEdit::new();
             let mut observe = |delta: source::TextEditDelta<'_>| edit.observe(delta);
             let previous = source.declaration_summary().cloned();
@@ -518,6 +535,7 @@ impl Engine {
                 && self
                     .implementation_sources
                     .same_overlay_spellings(&key, source);
+            let revision = implementation::OverlayPostingsRevision::parsed(source);
             self.diagnostics_cache.invalidate_reports(&key);
             self.state.completion_sources_changed(Some(path));
             if !same_declarations {
@@ -525,8 +543,15 @@ impl Engine {
             }
             self.workspace_symbol_index.document_edited(&key);
             if !same_spellings {
+                self.implementation_sources.invalidate_after_edit(
+                    &key,
+                    &self.state.shared_disk,
+                    revision,
+                    Instant::now(),
+                );
+            } else {
                 self.implementation_sources
-                    .invalidate_after_edit(&key, &self.state.shared_disk);
+                    .update_equivalent_overlay(&key, revision);
             }
             edit.apply(&mut self.implementation_cache, &key);
         }
@@ -537,7 +562,7 @@ impl Engine {
         self.implementation_cache.clear();
         let key = path_key(path);
         self.diagnostics_cache.invalidate_document(&key);
-        self.implementation_sources.invalidate(&key);
+        self.implementation_sources.close_overlay(&key);
         let previous_draft = self.state.diagnostic_draft(&key);
         let was_pending = self.state.pending_documents.remove(&key).is_some();
         if self.state.documents.remove(&key).is_some() || was_pending {
@@ -731,8 +756,11 @@ impl Engine {
         self.state
             .shared_disk
             .set_overlay(&key, Some(&source), false);
+        let revision = implementation::OverlayPostingsRevision::parsed(&source);
         self.state.documents.insert(key.clone(), source);
-        self.implementation_sources.invalidate(&key);
+        self.state.record_completion_source_change(Some(&key));
+        self.implementation_sources
+            .replace_overlay(&key, revision, Instant::now());
         self.state.declarations_changed(&key, None);
         Ok(Some(open.path))
     }
@@ -1275,8 +1303,17 @@ impl Engine {
 
 impl EngineState {
     fn pending_open_dependency(&self, path: &Path) -> Option<SharedLoadPending> {
+        self.pending_open_dependency_cancellable(path, None)
+            .expect("uncancelled open dependency lookup")
+    }
+
+    fn pending_open_dependency_cancellable(
+        &self,
+        path: &Path,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<SharedLoadPending>> {
         if self.pending_documents.is_empty() {
-            return None;
+            return Ok(None);
         }
         let key = path_key(path);
         let workspace = self.workspace.as_deref();
@@ -1287,25 +1324,41 @@ impl EngineState {
                 |source| index::active_package(graph, source, &self.new_documents),
             )
         });
-        self.pending_documents.iter().find_map(|(pending, open)| {
-            if pending == &key || pending.parent() == key.parent() {
-                return Some(open.ready.pending());
+        for (pending, open) in &self.pending_documents {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
             }
-            let (graph, package) = workspace.zip(package)?;
-            let affected = graph.affected_packages(pending)?;
-            let depends = affected.contains(package.id())
-                || source.is_some_and(|source| {
-                    source.diagnostic_imports.iter().any(|import| {
-                        import
-                            .path
-                            .as_deref()
-                            .or(import.decoded_path.as_deref())
-                            .and_then(|path| graph.resolve_import(package, path))
-                            .is_some_and(|dependency| affected.contains(dependency.id()))
-                    })
-                });
-            depends.then(|| open.ready.pending())
-        })
+            if pending == &key || pending.parent() == key.parent() {
+                return Ok(Some(open.ready.pending()));
+            }
+            let Some((graph, package)) = workspace.zip(package) else {
+                continue;
+            };
+            let Some(affected) = graph.affected_packages_cancellable(pending, cancel)? else {
+                continue;
+            };
+            if affected.contains(package.id()) {
+                return Ok(Some(open.ready.pending()));
+            }
+            for import in source
+                .into_iter()
+                .flat_map(|source| source.diagnostic_imports.iter())
+            {
+                if let Some(cancel) = cancel {
+                    cancel.check()?;
+                }
+                if import
+                    .path
+                    .as_deref()
+                    .or(import.decoded_path.as_deref())
+                    .and_then(|path| graph.resolve_import(package, path))
+                    .is_some_and(|dependency| affected.contains(dependency.id()))
+                {
+                    return Ok(Some(open.ready.pending()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn new(
@@ -1325,6 +1378,8 @@ impl EngineState {
             generation: 0,
             completion_graph_generation: 0,
             completion_source_generation: 0,
+            completion_change_generation: 0,
+            completion_source_changes: VecDeque::new(),
             declaration_generation: 0,
             parser,
             documents: HashMap::new(),
@@ -1398,8 +1453,18 @@ impl EngineState {
         );
     }
 
+    fn record_completion_source_change(&mut self, path: Option<&Path>) {
+        const HISTORY: usize = 128;
+        self.completion_change_generation += 1;
+        if self.completion_source_changes.len() == HISTORY {
+            self.completion_source_changes.pop_front();
+        }
+        self.completion_source_changes.push_back(path.map(path_key));
+    }
+
     fn completion_sources_changed(&mut self, path: Option<&Path>) {
         self.completion_source_generation += 1;
+        self.record_completion_source_change(path);
         if let Some((changes, path)) = self.workspace_cache_changes.as_mut().zip(path) {
             changes.paths.insert(path_key(path));
         }

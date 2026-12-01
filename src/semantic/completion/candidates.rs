@@ -19,10 +19,9 @@ use crate::semantic::{
     snapshot::DocumentSnapshot,
     source::{Source, check_optional_cancelled, is_test_source, node_at_range, node_text},
 };
-use crate::symbols::{Container, Symbol, SymbolKind};
+use crate::symbols::{Container, Symbol, SymbolKind, TypeDetails, TypeRef, TypeRefKind};
 use crate::workspace::{Package, is_symbol_source, path_key};
 
-use super::CompletionClientCapabilities;
 use super::cursor::{
     Expression, LabelKind, LiteralMode, Probe, Site, ancestors, identifier_char, identifier_start,
     is_function, is_keyword,
@@ -33,6 +32,7 @@ use super::ranking::{
     Candidate, FIELD, Insert, KEYWORD, Match, SYMBOL, match_name, match_start, package_priority,
 };
 use super::render::{SourceRev, Target, describe, package_name};
+use super::{CompletionClientCapabilities, stale_presentation};
 
 const FILE_KEYWORDS: &[&str] = &["package", "import", "func", "type", "const", "var"];
 const STMT_KEYWORDS: &[&str] = &[
@@ -644,7 +644,9 @@ impl Collector<'_> {
         if !types_only
             && let Some(ty) = resolver.infer_type(package, self.source, receiver, 0, 0)?
         {
-            for member in resolver.visible_members(package, &ty)? {
+            for member in resolver.visible_members_matching(package, &ty, |name| {
+                match_name(self.prefix, name).is_some()
+            })? {
                 check_optional_cancelled(self.cancelled)?;
                 let Some(matched) = match_name(self.prefix, &member.name) else {
                     continue;
@@ -946,13 +948,11 @@ fn indexed_candidate(
     caps: &CompletionClientCapabilities,
 ) -> Candidate {
     let source = document.indexed();
-    let description = describe(
-        source,
-        symbol.range,
-        name,
-        symbol_kind(symbol, false),
-        caps.deprecated_support,
-    );
+    let kind = symbol_kind(symbol, false);
+    let description = source
+        .declarations()
+        .completion_description(symbol.range, name, kind, caps.deprecated_support)
+        .unwrap_or_else(|| describe(source, symbol.range, name, kind, caps.deprecated_support));
     let mut candidate = Candidate::new(name, description.kind, matched, SYMBOL);
     candidate.detail = description.detail;
     candidate.label_suffix = description.label_suffix;
@@ -1003,7 +1003,41 @@ pub(super) fn resolved_candidate<'w>(
             .clone()
             .or_else(|| same_file.then(|| SourceRev::document(document)).flatten()),
     });
-    let description = if same_file {
+    let indexed = if same_file {
+        Some(source.declarations())
+    } else {
+        match resolver.indexes.file_index(&resolved.file) {
+            Ok(index) => Some(index),
+            Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => {
+                return Err(error);
+            }
+            Err(_) => None,
+        }
+    };
+    let description = indexed.and_then(|index| {
+        index.completion_description(symbol.range, name, kind, caps.deprecated_support)
+    });
+    let type_head = if matches!(symbol.kind, SymbolKind::Type) && !resolved.package.load_error {
+        indexed
+            .filter(|index| {
+                index
+                    .symbols
+                    .declaration(name)
+                    .is_some_and(|head| head.range == symbol.range)
+            })
+            .and_then(|index| index.symbols.type_details(name))
+            .map(TypeHead::from_details)
+    } else {
+        None
+    };
+    if !same_file {
+        resolver
+            .indexes
+            .validate_completion_declaration(&resolved.file)?;
+    }
+    let description = if description.is_some() {
+        description
+    } else if same_file {
         Some(describe(
             source,
             symbol.range,
@@ -1012,25 +1046,21 @@ pub(super) fn resolved_candidate<'w>(
             caps.deprecated_support,
         ))
     } else {
-        let display = match resolver.indexes.presentation_source(&resolved.file) {
-            Ok(display) => display,
-            Err(error) if error.is::<SharedLoadPending>() => return Err(error),
-            Err(_) => None,
-        };
-        display
-            .as_ref()
-            .and_then(|source| source.presentation.get(&symbol.range))
-            .map(|presentation| presentation.description(kind, caps.deprecated_support))
-            .or_else(|| {
-                let syntax = resolver.indexes.declaration_syntax(&resolved.file).ok()??;
-                Some(describe(
+        match resolver.indexes.declaration_syntax(&resolved.file) {
+            Ok(syntax) => syntax.map(|syntax| {
+                describe(
                     syntax.as_ref(),
                     symbol.range,
                     name,
                     kind,
                     caps.deprecated_support,
-                ))
-            })
+                )
+            }),
+            Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => {
+                return Err(error);
+            }
+            Err(_) => None,
+        }
     };
     let mut has_parameters = false;
     if let Some(description) = description {
@@ -1045,7 +1075,7 @@ pub(super) fn resolved_candidate<'w>(
             .indexes
             .trace()
             .map(|trace| trace.phase("type_classification"));
-        let (kind, braces) = type_presentation(resolver, resolved.package, name)?;
+        let (kind, braces) = type_presentation(resolver, resolved.package, name, type_head)?;
         if let Some(kind) = kind {
             candidate.kind = kind;
         }
@@ -1154,11 +1184,84 @@ pub(super) fn resolved_candidate<'w>(
     Ok(candidate)
 }
 
+struct TypeHead {
+    form: TypeForm,
+    generic_arity: usize,
+}
+
+enum TypeForm {
+    Struct,
+    Interface,
+    Composite,
+    Plain,
+    Follow,
+}
+
+impl TypeHead {
+    fn from_details(details: &TypeDetails) -> Self {
+        let generic_arity = details.parameters.len();
+        let form = match details.alias.as_ref().or(details.underlying.as_ref()) {
+            None if details.interface => TypeForm::Interface,
+            None if details.structure => TypeForm::Struct,
+            Some(reference) if reference.pointers != 0 => TypeForm::Plain,
+            Some(reference) => match &reference.kind {
+                TypeRefKind::Inline(shape) if shape.interface => TypeForm::Interface,
+                TypeRefKind::Inline(_) => TypeForm::Struct,
+                TypeRefKind::Function(_) => TypeForm::Plain,
+                TypeRefKind::Container(container, _) => match container.as_ref() {
+                    Container::Channel { .. } => TypeForm::Plain,
+                    _ if generic_arity != 0 => TypeForm::Plain,
+                    _ if composite_head_is_local(reference) => TypeForm::Composite,
+                    _ => TypeForm::Follow,
+                },
+                TypeRefKind::Named(_) => TypeForm::Follow,
+            },
+            None => TypeForm::Follow,
+        };
+        Self {
+            form,
+            generic_arity,
+        }
+    }
+
+    fn presentation(self) -> Option<(Option<Kind>, bool)> {
+        let braces = self.generic_arity == 0;
+        Some(match self.form {
+            TypeForm::Struct => (Some(Kind::STRUCT), braces),
+            TypeForm::Interface => (Some(Kind::INTERFACE), false),
+            TypeForm::Composite => (None, braces),
+            TypeForm::Plain => (None, false),
+            TypeForm::Follow => return None,
+        })
+    }
+}
+
+// With no type parameters, the resolver can materialize these pieces without
+// looking up an import. A qualified container element may still fail to bind.
+fn composite_head_is_local(reference: &TypeRef) -> bool {
+    match &reference.kind {
+        TypeRefKind::Named(named) => named.qualifier.is_none(),
+        TypeRefKind::Container(container, _) => match container.as_ref() {
+            Container::Slice(element)
+            | Container::Array { element, .. }
+            | Container::Channel { element, .. } => composite_head_is_local(element),
+            Container::Map { key, value } => {
+                composite_head_is_local(key) && composite_head_is_local(value)
+            }
+        },
+        TypeRefKind::Inline(_) | TypeRefKind::Function(_) => true,
+    }
+}
+
 fn type_presentation<'w>(
     resolver: &mut Resolver<'w, '_>,
     package: &'w Package,
     name: &str,
+    head: Option<TypeHead>,
 ) -> Result<(Option<Kind>, bool)> {
+    if let Some(presentation) = head.and_then(TypeHead::presentation) {
+        return Ok(presentation);
+    }
     let key = resolver
         .indexes
         .completion
@@ -1175,7 +1278,7 @@ fn type_presentation<'w>(
     if let Some(underlying) = resolver.underlying_type(ty)? {
         if is_interface(resolver, &underlying)? {
             presentation.0 = Some(Kind::INTERFACE);
-        } else if composite_type(resolver, &underlying)? {
+        } else if composite_underlying(resolver, &underlying)? {
             if !matches!(underlying.kind, TypeKind::Container(..)) {
                 presentation.0 = Some(Kind::STRUCT);
             }
@@ -1246,6 +1349,13 @@ pub(super) fn composite_type<'w>(
     let Some(ty) = resolver.underlying_type(ty.clone())? else {
         return Ok(false);
     };
+    composite_underlying(resolver, &ty)
+}
+
+fn composite_underlying<'w>(
+    resolver: &mut Resolver<'w, '_>,
+    ty: &TypeIdentity<'w>,
+) -> Result<bool> {
     if ty.pointers != 0 {
         return Ok(false);
     }
@@ -1254,7 +1364,7 @@ pub(super) fn composite_type<'w>(
             !matches!(container.as_ref(), Container::Channel { .. })
         }
         TypeKind::Inline { shape, .. } => !shape.interface,
-        TypeKind::Named { .. } => resolver.type_context(&ty)?.is_some_and(|(_, details, _)| {
+        TypeKind::Named { .. } => resolver.type_context(ty)?.is_some_and(|(_, details, _)| {
             !details.interface && details.underlying.is_none() && details.alias.is_none()
         }),
         _ => false,

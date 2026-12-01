@@ -1,4 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use lsp_types::{
@@ -66,6 +70,40 @@ fn items(
         panic!("expected a complete response")
     };
     items
+}
+
+fn profiled_items(
+    engine: &mut Engine,
+    path: &Path,
+    position: Position,
+) -> (Vec<CompletionItem>, (usize, usize)) {
+    let trace = Trace::for_test(path, position);
+    let generation = engine.state.completion_graph_generation;
+    let caps = CompletionClientCapabilities {
+        resolve_documentation: true,
+        ..Default::default()
+    };
+    let progress = {
+        let mut snapshot = engine.snapshot();
+        let document = completion_document(&mut snapshot, path, Some(&trace))
+            .unwrap()
+            .unwrap();
+        snapshot
+            .complete_document(document, position, &caps, Some(generation), Some(&trace))
+            .unwrap()
+    };
+    let response = match progress {
+        QueryProgress::Ready((response, _)) => response,
+        QueryProgress::Searching(mut task) => {
+            while !task.advance(engine).unwrap() {}
+            task.finish()
+        }
+        QueryProgress::Pending(load) => panic!("unexpected workspace load {load:?}"),
+    };
+    let CompletionResponse::Array(items) = response else {
+        panic!("expected full completion")
+    };
+    (items, trace.body_reads())
 }
 
 fn complete(engine: &mut Engine, path: &Path, text: &str) -> Vec<CompletionItem> {
@@ -340,6 +378,344 @@ fn pkg(dir: impl AsRef<Path>, import_path: &str, name: &str, files: &[&str]) -> 
     json!({ "Dir": dir.as_ref(), "ImportPath": import_path, "Name": name, "GoFiles": files })
 }
 
+fn budget_exports(package: &str, prefix: &str, count: usize) -> String {
+    use std::fmt::Write;
+
+    let mut source = format!("package {package}\n");
+    for i in 0..count {
+        writeln!(source, "var {prefix}{i:04} int").unwrap();
+    }
+    source
+}
+
+fn track_auto_import_expansion(engine: &mut Engine) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let candidates = Arc::new(AtomicUsize::new(0));
+    let files = Arc::new(AtomicUsize::new(0));
+    let measured_candidates = Arc::clone(&candidates);
+    let measured_files = Arc::clone(&files);
+    engine.set_completion_hook(Some(Arc::new(move |_, phase, _| match phase {
+        "materialize_auto_import" => {
+            measured_candidates.fetch_add(1, Ordering::Relaxed);
+        }
+        "expand_auto_import_file" => {
+            measured_files.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    })));
+    (candidates, files)
+}
+
+fn budget_worker_response(
+    worker: &mut worker::CompletionWorker,
+    engine: &Engine,
+    path: &Path,
+    position: Position,
+) -> CompletionResponse {
+    let input = engine.capture_completion(
+        path,
+        position,
+        CompletionClientCapabilities {
+            resolve_documentation: true,
+            ..Default::default()
+        },
+        None,
+        crate::workspace::CancelToken::default(),
+        false,
+    );
+    match worker.run(input) {
+        worker::CompletionOutcome::Ready(result, _) => serde_json::from_value(result).unwrap(),
+        worker::CompletionOutcome::Failed(error) => panic!("completion worker failed: {error:?}"),
+        _ => panic!("completion worker should return a response"),
+    }
+}
+
+#[test]
+fn auto_import_budget_flags_only_a_deliverable_match_after_one_thousand() {
+    for (count, duplicate, invalid, extra) in [
+        (999, false, false, 0),
+        (1000, false, false, 0),
+        (1000, true, true, 0),
+        (1000, false, false, 1),
+        (1000, false, false, 6),
+    ] {
+        let (project, mut engine, path) = engine();
+        let first = project.write("budget/a.go", &budget_exports("budget", "Result", count));
+        let mut budget_files = vec!["a.go"];
+        if duplicate {
+            project.write("budget/b.go", "package budget\nvar Result0000 string\n");
+            budget_files.push("b.go");
+        }
+        let mut packages = vec![
+            pkg(
+                &project.root,
+                "example.test/sample",
+                "sample",
+                &["sample.go"],
+            ),
+            pkg(
+                first.parent().unwrap(),
+                "example.test/budget",
+                "budget",
+                &budget_files,
+            ),
+        ];
+        if invalid {
+            let file = project.write(
+                "invalid/api.go",
+                "package budgetbad\nvar ResultInvalid int\n",
+            );
+            packages.push(pkg(
+                file.parent().unwrap(),
+                "example.test/budget;bad",
+                "budgetbad",
+                &["api.go"],
+            ));
+        }
+        if extra > 0 {
+            let tail = project.write("tail/a.go", "package budgettail\nvar ResultZZLast int\n");
+            packages.push(pkg(
+                tail.parent().unwrap(),
+                "example.test/budgettail",
+                "budgettail",
+                &["a.go"],
+            ));
+        }
+        if extra > 1 {
+            let mut later = budget_exports("budgettrailing", "ResultLater", extra - 2);
+            later.push_str("var Result int\n");
+            let later = project.write("trailing/a.go", &later);
+            packages.push(pkg(
+                later.parent().unwrap(),
+                "example.test/budgettrailing",
+                "budgettrailing",
+                &["a.go"],
+            ));
+        }
+        install(&mut engine, listing(&project, &packages, false), false);
+        let (_, position) = open(
+            &mut engine,
+            &path,
+            "package sample\nvar _ = budget.Result¦\n",
+            1,
+        );
+        let (materialized, expanded) = track_auto_import_expansion(&mut engine);
+        let mut worker = worker::CompletionWorker::default();
+        let response = budget_worker_response(&mut worker, &engine, &path, position);
+        let results = match &response {
+            CompletionResponse::Array(items) if extra == 0 => items,
+            CompletionResponse::List(list) if extra > 0 && list.is_incomplete => &list.items,
+            CompletionResponse::Array(items) => panic!(
+                "expected incomplete response for {count} results and {extra} extra matches, got Array with {} items",
+                items.len(),
+            ),
+            CompletionResponse::List(list) => panic!(
+                "expected complete response for {count} results, duplicate={duplicate}, invalid={invalid}; got List with {} items, isIncomplete={}",
+                list.items.len(),
+                list.is_incomplete,
+            ),
+        };
+        assert_eq!(results.len(), count);
+        assert_eq!(materialized.load(Ordering::Relaxed), count);
+        if extra > 0 {
+            assert_eq!(expanded.load(Ordering::Relaxed), 2);
+        }
+        assert_labels(
+            results,
+            &["Result0000"],
+            &["ResultInvalid", "ResultZZLast", "ResultLater0000"],
+        );
+        assert!(results.iter().all(|item| {
+            item.additional_text_edits
+                .as_ref()
+                .is_some_and(|edits| !edits.is_empty())
+        }));
+        if extra > 1 {
+            assert_labels(results, &["Result"], &["Result0999"]);
+            assert_eq!(
+                budget_worker_response(&mut worker, &engine, &path, position),
+                response
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_import_budget_protects_local_same_package_and_imported_items() {
+    let (project, mut engine, path) = engine();
+    project.write("sibling.go", "package sample\nvar ResultSame int\n");
+    let dot = project.write("dot/dot.go", "package dot\nvar ResultDot int\n");
+    let budget = project.write("budget/api.go", &budget_exports("budget", "Result", 1001));
+    install(
+        &mut engine,
+        listing(
+            &project,
+            &[
+                pkg(
+                    &project.root,
+                    "example.test/sample",
+                    "sample",
+                    &["sample.go", "sibling.go"],
+                ),
+                pkg(
+                    dot.parent().unwrap(),
+                    "example.test/dot",
+                    "dot",
+                    &["dot.go"],
+                ),
+                pkg(
+                    budget.parent().unwrap(),
+                    "example.test/budget",
+                    "budget",
+                    &["api.go"],
+                ),
+            ],
+            false,
+        ),
+        false,
+    );
+    let (materialized, _) = track_auto_import_expansion(&mut engine);
+    let mut worker = worker::CompletionWorker::default();
+    let (_, position) = open(
+        &mut engine,
+        &path,
+        concat!(
+            "package sample\nimport . \"example.test/dot\"\n",
+            "func f() {\n var ResultLocal int\n _ = Result¦\n}\n",
+        ),
+        1,
+    );
+    let CompletionResponse::List(list) =
+        budget_worker_response(&mut worker, &engine, &path, position)
+    else {
+        panic!("expected auto-import candidates to be omitted")
+    };
+    assert!(list.is_incomplete);
+    assert_eq!(list.items.len(), 1000);
+    assert_labels(
+        &list.items,
+        &["ResultLocal", "ResultSame", "ResultDot"],
+        &[],
+    );
+    assert_eq!(materialized.swap(0, Ordering::Relaxed), 997);
+
+    let mut source = budget_exports("sample", "ResultProtected", 1001);
+    source.push_str("var _ = Result¦\n");
+    let (_, position) = open(&mut engine, &path, &source, 2);
+    let CompletionResponse::List(list) =
+        budget_worker_response(&mut worker, &engine, &path, position)
+    else {
+        panic!("expected auto-import candidates to be omitted with a zero budget")
+    };
+    assert!(list.is_incomplete);
+    assert_eq!(list.items.len(), 1002);
+    assert_labels(
+        &list.items,
+        &["ResultProtected0000", "ResultProtected1000", "ResultSame"],
+        &["Result0000"],
+    );
+    assert_eq!(materialized.load(Ordering::Relaxed), 0);
+
+    let source = source.replace("var _ = Result¦", "var _ = ResultProtected¦");
+    let (_, position) = open(&mut engine, &path, &source, 3);
+    let CompletionResponse::Array(items) =
+        budget_worker_response(&mut worker, &engine, &path, position)
+    else {
+        panic!("expected a complete response when no auto-import matches the prefix")
+    };
+    assert_eq!(items.len(), 1001);
+    assert_eq!(materialized.load(Ordering::Relaxed), 0);
+
+    let (_, position) = open(
+        &mut engine,
+        &path,
+        "package sample\nimport \"example.test/budget\"\nvar _ = budget.Result¦\n",
+        4,
+    );
+    let CompletionResponse::Array(items) =
+        budget_worker_response(&mut worker, &engine, &path, position)
+    else {
+        panic!("expected the imported package's complete result")
+    };
+    assert_eq!(items.len(), 1001);
+    assert!(
+        items
+            .iter()
+            .all(|item| item.additional_text_edits.is_none())
+    );
+    assert_eq!(materialized.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn auto_import_budget_protects_sdk_bindings_absent_from_the_graph() {
+    let (project, mut engine, path) = engine();
+    let budget = project.write("budget/api.go", "package budget\nvar PrintAutoImport int\n");
+    install(
+        &mut engine,
+        listing(
+            &project,
+            &[
+                pkg(
+                    &project.root,
+                    "example.test/sample",
+                    "sample",
+                    &["sample.go"],
+                ),
+                pkg(
+                    budget.parent().unwrap(),
+                    "example.test/budget",
+                    "budget",
+                    &["api.go"],
+                ),
+            ],
+            false,
+        ),
+        true,
+    );
+    let mut source = String::from("package sample\nimport . \"fmt\"\n");
+    let declarations = budget_exports("sample", "PrintProtected", 1001);
+    source.push_str(declarations.split_once('\n').unwrap().1);
+    source.push_str("var _ = Print¦\n");
+    let (_, position) = open(&mut engine, &path, &source, 1);
+    let mut worker = worker::CompletionWorker::default();
+    let (materialized, _) = track_auto_import_expansion(&mut engine);
+    let CompletionResponse::List(list) =
+        budget_worker_response(&mut worker, &engine, &path, position)
+    else {
+        panic!("expected omitted auto imports after protected SDK and same-package items")
+    };
+    assert!(list.is_incomplete);
+    assert!(list.items.len() >= 1004);
+    assert_labels(
+        &list.items,
+        &["Print", "Printf", "Println", "PrintProtected1000"],
+        &["PrintAutoImport"],
+    );
+    assert!(
+        list.items
+            .iter()
+            .all(|item| item.additional_text_edits.is_none())
+    );
+    assert_eq!(materialized.load(Ordering::Relaxed), 0);
+
+    let (_, position) = open(
+        &mut engine,
+        &path,
+        "package sample\nimport alias \"fmt\"\nvar _ = alias.Pri¦\n",
+        2,
+    );
+    let CompletionResponse::Array(items) =
+        budget_worker_response(&mut worker, &engine, &path, position)
+    else {
+        panic!("expected a complete response for an existing SDK import")
+    };
+    assert_eq!(edit(item(&items, "Print")).new_text, "Print()");
+    assert!(
+        items
+            .iter()
+            .all(|item| item.additional_text_edits.is_none())
+    );
+}
+
 #[test]
 fn unqualified_completion_obeys_shadowing_named_results_and_generic_scope() {
     let (_project, mut engine, path) = engine();
@@ -462,6 +838,16 @@ fn ordinary_in_package_tests_and_external_tests_have_distinct_package_scopes() {
     let production = item(&proposals, "Production");
     assert_eq!(edit(production).new_text, "p.Production");
     assert!(production.additional_text_edits.is_some());
+    for prefix in ["p.Pr", "p.Prod"] {
+        let proposals = complete(
+            &mut engine,
+            &external,
+            &format!("package p_test\nvar _ = {prefix}¦\n"),
+        );
+        assert_labels(&proposals, &["Production"], &["Internal"]);
+    }
+    let proposals = complete(&mut engine, &external, "package p_test\nvar _ = p.Int¦\n");
+    assert_labels(&proposals, &[], &["Internal"]);
 }
 
 #[test]
@@ -674,6 +1060,393 @@ fn selectors_apply_generic_types_pointer_and_method_expression_rules() {
 }
 
 #[test]
+fn first_responses_use_indexed_display_for_siblings_imports_and_inline_members() {
+    let (project, mut engine, caller) = engine();
+    let sibling = project.write(
+        "siblings.go",
+        concat!(
+            "package sample\n",
+            "// Deprecated: use a different limit.\nconst LocalLimit = 42\n",
+            "type Inner struct { Promoted int }\n",
+            "type Outer struct { Inner }\n",
+            "type Box[T any] struct {}\n",
+            "func (Box[T]) Transform(a, b T) (out T, err error) { return a, nil }\n",
+        ),
+    );
+    let dep = project.write(
+        "dep/lib.go",
+        concat!(
+            "package dep\n",
+            "// Build returns both inputs.\n",
+            "func Build(a, b int) (left, right int) { return a, b }\n",
+            "var Shape struct {\n// Field stores data.\nField int\n}\n",
+            "var Contract interface {\n// Read returns both results.\nRead(a, b int) (n int, err error)\n}\n",
+        ),
+    );
+    install(
+        &mut engine,
+        listing(
+            &project,
+            &[
+                pkg(
+                    &project.root,
+                    "example.test/sample",
+                    "sample",
+                    &["sample.go", "siblings.go"],
+                ),
+                pkg(
+                    dep.parent().unwrap(),
+                    "example.test/dep",
+                    "dep",
+                    &["lib.go"],
+                ),
+            ],
+            false,
+        ),
+        false,
+    );
+    let cases = [
+        ("var _ = Loc¦", false, "LocalLimit", "const LocalLimit"),
+        (
+            "var _ = Outer{}.Prom¦",
+            false,
+            "Promoted",
+            "field Promoted int",
+        ),
+        (
+            "func f(box Box[string]) { _ = box.Tran¦ }",
+            false,
+            "Transform",
+            "func Transform(a string, b string) (out string, err error)",
+        ),
+        (
+            "var _ = dep.Bu¦",
+            true,
+            "Build",
+            "func Build(a int, b int) (left int, right int)",
+        ),
+        ("var _ = dep.Shape.Fi¦", true, "Field", "field Field int"),
+        (
+            "var _ = dep.Contract.Re¦",
+            true,
+            "Read",
+            "func Read(a int, b int) (n int, err error)",
+        ),
+        (
+            "var _ = Bui¦",
+            false,
+            "Build",
+            "func Build(a int, b int) (left int, right int)",
+        ),
+    ];
+    let cache = engine.state.shared_disk.clone();
+    let caps = CompletionClientCapabilities {
+        deprecated_support: true,
+        label_details_support: true,
+        snippet_support: true,
+        ..Default::default()
+    };
+    for (version, (body, imported, label, detail)) in cases.into_iter().enumerate() {
+        let imports = if imported {
+            "import \"example.test/dep\"\n"
+        } else {
+            ""
+        };
+        let (_, position) = open(
+            &mut engine,
+            &caller,
+            &format!("package sample\n{imports}{body}\n"),
+            version as i32 + 1,
+        );
+        let proposals = items(&mut engine, &caller, position, &caps);
+        let proposal = item(&proposals, label);
+        assert_eq!(proposal.detail.as_deref(), Some(detail), "{body}");
+        assert_eq!(cache.presentation_builds(&sibling), 0, "{body}");
+        assert_eq!(cache.presentation_builds(&dep), 0, "{body}");
+        if label == "LocalLimit" {
+            assert_eq!(proposal.kind, Some(Kind::CONSTANT));
+            assert_eq!(
+                proposal.tags,
+                Some(vec![lsp_types::CompletionItemTag::DEPRECATED])
+            );
+        }
+        if matches!(label, "Build" | "Read") {
+            assert_eq!(
+                proposal.label_details.as_ref().unwrap().detail.as_deref(),
+                Some("(a, b int)")
+            );
+            assert!(edit(proposal).new_text.ends_with("($1)$0"));
+        }
+        let expected_docs = match label {
+            "Build" => "Build returns both inputs.",
+            "Field" => "Field stores data.",
+            "Read" => "Read returns both results.",
+            _ => continue,
+        };
+        assert!(matches!(&proposal.documentation,
+            Some(Documentation::MarkupContent(docs)) if docs.value == expected_docs));
+    }
+}
+
+#[test]
+fn type_completion_classifies_direct_forms_and_follows_cross_package_aliases() {
+    let project = TestProject::new();
+    let caller = project.write("main.go", "package sample\n");
+    let model = project.write(
+        "model/types.go",
+        "package model\ntype Record struct { Id int }\ntype Contract interface { Call() }\ntype Box[T any] struct { Value T }\n",
+    );
+    let remote = project.write(
+        "remote/types.go",
+        concat!(
+            "package remote\nimport \"example.test/model\"\n",
+            "type DirectStruct struct{}\ntype DirectInterface interface{ Read() }\n",
+            "type InlineStruct = struct{ Field int }\ntype InlineInterface = interface{ Read() }\n",
+            "type StructAlias = model.Record\ntype NamedInterface model.Contract\ntype BoundBox = model.Box[string]\n",
+            "type GenericStruct[T interface{}] struct{ Value T }\ntype GenericSlice[T interface{}] []T\n",
+            "type Slice []int\ntype Array [2]string\ntype Map map[string][]model.Record\n",
+            "type UnresolvedMap map[string]missing.Key\ntype Pointer = *model.Record\ntype Channel chan int\n",
+            "type any struct{}\ntype Shadowed = any\ntype BuiltinInterface = error\n",
+        ),
+    );
+    let mut dependency = pkg(
+        remote.parent().unwrap(),
+        "example.test/remote",
+        "remote",
+        &["types.go"],
+    );
+    dependency["Imports"] = json!(["example.test/model"]);
+    let mut app = pkg(&project.root, "example.test/sample", "sample", &["main.go"]);
+    app["Imports"] = json!(["example.test/remote"]);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        listing(
+            &project,
+            &[
+                app,
+                dependency,
+                pkg(
+                    model.parent().unwrap(),
+                    "example.test/model",
+                    "model",
+                    &["types.go"],
+                ),
+            ],
+            false,
+        ),
+        false,
+    );
+    let proposals = complete(
+        &mut engine,
+        &caller,
+        "package sample\nimport \"example.test/remote\"\nvar _ = remote.¦\n",
+    );
+    for (label, kind, braces) in [
+        ("DirectStruct", Kind::STRUCT, true),
+        ("DirectInterface", Kind::INTERFACE, false),
+        ("InlineStruct", Kind::STRUCT, true),
+        ("InlineInterface", Kind::INTERFACE, false),
+        ("StructAlias", Kind::STRUCT, true),
+        ("NamedInterface", Kind::INTERFACE, false),
+        ("BoundBox", Kind::STRUCT, true),
+        ("GenericStruct", Kind::STRUCT, false),
+        ("GenericSlice", Kind::CLASS, false),
+        ("Slice", Kind::CLASS, true),
+        ("Array", Kind::CLASS, true),
+        ("Map", Kind::CLASS, true),
+        ("UnresolvedMap", Kind::CLASS, false),
+        ("Pointer", Kind::CLASS, false),
+        ("Channel", Kind::CLASS, false),
+        ("Shadowed", Kind::STRUCT, true),
+        ("BuiltinInterface", Kind::INTERFACE, false),
+    ] {
+        let item = item(&proposals, label);
+        assert_eq!(item.kind, Some(kind), "{label}");
+        let suffix = if braces { "{}" } else { "" };
+        assert_eq!(edit(item).new_text, format!("{label}{suffix}"));
+    }
+}
+
+#[test]
+fn large_disk_core_is_reused_by_completion_and_stage2_until_the_revision_changes() {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    use crate::semantic::diagnostics::{DiagnosticCode, DiagnosticStage};
+    use lsp_types::FileChangeType;
+
+    let project = TestProject::new();
+    let (text, position) = marked(concat!(
+        "package sample\n",
+        "/*🙂*/ var Duplicate int\n",
+        "var Use int = GiantGo¦Value\n",
+    ));
+    let caller = project.write("z.go", &text);
+    let mut generated =
+        String::from("package sample\nvar Duplicate string\nconst GiantGoValue = 41\n");
+    for record in 0..128 {
+        generated.push_str(&format!("type Generated{record:03} struct {{\n"));
+        for field in 0..128 {
+            generated.push_str(&format!("Field{field:03} int\n"));
+        }
+        generated.push_str("}\n");
+    }
+    generated.push_str("var payload = `");
+    generated.push_str(&"x".repeat(5 * 1024 * 1024));
+    generated.push_str("`\n");
+    let path = project.write("a_generated.go", &generated);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        project.workspace(&["a_generated.go", "z.go"], false),
+        false,
+    );
+    engine.open(caller.clone(), text, 1).unwrap();
+    let cache = engine.state.shared_disk.clone();
+    let caps = CompletionClientCapabilities {
+        resolve_documentation: true,
+        ..Default::default()
+    };
+    let completion = |engine: &mut Engine| items(engine, &caller, position, &caps);
+    let first = completion(&mut engine);
+    assert_eq!(item(&first, "GiantGoValue").kind, Some(Kind::CONSTANT));
+    let key = path_key(&path);
+    let prepared = cache
+        .load_cached_core(&path, &key, None, None)
+        .unwrap()
+        .unwrap();
+    assert!(prepared.text.is_none());
+    let initial = prepared.declarations.clone();
+    let core_productions = cache.projection_counts(&path);
+    assert_eq!(core_productions.1, 1);
+
+    let mut previous = None;
+    for _ in 0..3 {
+        let diagnostic_key = engine.diagnostic_key(&caller).unwrap();
+        let report = engine
+            .capture_diagnostics(&caller, diagnostic_key)
+            .analyze(&AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.diagnostic_stage, DiagnosticStage::Stage2);
+        let duplicate = report
+            .items
+            .iter()
+            .find(|item| item.code == DiagnosticCode::NameRedeclared)
+            .unwrap();
+        assert_eq!(
+            duplicate.range,
+            lsp_types::Range::new(Position::new(1, 11), Position::new(1, 20))
+        );
+        if let Some(previous) = &previous {
+            assert_eq!(&report.items, previous);
+        } else {
+            previous = Some(report.items);
+        }
+        assert_eq!(completion(&mut engine), first);
+        let warm = cache
+            .load_cached_core(&path, &key, None, None)
+            .unwrap()
+            .unwrap();
+        assert!(warm.text.is_none());
+        assert!(Arc::ptr_eq(&initial, &warm.declarations));
+        assert_eq!(cache.projection_counts(&path), core_productions);
+    }
+
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let changed = generated.replace("GiantGoValue", "GiantGoLater");
+    assert_eq!(changed.len(), generated.len());
+    project.write("a_generated.go", &changed);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_labels(
+        &completion(&mut engine),
+        &["GiantGoLater"],
+        &["GiantGoValue"],
+    );
+    let updated = cache
+        .load_cached_core(&path, &key, None, None)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        prepared.ticket.unwrap().source_sha256(),
+        updated.ticket.unwrap().source_sha256()
+    );
+    assert_eq!(cache.projection_counts(&path).1, core_productions.1 + 1);
+
+    let open_large = |engine: &mut Engine, text| {
+        engine.open(path.clone(), text, 1).unwrap();
+        while engine.document_parse_pending(&path) {
+            let result = engine
+                .open_parse_wake()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            engine.complete_open_parse(result).unwrap();
+        }
+    };
+    let draft = changed.replace("GiantGoLater", "GiantGoDraft");
+    open_large(&mut engine, draft);
+    assert_labels(
+        &completion(&mut engine),
+        &["GiantGoDraft"],
+        &["GiantGoLater"],
+    );
+    let overlay_text = Arc::downgrade(&engine.state.documents[&key].text);
+    engine.close(&path);
+    assert!(overlay_text.upgrade().is_none());
+
+    let saved = changed.replace("GiantGoLater", "GiantGoSaved");
+    open_large(&mut engine, saved.clone());
+    assert_labels(
+        &completion(&mut engine),
+        &["GiantGoSaved"],
+        &["GiantGoLater"],
+    );
+    project.write("a_generated.go", &saved);
+    engine.file_changed_from(&path, FileChangeType::CHANGED, "didSave", 1);
+    engine.persist_saved_declarations(&path);
+    engine.close(&path);
+    install(
+        &mut engine,
+        project.workspace(&["a_generated.go", "z.go"], false),
+        false,
+    );
+    assert_labels(
+        &completion(&mut engine),
+        &["GiantGoSaved"],
+        &["GiantGoLater"],
+    );
+
+    let renamed = project.root.join("b_generated.go");
+    std::fs::rename(&path, &renamed).unwrap();
+    engine.watched_files_changed(&[
+        (path.clone(), FileChangeType::DELETED),
+        (renamed.clone(), FileChangeType::CREATED),
+    ]);
+    install(
+        &mut engine,
+        project.workspace(&["b_generated.go", "z.go"], false),
+        false,
+    );
+    assert!(
+        cache
+            .load_cached_core(&path, &key, None, None)
+            .unwrap()
+            .is_none()
+    );
+    let renamed_items = completion(&mut engine);
+    let data = serde_json::from_value::<ItemData>(
+        item(&renamed_items, "GiantGoSaved").data.clone().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data.target.unwrap().file, renamed);
+}
+
+#[test]
 fn promoted_selectors_keep_the_shallowest_unambiguous_visible_member() {
     let (project, mut engine, path) = engine();
     let dep = project.write(
@@ -725,6 +1498,19 @@ fn promoted_selectors_keep_the_shallowest_unambiguous_visible_member() {
         item(&items, "Exported").detail.as_deref(),
         Some("field Exported string")
     );
+    for (prefix, expected) in [
+        ("exp", &["Exported"][..]),
+        ("Pub", &["Public"]),
+        ("Amb", &[]),
+        ("hid", &[]),
+    ] {
+        let items = complete(
+            &mut engine,
+            &path,
+            &format!("{header}func f(s S) {{ _ = s.{prefix}¦ }}"),
+        );
+        assert_eq!(labels(&items), expected, "{prefix}");
+    }
 }
 
 #[test]
@@ -1449,7 +2235,7 @@ fn completion_worker_preserves_order_and_edits_for_current_snapshots() {
         let expected = items(&mut engine, &path, position, &caps);
         let input =
             engine.capture_completion(&path, position, caps, None, CancelToken::default(), false);
-        let CompletionOutcome::Ready(value) = worker.run(input) else {
+        let CompletionOutcome::Ready(value, _) = worker.run(input) else {
             panic!("expected completion from the current snapshot");
         };
         assert_eq!(value, serde_json::to_value(&expected).unwrap());
@@ -1589,6 +2375,12 @@ fn sdk_inventory_loads_only_the_qualified_packages_and_reuses_exported_symbols()
         .map(Path::to_owned)
         .collect();
     assert!(!files.is_empty());
+    assert!(
+        files
+            .iter()
+            .all(|path| engine.state.shared_disk.presentation_builds(path) == 0)
+    );
+    assert!(marshal.documentation.is_some());
     assert!(files.iter().all(|path| {
         let directory = path.parent().unwrap();
         directory.ends_with("encoding/json") || directory.ends_with("encoding/json/v2")
@@ -1664,6 +2456,160 @@ fn lightweight_sdk_names_cover_go_declaration_groups_and_skip_nested_syntax() {
             "Named",
             "Étage"
         ]
+    );
+}
+
+#[test]
+fn warm_export_summaries_skip_nonmatching_sources_and_follow_narrowing_edits() {
+    use std::sync::Arc;
+
+    use crate::semantic::shared_disk::SharedDiskCache;
+
+    let project = TestProject::new();
+    let caller = project.write("main.go", "package sample\n");
+    let mut names = Vec::new();
+    let mut paths = Vec::new();
+    for ordinal in 0..32 {
+        let name = format!("part{ordinal:02}.go");
+        let symbol = if ordinal == 0 {
+            "NeedleTarget".to_owned()
+        } else {
+            format!("Unrelated{ordinal:02}")
+        };
+        paths.push(project.write(
+            &format!("remote/{name}"),
+            &format!("package remote\nconst {symbol} = {ordinal}\n"),
+        ));
+        names.push(name);
+    }
+    let workspace = |files: &[String]| {
+        listing(
+            &project,
+            &[
+                pkg(&project.root, "example.test/sample", "sample", &["main.go"]),
+                pkg(
+                    paths[0].parent().unwrap(),
+                    "example.test/remote",
+                    "remote",
+                    &files.iter().map(String::as_str).collect::<Vec<_>>(),
+                ),
+            ],
+            false,
+        )
+    };
+    let make_engine = |cache| {
+        let mut engine = Engine::new(project.root.clone());
+        install(&mut engine, workspace(&names), false);
+        // A synthetic workspace has no Go toolchain fingerprint. Supply the
+        // fixture's independently seeded Stub cache after graph installation.
+        engine.state.shared_disk = Arc::new(cache);
+        engine
+    };
+    let mut cold = make_engine(SharedDiskCache::default());
+    let (_, position) = open(
+        &mut cold,
+        &caller,
+        "package sample\nvar _ = remote.Needle¦\n",
+        1,
+    );
+    let (cold_items, cold_reads) = profiled_items(&mut cold, &caller, position);
+    assert_labels(&cold_items, &["NeedleTarget"], &[]);
+    assert!(
+        cold_reads.1 >= paths.len() - 1,
+        "cold body reads {cold_reads:?}"
+    );
+
+    let directory = project.root.join("stubs");
+    let persisted = || SharedDiskCache::with_test_stubs(directory.clone(), [29; 32]);
+    let writer = persisted();
+    for path in &paths {
+        writer
+            .load_declarations(&mut cold.state.parser, path, None, None, None)
+            .unwrap();
+    }
+    assert!(writer.flush_test_stubs());
+    drop(writer);
+    drop(cold);
+
+    let mut warm = make_engine(persisted());
+    let (_, position) = open(
+        &mut warm,
+        &caller,
+        "package sample\nvar _ = remote.Needle¦\n",
+        1,
+    );
+    let (warm_items, warm_reads) = profiled_items(&mut warm, &caller, position);
+    assert_eq!(warm_items, cold_items);
+    // Filesystems without a strong source proof safely use the cold scanner.
+    if warm_reads.1 < cold_reads.1
+        || std::env::var_os("RS_GOPLS_TEST_EXPECT_STRONG_STUB_STAMP").is_some()
+    {
+        assert_eq!(warm_reads.1, 0, "warm prefilter body reads {warm_reads:?}");
+        assert!(
+            warm_reads.0 <= 1,
+            "warm completion expanded nonmatching sources {warm_reads:?}"
+        );
+    }
+    eprintln!("export summary body reads: cold={cold_reads:?}, warm={warm_reads:?}");
+
+    let (_, position) = open(
+        &mut warm,
+        &caller,
+        "package sample\nvar _ = remote.NeedleTa¦\n",
+        2,
+    );
+    let (narrowed, reads) = profiled_items(&mut warm, &caller, position);
+    assert_labels(&narrowed, &["NeedleTarget"], &["NeedleTango"]);
+    assert_eq!(
+        reads.1, 0,
+        "narrowing rescanned known source files {reads:?}"
+    );
+    if warm_reads.1 == 0 {
+        assert!(warm.completion_imports.summary_refinements() > 0);
+    }
+
+    warm.open(
+        paths[1].clone(),
+        "package remote\nconst NeedleTango = 1\n".into(),
+        1,
+    )
+    .unwrap();
+    let (_, position) = open(
+        &mut warm,
+        &caller,
+        "package sample\nvar _ = remote.NeedleTan¦\n",
+        3,
+    );
+    assert_labels(
+        &profiled_items(&mut warm, &caller, position).0,
+        &["NeedleTango"],
+        &["NeedleTarget"],
+    );
+    warm.close(&paths[1]);
+    assert_labels(
+        &profiled_items(&mut warm, &caller, position).0,
+        &[],
+        &["NeedleTango"],
+    );
+
+    let tagged = project.write(
+        "remote/tagged.go",
+        "//go:build added\n\npackage remote\nconst NeedleTangent = 1\n",
+    );
+    warm.file_changed(&tagged, lsp_types::FileChangeType::CREATED);
+    let mut selected = names.clone();
+    selected.push("tagged.go".into());
+    install(&mut warm, workspace(&selected), false);
+    assert_labels(
+        &profiled_items(&mut warm, &caller, position).0,
+        &["NeedleTangent"],
+        &["NeedleTango"],
+    );
+    install(&mut warm, workspace(&names), false);
+    assert_labels(
+        &profiled_items(&mut warm, &caller, position).0,
+        &[],
+        &["NeedleTangent"],
     );
 }
 
@@ -1948,6 +2894,59 @@ fn declaration_parse_preserves_signatures_initializers_and_source_ranges() {
 }
 
 #[test]
+fn completion_memo_reuses_one_display_for_twenty_or_two_hundred_thirty_three_members() {
+    for count in [20, 233] {
+        let (project, mut engine, _) = engine();
+        let mut text = String::from("package sample\ntype Object struct {\n");
+        for member in 0..count {
+            text.push_str(&format!("\tField{member:03} int\n"));
+        }
+        text.push_str("}\n");
+        let path = project.write("members.go", &text);
+        let cache = engine.state.shared_disk.clone();
+        let mut request = CompletionRead::new(None);
+        let (scanned, _) = cache.read_scan(&path, None, None).unwrap();
+        request
+            .prefetched
+            .insert(path_key(&path), scanned.capture());
+        let mut snapshot = engine.snapshot();
+        let workspace = snapshot.workspace().unwrap();
+        let mut resolver = snapshot.resolver_with_completion(workspace, Some(&mut request));
+        let before = cache.presentation_builds(&path);
+        for member in 0..count {
+            // The request keeps its exact product even when the shared cache
+            // declines it or an unrelated lookup evicts it between candidates.
+            cache.clear_presentation_cache();
+            let display = resolver
+                .indexes
+                .presentation_source(&path)
+                .unwrap()
+                .unwrap();
+            let line = member + 2;
+            let range = lsp_types::Range::new(Position::new(line, 1), Position::new(line, 9));
+            assert!(
+                display.presentation.contains_key(&range),
+                "missing member {member}"
+            );
+        }
+        assert_eq!(cache.presentation_builds(&path), before + 1);
+
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        project.write("members.go", &text.replace("Field000", "Other000"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        cache.invalidate_disk_change(&path_key(&path), true);
+        let error = resolver.indexes.presentation_source(&path).err().unwrap();
+        assert!(stale_presentation(&error));
+        assert_eq!(cache.presentation_builds(&path), before + 1);
+    }
+}
+
+#[test]
 fn a_completion_task_releases_request_sources_on_finish_cancel_or_stale() {
     let (project, mut engine, caller) = engine();
     let lib = project.write("dep/dep.go", "package dep\nfunc Export() {}\n");
@@ -2037,9 +3036,15 @@ fn a_closed_query_keeps_its_disk_snapshot_and_rejects_an_external_change() {
         "var _ = Exp¦\n",
     ));
     project.write("sample.go", &text);
-    let caps = CompletionClientCapabilities::default();
+    let caps = CompletionClientCapabilities {
+        resolve_documentation: true,
+        resolve_detail: true,
+        resolve_additional_text_edits: true,
+        ..Default::default()
+    };
     let values = items(&mut engine, &caller, position, &caps);
     let proposal = item(&values, "Export");
+    assert_eq!(proposal.detail.as_deref(), Some("func Export()"));
     assert!(matches!(proposal.documentation.as_ref(),
         Some(Documentation::MarkupContent(docs)) if docs.value == "Export sends the value."));
     let data = serde_json::from_value::<ItemData>(proposal.data.clone().unwrap()).unwrap();
@@ -2392,12 +3397,16 @@ impl LspSession {
     }
 
     fn complete(&mut self, id: i32, position: Position) {
+        self.complete_with_trigger(id, position, 1);
+    }
+
+    fn complete_with_trigger(&mut self, id: i32, position: Position, trigger_kind: u8) {
         self.request(
             id,
             "textDocument/completion",
             json!({
                 "textDocument": {"uri": self.uri}, "position": position,
-                "context": {"triggerKind": 1},
+                "context": {"triggerKind": trigger_kind},
             }),
         );
     }
@@ -2437,6 +3446,13 @@ impl LspSession {
     }
 
     fn complete_results(&mut self, id: i32) -> Vec<CompletionItem> {
+        let CompletionResponse::Array(items) = self.completion_response(id) else {
+            panic!("expected a complete response");
+        };
+        items
+    }
+
+    fn completion_response(&mut self, id: i32) -> CompletionResponse {
         while self.running().scheduler.has_completion() {
             assert!(!self.running().scheduler.completion_waiting_for_workspace());
             self.step_completion();
@@ -2472,6 +3488,76 @@ impl LspSession {
         assert_eq!(self.session.response(id).error.unwrap().code, code);
         self.session.assert_no_messages();
     }
+}
+
+#[test]
+fn incomplete_lsp_completion_finds_previously_omitted_item_after_retrigger() {
+    let project = TestProject::new();
+    let (source, position) = marked("package sample\nvar _ = budget.Result¦\n");
+    let path = project.write("sample.go", &source);
+    let library = project.write("budget/a.go", &budget_exports("budget", "Result", 1000));
+    project.write("budget/z.go", "package budget\nvar ResultZZLast int\n");
+    let workspace = listing(
+        &project,
+        &[
+            pkg(
+                &project.root,
+                "example.test/sample",
+                "sample",
+                &["sample.go"],
+            ),
+            pkg(
+                library.parent().unwrap(),
+                "example.test/budget",
+                "budget",
+                &["a.go", "z.go"],
+            ),
+        ],
+        false,
+    );
+    let mut lsp = LspSession::new(&path, json!({}));
+    lsp.open(&source);
+    install(&mut lsp.running().engine, workspace, false);
+
+    for (id, checkpoint) in [(1, "materialize_auto_import"), (2, "encode")] {
+        let (entered, started) = crossbeam_channel::bounded(1);
+        let (release, blocked) = crossbeam_channel::bounded(1);
+        lsp.running()
+            .engine
+            .set_completion_hook(Some(Arc::new(move |_, phase, cancelled| {
+                if phase == checkpoint {
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                    assert!(cancelled.load(Ordering::Relaxed));
+                }
+            })));
+        lsp.complete(id, position);
+        lsp.start_completion_step();
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        lsp.notify("$/cancelRequest", json!({"id": id}));
+        lsp.error(id, -32800);
+        release.send(()).unwrap();
+        lsp.step_completion();
+        lsp.session.assert_no_messages();
+    }
+    lsp.running().engine.set_completion_hook(None);
+
+    lsp.complete(3, position);
+    let CompletionResponse::List(list) = lsp.completion_response(3) else {
+        panic!("expected an incomplete response on the wire");
+    };
+    assert!(list.is_incomplete);
+    assert_eq!(list.items.len(), 1000);
+    assert_labels(&list.items, &["Result0000"], &["ResultZZLast"]);
+
+    let (source, position) = marked("package sample\nvar _ = budget.ResultZZ¦\n");
+    lsp.replace(&source, 2);
+    lsp.complete_with_trigger(4, position, 3);
+    let items = lsp.complete_results(4);
+    assert_eq!(labels(&items), ["ResultZZLast"]);
+    let edited = apply(&source, &items[0]);
+    assert!(edited.contains("import \"example.test/budget\""));
+    assert!(edited.contains("var _ = budget.ResultZZLast"));
 }
 
 fn feature_caps(properties: &[&str], markdown: bool) -> Value {
@@ -2559,6 +3645,7 @@ fn lsp_completion_negotiates_capabilities_and_resolves_docs_detail_and_import_ed
         },
     );
     let cache = engine.state.shared_disk.clone();
+    assert_eq!(cache.presentation_builds(&dep), 0);
     cache.clear_full_cache();
     cache.clear_declaration_cache();
     cache.clear_presentation_cache();
@@ -2621,6 +3708,15 @@ fn lsp_completion_negotiates_capabilities_and_resolves_docs_detail_and_import_ed
     plain.complete(1, position);
     let proposals = plain.complete_results(1);
     let proposal = item(&proposals, "Marshal");
+    assert_eq!(
+        plain
+            .running()
+            .engine
+            .state
+            .shared_disk
+            .presentation_builds(&dep),
+        0
+    );
     assert_eq!(edit(proposal).new_text, "dep.Marshal()");
     assert_eq!(proposal.detail.as_deref(), Some("func Marshal(x int) int"));
     assert!(proposal.label_details.is_none());

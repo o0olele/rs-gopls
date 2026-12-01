@@ -856,35 +856,52 @@ impl Workspace {
     }
 
     pub(crate) fn affected_packages(&self, path: &Path) -> Option<HashSet<String>> {
-        let directory = path_key(path.parent()?);
+        self.affected_packages_cancellable(path, None)
+            .expect("uncancelled package lookup")
+    }
+
+    pub(crate) fn affected_packages_cancellable(
+        &self,
+        path: &Path,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<HashSet<String>>> {
+        let Some(parent) = path.parent() else {
+            return Ok(None);
+        };
+        let directory = path_key(parent);
         // A known test file can change the in-package or external test
         // compilation in this directory. The production selection excludes it.
         let only_tests = path
             .file_stem()
             .is_some_and(|name| name.to_string_lossy().ends_with("_test"));
-        let mut queue: Vec<_> = self
-            .navigation_packages()
-            .filter(|package| {
-                *package.directory == directory && (!only_tests || !package.is_production())
-            })
-            .map(|package| package.number)
-            .collect();
+        let mut queue = Vec::new();
+        for package in self.navigation_packages() {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            if *package.directory == directory && (!only_tests || !package.is_production()) {
+                queue.push(package.number);
+            }
+        }
         if queue.is_empty() && !only_tests {
-            return None;
+            return Ok(None);
         }
 
         let mut dirty = HashSet::new();
         while let Some(id) = queue.pop() {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             if dirty.insert(id) {
                 queue.extend(self.importers[id.index()].iter().copied());
             }
         }
-        Some(
+        Ok(Some(
             dirty
                 .into_iter()
                 .map(|id| self.packages[id.index()].id().to_owned())
                 .collect(),
-        )
+        ))
     }
 }
 

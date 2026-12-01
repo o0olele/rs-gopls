@@ -137,7 +137,9 @@ impl Running {
             return Ok(());
         };
         let before = self.engine.workspace_load();
-        self.scheduler.interrupt_completion();
+        for (path, _) in &changes {
+            self.scheduler.interrupt_completion_for_path(path);
+        }
         self.engine.watched_files_changed(&changes);
         self.scheduler
             .revalidate_completion(&self.engine, connection)?;
@@ -311,6 +313,13 @@ fn serve_state_with_times(
             }
             _ => never(),
         };
+        let implementation_timer = match &state {
+            State::Running(running) if !watching => running
+                .engine
+                .implementation_index_deadline(Instant::now())
+                .map_or_else(never, at),
+            _ => never(),
+        };
         let (search_receiver, idle_implementation_receiver) = match &state {
             State::Running(running) if !watching => {
                 if running.scheduler.ready_search(&running.engine).is_some() {
@@ -457,6 +466,7 @@ fn serve_state_with_times(
             recv(shared_disk_wake) -> _ => {}
             recv(reference_wake) -> _ => {}
             recv(implementation_wake) -> _ => {}
+            recv(implementation_timer) -> _ => {}
             recv(search_receiver) -> ready => {
                 ready.context("receiving navigation search work")?;
                 if let State::Running(running) = &mut state {
@@ -848,7 +858,7 @@ fn handle_notification_with_delay(
             }
             let received = Instant::now();
             running.scheduler.interrupt_document_diagnostics(&path);
-            running.scheduler.interrupt_completion();
+            running.scheduler.interrupt_completion_for_path(&path);
             if let Err(error) =
                 running
                     .engine
@@ -887,7 +897,7 @@ fn handle_notification_with_delay(
             let was_open = running.engine.is_open(&path);
             running.scheduler.interrupt_document_diagnostics(&path);
             if was_open {
-                running.scheduler.interrupt_completion();
+                running.scheduler.interrupt_completion_for_path(&path);
             }
             let before = running.engine.workspace_load();
             running.engine.close(&path);
@@ -938,7 +948,7 @@ fn handle_notification_with_delay(
                 return running.scheduler.document_modified(connection, &path);
             }
             let before = running.engine.workspace_load();
-            running.scheduler.interrupt_completion();
+            running.scheduler.interrupt_completion_for_path(&path);
             running.engine.file_changed_from(
                 &path,
                 lsp_types::FileChangeType::CHANGED,

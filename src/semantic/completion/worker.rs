@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -17,13 +18,17 @@ use crate::semantic::{Engine, EngineState, GraphChanges, QueryProgress, SharedLo
 use crate::workspace::{CancelToken, Workspace, WorkspaceLoad, path_key};
 
 use super::imports::{ImportCache, ImportPrewarm};
-use super::{CompletionClientCapabilities, StaleCompletion, Trace, completion_document};
+use super::{
+    CompletionClientCapabilities, CompletionDependencies, CompletionDependencyProof,
+    StaleCompletion, Trace, completion_document,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompletionStamp {
     workspace: u64,
     graph: u64,
     sources: u64,
+    changes: u64,
     disk: u64,
     origin: Option<(u64, u64, i32)>,
 }
@@ -49,7 +54,7 @@ pub(crate) struct CompletionInput {
 }
 
 pub(crate) enum CompletionOutcome {
-    Ready(Value),
+    Ready(Value, CompletionDependencyProof),
     NeedWorkspace(WorkspaceLoad),
     NeedOpenParse(SharedLoadPending),
     Cancelled,
@@ -90,9 +95,44 @@ impl Engine {
             workspace: state.generation,
             graph: state.completion_graph_generation,
             sources: state.completion_source_generation,
+            changes: state.completion_change_generation,
             disk: state.shared_disk.generation(),
             origin,
         }
+    }
+
+    pub(crate) fn completion_identity_is_current(
+        &self,
+        path: &Path,
+        stamp: CompletionStamp,
+    ) -> bool {
+        let current = self.completion_stamp(path);
+        stamp.workspace == current.workspace
+            && stamp.graph == current.graph
+            && stamp.disk == current.disk
+            && stamp.origin == current.origin
+    }
+
+    pub(crate) fn completion_dependencies_current(
+        &self,
+        path: &Path,
+        stamp: CompletionStamp,
+        proof: &CompletionDependencyProof,
+    ) -> bool {
+        if !self.completion_identity_is_current(path, stamp) {
+            return false;
+        }
+        let history = &self.state.completion_source_changes;
+        self.state
+            .completion_change_generation
+            .checked_sub(stamp.changes)
+            .and_then(|count| usize::try_from(count).ok())
+            .and_then(|count| history.len().checked_sub(count))
+            .is_some_and(|start| {
+                history.range(start..).all(|key| {
+                    key.as_deref().is_some_and(|key| proof.unaffected_by(key))
+                })
+            })
     }
 
     pub(crate) fn note_completion_load(&mut self, load: WorkspaceLoad) {
@@ -180,8 +220,18 @@ impl CompletionWorker {
             .trace
             .as_ref()
             .map(|trace| trace.phase("snapshot_install"));
-        caches.install(&mut input);
+        let installed = caches.install(&mut input);
         drop(install);
+        if let Err(error) = installed {
+            // A cancelled install can leave its graph and cache updates only
+            // partly applied. Start the next job from a fresh worker state.
+            self.caches = None;
+            return if input.cancel.is_cancelled() {
+                CompletionOutcome::Cancelled
+            } else {
+                CompletionOutcome::Failed(error)
+            };
+        }
         let result = caches.complete(&input);
         caches.state.documents.clear();
         caches.state.pending_documents.clear();
@@ -207,7 +257,9 @@ impl CompletionWorker {
 }
 
 impl WorkerCaches {
-    fn install(&mut self, input: &mut CompletionInput) {
+    fn install(&mut self, input: &mut CompletionInput) -> Result<()> {
+        let cancel = &input.cancel;
+        cancel.check()?;
         let state = &mut self.state;
         let graph_includes_tests = input
             .workspace
@@ -239,9 +291,18 @@ impl WorkerCaches {
             let selected = |key: &Path| {
                 is_sdk(key) || graph.is_some_and(|graph| graph.selected_file_stamp(key).is_some())
             };
-            state.disk_index.retain(|key, _| selected(key));
-            state.navigation_texts.retain(|key, _| selected(key));
+            state
+                .disk_index
+                .retain(|key, _| cancel.is_cancelled() || selected(key));
+            cancel.check()?;
+            state
+                .navigation_texts
+                .retain(|key, _| cancel.is_cancelled() || selected(key));
+            cancel.check()?;
             state.completion_names.retain(|key, names| {
+                if cancel.is_cancelled() {
+                    return true;
+                }
                 if test_view_promotion && names.sdk_generation.is_some() {
                     // The installed test view doesn't invalidate the SDK
                     // catalog. Its own disk generation is checked on use.
@@ -256,6 +317,7 @@ impl WorkerCaches {
             });
             state.completion_weights.clear();
         }
+        cancel.check()?;
         self.graph_includes_tests = graph_includes_tests;
 
         let mut changed = HashSet::new();
@@ -263,6 +325,7 @@ impl WorkerCaches {
             match input.shared_disk.invalidated_since(self.disk_generation) {
                 Some(paths) => {
                     for path in paths {
+                        cancel.check()?;
                         state.disk_index.remove(&path);
                         state.navigation_texts.remove(&path);
                         state.completion_names.remove(path.as_path());
@@ -280,6 +343,7 @@ impl WorkerCaches {
             }
             self.disk_generation = input.stamp.disk;
         }
+        cancel.check()?;
 
         state.roots = std::mem::take(&mut input.roots);
         state.environment = input.environment.clone();
@@ -291,16 +355,22 @@ impl WorkerCaches {
         state.completion_source_generation = input.stamp.sources;
         state.new_documents = std::mem::take(&mut input.drafts);
         state.pending_documents = std::mem::take(&mut input.pending);
-        state.documents.extend(
-            input
-                .overlays
-                .drain()
-                .map(|(path, revision)| (path, revision.into_indexed())),
-        );
+        #[cfg(test)]
+        if let Some(trace) = &input.trace {
+            trace.checkpoint("snapshot_install", Some(cancel.flag()));
+        }
+        for (path, revision) in input.overlays.drain() {
+            cancel.check()?;
+            state.documents.insert(path, revision.into_indexed());
+        }
+        cancel.check()?;
 
         let revision =
             |key: &Path| overlay_revision(key, &state.documents, Some(&state.pending_documents));
         self.overlay_versions.retain(|key, previous| {
+            if cancel.is_cancelled() {
+                return true;
+            }
             let current = revision(key);
             if current != Some(*previous) {
                 changed.insert(key.clone());
@@ -311,6 +381,7 @@ impl WorkerCaches {
             current.is_some()
         });
         for key in state.documents.keys().chain(state.pending_documents.keys()) {
+            cancel.check()?;
             if !self.overlay_versions.contains_key(key) {
                 self.overlay_versions
                     .insert(key.clone(), revision(key).expect("captured overlay"));
@@ -320,42 +391,50 @@ impl WorkerCaches {
         if !state.completion_weights.is_empty() && !changed.is_empty() {
             let mut affected = HashSet::new();
             for path in changed {
-                let Some(packages) = state
-                    .workspace
-                    .as_ref()
-                    .and_then(|graph| graph.affected_packages(&path))
-                else {
+                cancel.check()?;
+                let packages = match &state.workspace {
+                    Some(graph) => graph.affected_packages_cancellable(&path, Some(cancel))?,
+                    None => None,
+                };
+                let Some(packages) = packages else {
                     state.completion_weights.clear();
-                    return;
+                    return cancel.check();
                 };
                 affected.extend(packages);
             }
             state
                 .completion_weights
-                .retain(|key, _| !affected.contains(key.package_id()));
+                .retain(|key, _| cancel.is_cancelled() || !affected.contains(key.package_id()));
         }
+        cancel.check()
     }
 
     fn complete(&mut self, input: &CompletionInput) -> Result<CompletionOutcome> {
         let cancelled = input.cancel.flag();
         check_cancelled(cancelled)?;
-        if let Some(pending) = self.state.pending_open_dependency(&input.path) {
+        if let Some(pending) = self
+            .state
+            .pending_open_dependency_cancellable(&input.path, Some(&input.cancel))?
+        {
             return Ok(CompletionOutcome::NeedOpenParse(pending));
         }
         let trace = input.trace.as_ref();
         let mut snapshot = self
             .state
             .snapshot(input.include_tests)
-            .with_completion_cancelled(cancelled);
+            .with_completion_cancel_token(&input.cancel);
         let read = trace.map(|trace| trace.phase("document"));
         let document = completion_document(&mut snapshot, &input.path, trace)?;
         drop(read);
         let Some(document) = document else {
-            return Ok(CompletionOutcome::Ready(Value::Array(Vec::new())));
+            return Ok(CompletionOutcome::Ready(
+                Value::Array(Vec::new()),
+                CompletionDependencyProof::Tracked(CompletionDependencies::default()),
+            ));
         };
         let disk_ticket = document.read_ticket().cloned();
         let generation = (!input.local_only).then_some(input.stamp.graph);
-        let response = match snapshot.complete_document(
+        let (response, proof) = match snapshot.complete_document(
             document,
             input.position,
             &input.caps,
@@ -382,24 +461,125 @@ impl WorkerCaches {
         };
 
         let encode = trace.map(|trace| trace.phase("encode"));
-        check_cancelled(cancelled)?;
-        let value = match response {
-            CompletionResponse::Array(items) => {
-                let mut values = Vec::with_capacity(items.len());
-                for item in items {
-                    check_cancelled(cancelled)?;
-                    values.push(serde_json::to_value(item)?);
-                }
-                Value::Array(values)
-            }
-            response => serde_json::to_value(response)?,
-        };
+        #[cfg(test)]
+        if let Some(trace) = trace {
+            trace.checkpoint("encode", Some(cancelled));
+        }
+        let value = encode_completion(response, cancelled)?;
         drop(encode);
-        check_cancelled(cancelled)?;
         let _validate = trace.map(|trace| trace.phase("validate_disk"));
-        if disk_ticket.is_some_and(|ticket| !ticket.matches_disk(&input.path)) {
+        #[cfg(test)]
+        if let Some(trace) = trace {
+            trace.checkpoint("validate_disk", Some(cancelled));
+        }
+        check_cancelled(cancelled)?;
+        let current = disk_ticket.is_none_or(|ticket| ticket.matches_disk(&input.path));
+        check_cancelled(cancelled)?;
+        if !current {
             return Err(StaleCompletion.into());
         }
-        Ok(CompletionOutcome::Ready(value))
+        Ok(CompletionOutcome::Ready(value, proof))
+    }
+}
+
+fn encode_completion(response: CompletionResponse, cancelled: &AtomicBool) -> Result<Value> {
+    check_cancelled(cancelled)?;
+    let (items, incomplete) = match response {
+        CompletionResponse::Array(items) => (items, None),
+        CompletionResponse::List(list) => (list.items, Some(list.is_incomplete)),
+    };
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        check_cancelled(cancelled)?;
+        values.push(serde_json::to_value(item)?);
+    }
+    check_cancelled(cancelled)?;
+    let items = Value::Array(values);
+    Ok(match incomplete {
+        None => items,
+        Some(incomplete) => Value::Object(serde_json::Map::from_iter([
+            ("isIncomplete".into(), Value::Bool(incomplete)),
+            ("items".into(), items),
+        ])),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use lsp_types::{CompletionItem, CompletionList};
+
+    use super::*;
+    use crate::test_support::TestProject;
+
+    #[test]
+    fn cancelled_completion_boundaries_leave_the_worker_usable() {
+        let project = TestProject::new();
+        let path = project.root.join("main.go");
+        let mut engine = Engine::new(project.root.clone());
+        engine
+            .open(path.clone(), "package p\nfunc f() {\n\tv\n}\n".into(), 1)
+            .unwrap();
+        let mut worker = CompletionWorker::default();
+        let capture = |engine: &Engine| {
+            engine.capture_completion(
+                &path,
+                Position::new(2, 2),
+                CompletionClientCapabilities::default(),
+                None,
+                CancelToken::default(),
+                true,
+            )
+        };
+
+        for checkpoint in [
+            "snapshot_install",
+            "validate_scan",
+            "encode",
+            "validate_disk",
+        ] {
+            let reached = Arc::new(AtomicBool::new(false));
+            let observed = reached.clone();
+            engine.set_completion_hook(Some(Arc::new(move |_, phase, flag| {
+                if phase == checkpoint {
+                    observed.store(true, Ordering::Relaxed);
+                    flag.store(true, Ordering::Relaxed);
+                }
+            })));
+            assert!(matches!(
+                worker.run(capture(&engine)),
+                CompletionOutcome::Cancelled
+            ));
+            assert!(reached.load(Ordering::Relaxed), "{checkpoint}");
+            if checkpoint == "snapshot_install" {
+                assert!(worker.caches.is_none());
+            }
+
+            engine.set_completion_hook(None);
+            assert!(matches!(
+                worker.run(capture(&engine)),
+                CompletionOutcome::Ready(..)
+            ));
+        }
+    }
+
+    #[test]
+    fn completion_encoding_preserves_response_shape_and_cancellation() {
+        let items = vec![CompletionItem::new_simple("Symbol".into(), "detail".into())];
+        for response in [
+            CompletionResponse::Array(items.clone()),
+            CompletionResponse::List(CompletionList {
+                is_incomplete: true,
+                items,
+            }),
+        ] {
+            let expected = serde_json::to_value(&response).unwrap();
+            assert_eq!(
+                encode_completion(response.clone(), &AtomicBool::new(false)).unwrap(),
+                expected
+            );
+            assert!(encode_completion(response, &AtomicBool::new(true)).is_err());
+        }
     }
 }

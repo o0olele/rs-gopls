@@ -1026,8 +1026,19 @@ impl<'w> Resolver<'w, '_> {
         from: &Package,
         ty: &TypeIdentity<'w>,
     ) -> Result<Vec<VisibleMember<'w>>> {
+        self.visible_members_matching(from, ty, |_| true)
+    }
+
+    /// Filters by spelling while preserving the complete embedding search.
+    /// A matching name participates in shadowing even when its member is unusable.
+    pub(super) fn visible_members_matching(
+        &mut self,
+        from: &Package,
+        ty: &TypeIdentity<'w>,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<VisibleMember<'w>>> {
         let mut names = BTreeMap::new();
-        self.walk_member_paths(ty, false, |depth, mut member, pointer_allowed| {
+        self.walk_member_paths(ty, false, &matches, |depth, mut member, pointer_allowed| {
             if !member.visible_from(from) {
                 return;
             }
@@ -1063,7 +1074,7 @@ impl<'w> Resolver<'w, '_> {
         ty: &TypeIdentity<'w>,
     ) -> Result<Vec<StructField<'w>>> {
         let mut members = Vec::new();
-        self.walk_member_paths(ty, true, |_, member, _| members.push(member))?;
+        self.walk_member_paths(ty, true, &|_| true, |_, member, _| members.push(member))?;
         let mut hidden_paths = HashSet::new();
         members
             .into_iter()
@@ -1095,6 +1106,7 @@ impl<'w> Resolver<'w, '_> {
         &mut self,
         ty: &TypeIdentity<'w>,
         fields_only: bool,
+        matches: &impl Fn(&str) -> bool,
         mut visit: impl FnMut(usize, VisibleMember<'w>, bool),
     ) -> Result<()> {
         let mut frontier = vec![MemberPath {
@@ -1111,7 +1123,7 @@ impl<'w> Resolver<'w, '_> {
             }
             let mut next = Vec::new();
             for path in frontier {
-                for (member, pointer_allowed) in self.members_at_path(path, &mut next)? {
+                for (member, pointer_allowed) in self.members_at_path(path, &mut next, matches)? {
                     self.check_cancelled()?;
                     visit(depth, member, pointer_allowed);
                 }
@@ -1128,6 +1140,7 @@ impl<'w> Resolver<'w, '_> {
         &mut self,
         path: MemberPath<'w>,
         next: &mut Vec<MemberPath<'w>>,
+        matches: &impl Fn(&str) -> bool,
     ) -> Result<Vec<(VisibleMember<'w>, bool)>> {
         let MemberPath {
             mut owner,
@@ -1152,7 +1165,13 @@ impl<'w> Resolver<'w, '_> {
             };
             if details.interface {
                 if !fields_only && owner.pointers == 0 {
-                    self.interface_members(owner, &mut ancestors, &embedded_path, &mut members)?;
+                    self.interface_members(
+                        owner,
+                        &mut ancestors,
+                        &embedded_path,
+                        &mut members,
+                        matches,
+                    )?;
                 }
                 break;
             }
@@ -1165,6 +1184,7 @@ impl<'w> Resolver<'w, '_> {
                 inherited || fields_only,
                 pointer_allowed,
                 &mut members,
+                matches,
             )?;
 
             let cancelled = self.indexes.cancelled;
@@ -1225,6 +1245,7 @@ impl<'w> Resolver<'w, '_> {
         ancestors: &mut Vec<TypeKey>,
         embedded_path: &[String],
         members: &mut BTreeMap<MemberKey<'w>, (VisibleMember<'w>, bool)>,
+        matches: &impl Fn(&str) -> bool,
     ) -> Result<()> {
         self.check_cancelled()?;
         if ancestors.len() >= MAX_TYPE_DEPTH {
@@ -1242,7 +1263,7 @@ impl<'w> Resolver<'w, '_> {
             return Ok(());
         }
         ancestors.push(key);
-        self.add_direct_members(&owner, embedded_path, false, false, members)?;
+        self.add_direct_members(&owner, embedded_path, false, false, members, matches)?;
         let imports = self.indexes.file_index(&file)?.imports.clone();
         // Interface embedding contributes to one method set. The embedding
         // depth for selectors counts struct fields, not interface elements.
@@ -1258,7 +1279,7 @@ impl<'w> Resolver<'w, '_> {
             ) else {
                 continue;
             };
-            self.interface_members(embedded, ancestors, embedded_path, members)?;
+            self.interface_members(embedded, ancestors, embedded_path, members, matches)?;
         }
         ancestors.pop();
         Ok(())
@@ -1271,16 +1292,17 @@ impl<'w> Resolver<'w, '_> {
         fields_only: bool,
         pointer_allowed: bool,
         members: &mut BTreeMap<MemberKey<'w>, (VisibleMember<'w>, bool)>,
+        matches: &impl Fn(&str) -> bool,
     ) -> Result<()> {
-        let mut add = |file: &Path, name: &str, symbol: Symbol, completion_revision| {
-            if name.is_empty()
-                || name == "_"
-                || (fields_only && matches!(symbol.kind, SymbolKind::Function(_)))
-            {
-                return;
-            }
+        let keep = |name: &str, symbol: &Symbol| {
+            !name.is_empty()
+                && name != "_"
+                && (!fields_only || !matches!(symbol.kind, SymbolKind::Function(_)))
+                && matches(name)
+        };
+        let mut add = |file: &Path, name: String, symbol: Symbol, completion_revision| {
             let member = VisibleMember {
-                name: name.to_owned(),
+                name,
                 resolved: ResolvedSymbol {
                     package: owner.package,
                     file: file.to_owned(),
@@ -1310,12 +1332,14 @@ impl<'w> Resolver<'w, '_> {
                         .members_of(name)
                     {
                         check_optional_cancelled(cancelled)?;
-                        symbols.push((name.to_owned(), symbol.clone()));
+                        if keep(name, symbol) {
+                            symbols.push((name.to_owned(), symbol.clone()));
+                        }
                     }
                     let revision = self.indexes.completion_revision(file);
                     for (name, symbol) in symbols {
                         self.check_cancelled()?;
-                        add(file, &name, symbol, revision.clone());
+                        add(file, name, symbol, revision.clone());
                     }
                 }
             }
@@ -1323,7 +1347,9 @@ impl<'w> Resolver<'w, '_> {
                 let revision = self.indexes.completion_revision(file);
                 for (name, symbol) in &shape.members {
                     self.check_cancelled()?;
-                    add(file, name, symbol.clone(), revision.clone());
+                    if keep(name, symbol) {
+                        add(file, name.clone(), symbol.clone(), revision.clone());
+                    }
                 }
             }
             _ => {}
@@ -2836,9 +2862,11 @@ impl<'w> Resolver<'w, '_> {
             } => {
                 let documents = self.indexes.documents;
                 let cached;
+                let key = path_key(&resolved.file);
+                self.indexes.observe_completion_path(&key);
                 let source = if source.path == resolved.file {
                     source
-                } else if let Some(document) = documents.get(&path_key(&resolved.file)) {
+                } else if let Some(document) = documents.get(&key) {
                     document
                 } else {
                     cached = self
@@ -3521,6 +3549,18 @@ mod enumeration_tests {
                         expected,
                         "{name}, {pointers}, {addressable}, {type_expression}"
                     );
+                    let filtered = resolver
+                        .visible_members_matching(package, &ty, |name| name.starts_with("Poi"))
+                        .unwrap();
+                    let expected_pointers = expected
+                        .iter()
+                        .copied()
+                        .filter(|name| name.starts_with("Poi"))
+                        .collect::<Vec<_>>();
+                    assert_eq!(names(&filtered), expected_pointers);
+                    assert!(filtered.iter().all(|member| {
+                        member.resolved.method_receiver.is_some() == type_expression
+                    }));
                     if type_expression {
                         for member in &members {
                             let function = resolver
@@ -3578,6 +3618,29 @@ mod enumeration_tests {
                     if let Some(member) = members.iter().find(|member| member.name == "Closest") {
                         assert_eq!(member.embedded_path.is_empty(), name == "Both");
                     }
+                    for prefix in ["Am", "Bl", "Cl", "Coll"] {
+                        let filtered = resolver
+                            .visible_members_matching(package, &ty, |name| name.starts_with(prefix))
+                            .unwrap();
+                        let expected = members
+                            .iter()
+                            .filter(|member| member.name.starts_with(prefix))
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            names(&filtered),
+                            expected
+                                .iter()
+                                .map(|member| member.name.as_str())
+                                .collect::<Vec<_>>()
+                        );
+                        for (actual, expected) in filtered.iter().zip(expected) {
+                            assert_eq!(actual.embedded_path, expected.embedded_path);
+                            assert_eq!(
+                                actual.resolved.symbol.range,
+                                expected.resolved.symbol.range
+                            );
+                        }
+                    }
                 }
             },
         );
@@ -3601,10 +3664,20 @@ mod enumeration_tests {
                     ("Combined", &["BaseOnly", "OtherOnly", "Shared"][..]),
                     ("Pair", &["Base", "BaseOnly", "Other", "OtherOnly"]),
                 ] {
-                    let members = resolver
-                        .visible_members(package, &TypeIdentity::named(package, ty))
-                        .unwrap();
+                    let owner = TypeIdentity::named(package, ty);
+                    let members = resolver.visible_members(package, &owner).unwrap();
                     assert_eq!(names(&members), expected);
+                    let filtered = resolver
+                        .visible_members_matching(package, &owner, |name| name.starts_with("Sha"))
+                        .unwrap();
+                    assert_eq!(
+                        names(&filtered),
+                        if ty == "Combined" {
+                            &["Shared"][..]
+                        } else {
+                            &[]
+                        }
+                    );
                 }
                 let start = document.text().find("value.Probe").unwrap();
                 let receiver = document
@@ -3621,6 +3694,10 @@ mod enumeration_tests {
                     ["BaseOnly", "Extra", "OtherOnly", "Shared"]
                 );
                 assert!(members.iter().all(|member| member.embedded_path.is_empty()));
+                let filtered = resolver
+                    .visible_members_matching(package, &ty, |name| name.starts_with("Sha"))
+                    .unwrap();
+                assert_eq!(names(&filtered), ["Shared"]);
             },
         );
     }
@@ -3893,6 +3970,8 @@ mod enumeration_tests {
             concat!(
                 "package sample\nimport foreign \"example.test/foreign\"\n",
                 "type Wrap struct { foreign.Box[string]; Direct bool }\n",
+                "type Local struct { private bool }\n",
+                "type Choice struct { Local; foreign.Leaf[string] }\n",
             ),
         );
         let dependency = project.write(
@@ -3929,7 +4008,13 @@ mod enumeration_tests {
                 "Box", "Callback", "Direct", "Exported", "Get", "Leaf", "Value"
             ]
         );
-        let get = members.iter().find(|member| member.name == "Get").unwrap();
+        let filtered = resolver
+            .visible_members_matching(package, &ty, |name| {
+                matches!(name, "Get" | "Value" | "private" | "privateMethod")
+            })
+            .unwrap();
+        assert_eq!(names(&filtered), ["Get", "Value"]);
+        let get = &filtered[0];
         assert_eq!(get.embedded_path, ["Box"]);
         let method_ty = resolver
             .symbol_type(source.indexed(), &get.resolved, &get.name, 0)
@@ -3939,6 +4024,13 @@ mod enumeration_tests {
         assert!(
             matches!(&components.results[0].kind, TypeKind::Named { name, .. } if name == "string")
         );
+        let choice = resolver
+            .visible_members_matching(package, &TypeIdentity::named(package, "Choice"), |name| {
+                name.starts_with("priv")
+            })
+            .unwrap();
+        assert_eq!(names(&choice), ["private"]);
+        assert_eq!(choice[0].embedded_path, ["Local"]);
 
         let fields = resolver.struct_fields(package, &ty).unwrap();
         assert_eq!(

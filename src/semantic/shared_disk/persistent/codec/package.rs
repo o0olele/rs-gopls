@@ -11,24 +11,55 @@ use crate::workspace::path_key;
 
 use super::wire::{Reader, Wire, Writer};
 
-impl Wire for PackageDeclIndex {
+pub(in crate::semantic::shared_disk) struct PackageRecord {
+    pub(in crate::semantic::shared_disk) index: PackageDeclIndex,
+    pub(in crate::semantic::shared_disk) diagnostics: Option<DiagnosticPackageNames>,
+}
+
+pub(super) enum PackageWire<'a> {
+    Borrowed(&'a PackageDeclIndex, Option<&'a DiagnosticPackageNames>),
+    Decoded(PackageRecord),
+}
+
+fn write_package<'a>(
+    index: &'a PackageDeclIndex,
+    diagnostics: Option<&'a DiagnosticPackageNames>,
+    out: &mut Writer<'a>,
+) -> Option<()> {
+    if !index.persistent_eligible {
+        return None;
+    }
+    out.item(&index.files)?;
+    write_candidates(&index.declarations, out)?;
+    write_candidates(&index.types, out)?;
+    out.count(index.members.len())?;
+    let mut receivers: Vec<_> = index.members.iter().collect();
+    receivers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (name, receiver) in receivers {
+        out.item(name)?;
+        write_postings(&receiver.files, out)?;
+        write_candidates(&receiver.names, out)?;
+    }
+    if let Some(diagnostics) = diagnostics {
+        out.item(diagnostics)?;
+    } else {
+        // The v4 slot accepts incomplete names. An empty slot can be decoded
+        // without keeping an empty auxiliary projection in memory.
+        out.count(0)?; // paths
+        out.item(&true)?;
+        for _ in 0..4 {
+            out.count(0)?;
+        }
+    }
+    out.item(&index.type_sites)
+}
+
+impl Wire for PackageWire<'_> {
     fn write<'a>(&'a self, out: &mut Writer<'a>) -> Option<()> {
-        if !self.persistent_eligible {
-            return None;
+        match self {
+            Self::Borrowed(index, diagnostics) => write_package(index, *diagnostics, out),
+            Self::Decoded(record) => write_package(&record.index, record.diagnostics.as_ref(), out),
         }
-        out.item(&self.files)?;
-        write_candidates(&self.declarations, out)?;
-        write_candidates(&self.types, out)?;
-        out.count(self.members.len())?;
-        let mut receivers: Vec<_> = self.members.iter().collect();
-        receivers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        for (name, receiver) in receivers {
-            out.item(name)?;
-            write_postings(&receiver.files, out)?;
-            write_candidates(&receiver.names, out)?;
-        }
-        out.item(&self.diagnostics)?;
-        out.item(&self.type_sites)
     }
 
     fn read(input: &mut Reader<'_>) -> Option<Self> {
@@ -78,15 +109,17 @@ impl Wire for PackageDeclIndex {
         }) {
             return None;
         }
-        Some(Self {
+        let diagnostics =
+            (!diagnostics.incomplete || !diagnostics.paths.is_empty()).then_some(diagnostics);
+        let index = PackageDeclIndex {
             files,
             persistent_eligible: true,
             declarations,
             types,
             type_sites,
             members,
-            diagnostics,
-        })
+        };
+        Some(Self::Decoded(PackageRecord { index, diagnostics }))
     }
 }
 

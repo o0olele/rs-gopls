@@ -1,14 +1,14 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use tree_sitter::Parser;
 
-use crate::semantic::index::{NavigationText, text_fingerprint};
+use crate::semantic::index::{ExportNames, NavigationText, text_fingerprint};
 use crate::semantic::shared_disk::{
     FileObservation, FileReadTicket, SharedDiskCache, TextAdmission,
 };
@@ -25,12 +25,14 @@ pub(in crate::semantic) const BYTE_LIMIT: usize = 16 * 1024 * 1024;
 pub(in crate::semantic) struct FileNames {
     revision: Arc<NamesRevision>,
     pub(in crate::semantic) sdk_generation: Option<u64>,
+    sdk_snapshot_generation: Option<u64>,
 }
 
 struct NamesRevision {
     observed: NamesObservation,
     fingerprint: u64,
     names: Option<Names>,
+    exports: OnceLock<Option<Arc<ExportNames>>>,
 }
 
 enum NamesObservation {
@@ -48,8 +50,10 @@ impl FileNames {
                 observed: NamesObservation::Stamp(stamp),
                 fingerprint: text_fingerprint(text),
                 names: scan_names(text),
+                exports: OnceLock::new(),
             }),
             sdk_generation: None,
+            sdk_snapshot_generation: None,
         }
     }
 
@@ -59,8 +63,10 @@ impl FileNames {
                 observed: NamesObservation::Disk(observation),
                 fingerprint: text_fingerprint(text),
                 names: scan_names(text),
+                exports: OnceLock::new(),
             }),
             sdk_generation: watched.then_some(0),
+            sdk_snapshot_generation: watched.then_some(0),
         }
     }
 
@@ -81,8 +87,10 @@ impl FileNames {
                 observed,
                 fingerprint: ticket.fingerprint(),
                 names: scan_names_cancellable(&text.text, cancelled)?,
+                exports: OnceLock::new(),
             }),
             sdk_generation: None,
+            sdk_snapshot_generation: None,
         }))
     }
 
@@ -116,7 +124,47 @@ impl FileNames {
                 })
                 .sum()
         });
-        size_of::<[usize; 2]>() + size_of::<NamesRevision>() + ticket_bytes + name_bytes
+        let exports = self
+            .revision
+            .exports
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |names| {
+                size_of::<[usize; 2]>() + size_of_val(names.as_ref()) + names.heap_weight()
+            });
+        size_of::<[usize; 2]>() + size_of::<NamesRevision>() + ticket_bytes + name_bytes + exports
+    }
+
+    pub(in crate::semantic) fn watched_exports(&self, generation: u64) -> Option<Arc<ExportNames>> {
+        (self.sdk_snapshot_generation == Some(generation))
+            .then(|| self.complete_exports())
+            .flatten()
+    }
+
+    pub(super) fn matches_watched(
+        &self,
+        generation: u64,
+        matcher: &SymbolMatcher<'_>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Option<bool> {
+        (self.sdk_snapshot_generation == Some(generation) && self.revision.names.is_some())
+            .then(|| self.matches(matcher, cancelled))
+    }
+
+    pub(in crate::semantic) fn complete_exports(&self) -> Option<Arc<ExportNames>> {
+        self.revision
+            .exports
+            .get_or_init(|| {
+                let names = self.revision.names.as_ref()?;
+                ExportNames::from_sorted(
+                    names
+                        .exported
+                        .iter()
+                        .map(|name| (name.as_str(), names.types.binary_search(name).is_ok())),
+                )
+                .map(Arc::new)
+            })
+            .clone()
     }
 
     pub(in crate::semantic) fn matches_disk(&self, path: &Path) -> bool {
@@ -138,6 +186,13 @@ impl FileNames {
     pub(in crate::semantic) fn scan_ticket(&self) -> Option<&FileReadTicket> {
         match &self.revision.observed {
             NamesObservation::Scan(ticket) => Some(ticket),
+            _ => None,
+        }
+    }
+
+    pub(in crate::semantic) fn disk_observation(&self) -> Option<FileObservation> {
+        match self.revision.observed {
+            NamesObservation::Disk(observed) => Some(observed),
             _ => None,
         }
     }
@@ -496,6 +551,23 @@ mod tests {
             observation: None,
             matcher: Some(SymbolMatcher::for_test("Exported")),
         }
+    }
+
+    #[test]
+    fn watched_sdk_filter_uses_lexical_names_without_building_an_export_summary() {
+        let project = TestProject::new();
+        let text = "package p\nvar Exported int\n";
+        let file = project.write("api.go", text);
+        let observed = FileObservation::read(&file).unwrap();
+        let names = FileNames::sdk(observed, text, true);
+        let matcher = SymbolMatcher::for_test("Exported");
+        assert_eq!(names.matches_watched(0, &matcher, None), Some(true));
+        assert_eq!(
+            names.matches_watched(0, &SymbolMatcher::for_test("Absent"), None),
+            Some(false)
+        );
+        assert_eq!(names.matches_watched(1, &matcher, None), None);
+        assert!(names.revision.exports.get().is_none());
     }
 
     fn wait_until(wake: &Receiver<()>, ready: impl Fn() -> bool) -> bool {

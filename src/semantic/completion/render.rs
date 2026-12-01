@@ -1,19 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use anyhow::Result;
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionItemLabelDetails, CompletionItemTag,
-    CompletionResponse, CompletionTextEdit, Documentation, InsertReplaceEdit, InsertTextFormat,
-    MarkupContent, MarkupKind, Position, Range, TextEdit, Uri,
+    CompletionList, CompletionResponse, CompletionTextEdit, Documentation, InsertReplaceEdit,
+    InsertTextFormat, MarkupContent, MarkupKind, Position, Range, TextEdit, Uri,
 };
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
 use crate::protocol::path_uri;
 use crate::semantic::{
-    actions::{ImportOperation, import_edits},
+    actions::{ImportEditError, ImportOperation, import_edits_cancellable},
     index::CompletionRead,
     presentation::{documentation, function_signature, syntax_text},
     shared_disk::SharedPresentation,
@@ -22,9 +22,9 @@ use crate::semantic::{
 };
 use crate::workspace::path_key;
 
-use super::{CompletionClientCapabilities, StaleCompletion};
 use super::cursor::{Edit, ancestors};
-use super::ranking::{Candidate, Insert, rank};
+use super::ranking::{Candidate, Insert, compare_candidates, rank};
+use super::{CompletionClientCapabilities, StaleCompletion, stale_presentation};
 
 pub(in crate::semantic) use crate::semantic::index::SourceRev;
 
@@ -216,6 +216,95 @@ pub(in crate::semantic) fn package_name(source: &Source) -> Option<&str> {
     Some(node_text(clause.named_child(0)?, &source.text))
 }
 
+#[derive(Default)]
+pub(super) struct CompletionEdits {
+    imports: HashMap<PendingImport, Option<Vec<TextEdit>>>,
+}
+
+impl CompletionEdits {
+    fn additional<'a>(
+        &'a mut self,
+        document: &DocumentSnapshot<'_>,
+        replace: Range,
+        pending: Option<&PendingImport>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<&'a [TextEdit]>> {
+        let Some(import) = pending else {
+            return Ok(Some(&[]));
+        };
+        let edits = match self.imports.entry(import.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(build_import_edits_cancellable(document, import, cancelled)?)
+            }
+        };
+        Ok(edits
+            .as_deref()
+            .filter(|edits| range_nonoverlapping(replace, edits)))
+    }
+
+    pub(super) fn allows(
+        &mut self,
+        document: &DocumentSnapshot<'_>,
+        edit: &Edit,
+        replace_start: Option<usize>,
+        pending: Option<&PendingImport>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<bool> {
+        let Some(start) = replacement_start(document, edit, replace_start) else {
+            return Ok(false);
+        };
+        Ok(pending.is_none()
+            || self
+                .additional(
+                    document,
+                    document.byte_range(start..edit.replace.end),
+                    pending,
+                    cancelled,
+                )?
+                .is_some())
+    }
+
+    pub(super) fn protected_keys(
+        &mut self,
+        document: &DocumentSnapshot<'_>,
+        edit: &Edit,
+        candidates: &[Candidate],
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<HashSet<(String, Option<String>)>> {
+        // Rank normally deduplicates before validating edits. Only compare
+        // candidates when their delivery keys collide to find those winners.
+        let mut winners: HashMap<(&str, Option<&str>), &Candidate> = HashMap::new();
+        for candidate in candidates {
+            check_optional_cancelled(cancelled)?;
+            match winners.entry(candidate.delivery_key()) {
+                Entry::Occupied(mut entry) => {
+                    if compare_candidates(candidate, entry.get()).is_lt() {
+                        entry.insert(candidate);
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(candidate);
+                }
+            }
+        }
+        let mut keys = HashSet::with_capacity(winners.len());
+        for ((label, path), candidate) in winners {
+            check_optional_cancelled(cancelled)?;
+            if self.allows(
+                document,
+                edit,
+                candidate.replace_start,
+                candidate.pending_import.as_ref(),
+                cancelled,
+            )? {
+                keys.insert((label.to_owned(), path.map(str::to_owned)));
+            }
+        }
+        Ok(keys)
+    }
+}
+
 pub(super) fn response(
     snapshot: &mut EngineSnapshot<'_>,
     document: &DocumentSnapshot<'_>,
@@ -224,6 +313,8 @@ pub(super) fn response(
     caps: &CompletionClientCapabilities,
     graph_generation: Option<u64>,
     request: &mut CompletionRead,
+    omitted: bool,
+    edits: &mut CompletionEdits,
 ) -> Result<CompletionResponse> {
     let cancelled = snapshot.completion_cancelled();
     let candidates = {
@@ -237,7 +328,6 @@ pub(super) fn response(
     }
     check_optional_cancelled(cancelled)?;
     let mut items = Vec::new();
-    let mut import_edits = HashMap::new();
     let mut docs = HashMap::new();
     let uri = path_uri(document.path())?;
     let version = document.version();
@@ -251,41 +341,37 @@ pub(super) fn response(
     let defer_import = caps.resolve_additional_text_edits && version.is_some();
     for candidate in candidates {
         let (sort_text, candidate) = candidate?;
-        if candidate
-            .replace_start
-            .is_some_and(|start| document.text()[start..edit.replace.start].contains('\n'))
-        {
+        let Some(start) = replacement_start(document, edit, candidate.replace_start) else {
             continue;
-        }
-        let (primary, format) = primary_edit(document, edit, &candidate, caps);
-        let mut additional_text_edits = None;
-        if let Some(import) = &candidate.pending_import {
-            let edits = import_edits
-                .entry(import.clone())
-                .or_insert_with(|| build_import_edits(document, import));
-            let Some(edits) = edits
-                .as_ref()
-                .filter(|edits| nonoverlapping(&primary, edits))
-            else {
-                continue;
-            };
-            if !defer_import && !edits.is_empty() {
-                additional_text_edits = Some(edits.clone());
-            }
-        }
-        let documentation = if defer_docs {
-            None
-        } else if let Some(target) = &candidate.target {
-            docs.entry((
-                path_key(&target.file),
-                target.range,
-                target.revision.clone(),
-            ))
-            .or_insert_with(|| eager_target_markup(snapshot, document, target, caps, request))
-            .clone()
-        } else {
-            None
         };
+        let replace = document.byte_range(start..edit.replace.end);
+        #[cfg(test)]
+        if let Some(trace) = &request.trace
+            && candidate
+                .pending_import
+                .as_ref()
+                .is_some_and(|import| !edits.imports.contains_key(import))
+        {
+            trace.checkpoint("import_edit", cancelled);
+        }
+        let Some(additional) = edits.additional(
+            document,
+            replace,
+            candidate.pending_import.as_ref(),
+            cancelled,
+        )?
+        else {
+            continue;
+        };
+        let additional_text_edits =
+            (!defer_import && !additional.is_empty()).then(|| additional.to_vec());
+        let (primary, format) = primary_edit(document, edit, start, replace, &candidate, caps);
+        if !defer_docs && let Some(target) = &candidate.target {
+            docs.entry((path_key(&target.file), target.revision.clone()))
+                .or_insert_with(|| (target.file.clone(), Vec::new()))
+                .1
+                .push((items.len(), target.range));
+        }
         check_optional_cancelled(cancelled)?;
         let detail = candidate.detail.or_else(|| candidate.import_path.clone());
         let data = ItemData {
@@ -318,7 +404,6 @@ pub(super) fn response(
             kind: Some(candidate.kind),
             label_details,
             detail: if defer_detail { None } else { detail },
-            documentation,
             deprecated: (caps.deprecated_support && candidate.deprecated).then_some(true),
             tags,
             sort_text: Some(sort_text),
@@ -331,22 +416,66 @@ pub(super) fn response(
             ..CompletionItem::default()
         });
     }
+    for ((key, revision), (file, ranges)) in docs {
+        check_optional_cancelled(cancelled)?;
+        let group = EagerDocs {
+            file,
+            key,
+            revision,
+            ranges,
+        };
+        group.fill(snapshot, document, caps, request, &mut items)?;
+    }
     check_optional_cancelled(cancelled)?;
-    let _phase = request.trace.as_ref().map(|trace| trace.phase("validate_scan"));
-    if !request.completion_disk_is_current(snapshot.shared_disk()) {
+    let _phase = request
+        .trace
+        .as_ref()
+        .map(|trace| trace.phase("validate_scan"));
+    #[cfg(test)]
+    if let Some(trace) = &request.trace {
+        trace.checkpoint("validate_scan", cancelled);
+    }
+    if !request
+        .completion_disk_is_current(snapshot.shared_disk(), snapshot.completion_cancel_token())?
+    {
         return Err(StaleCompletion.into());
     }
-    Ok(CompletionResponse::Array(items))
+    Ok(if omitted {
+        CompletionResponse::List(CompletionList {
+            is_incomplete: true,
+            items,
+        })
+    } else {
+        CompletionResponse::Array(items)
+    })
+}
+
+fn replacement_start(
+    document: &DocumentSnapshot<'_>,
+    edit: &Edit,
+    replace_start: Option<usize>,
+) -> Option<usize> {
+    let Some(start) = replace_start else {
+        return Some(edit.replace.start);
+    };
+    if document
+        .text()
+        .get(start..edit.replace.start)?
+        .contains('\n')
+    {
+        return None;
+    }
+    Some(start)
 }
 
 fn primary_edit(
     document: &DocumentSnapshot<'_>,
     edit: &Edit,
+    start: usize,
+    replace: Range,
     candidate: &Candidate,
     caps: &CompletionClientCapabilities,
 ) -> (CompletionTextEdit, InsertTextFormat) {
-    let start = candidate.replace_start.unwrap_or(edit.replace.start);
-    let replace = document.byte_range(start..edit.replace.end);
     let right = document.text()[edit.replace.end..].trim_start_matches([' ', '\t']);
     let mut new_text = match &candidate.qualifier {
         Some(qualifier) => format!("{qualifier}.{}", candidate.label),
@@ -405,14 +534,28 @@ pub(super) fn build_import_edits(
     document: &DocumentSnapshot<'_>,
     import: &PendingImport,
 ) -> Option<Vec<TextEdit>> {
-    import_edits(
+    build_import_edits_cancellable(document, import, None)
+        .ok()
+        .flatten()
+}
+
+fn build_import_edits_cancellable(
+    document: &DocumentSnapshot<'_>,
+    import: &PendingImport,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<Vec<TextEdit>>> {
+    match import_edits_cancellable(
         document,
         ImportOperation::CompleteImport {
             path: &import.path,
             alias: import.alias.as_deref(),
         },
-    )
-    .ok()
+        cancelled,
+    ) {
+        Ok(edits) => Ok(Some(edits)),
+        Err(error @ ImportEditError::Cancelled) => Err(error.into()),
+        Err(_) => Ok(None),
+    }
 }
 
 pub(super) fn nonoverlapping(primary: &CompletionTextEdit, edits: &[TextEdit]) -> bool {
@@ -420,6 +563,10 @@ pub(super) fn nonoverlapping(primary: &CompletionTextEdit, edits: &[TextEdit]) -
         CompletionTextEdit::Edit(edit) => edit.range,
         CompletionTextEdit::InsertAndReplace(edit) => edit.replace,
     };
+    range_nonoverlapping(main, edits)
+}
+
+fn range_nonoverlapping(main: Range, edits: &[TextEdit]) -> bool {
     let position = |pos: Position| (pos.line, pos.character);
     edits.iter().all(|edit| {
         let other = edit.range;
@@ -438,55 +585,106 @@ pub(super) fn markup(
     (!value.is_empty()).then(|| documentation_markup(value, caps))
 }
 
-fn eager_target_markup(
-    snapshot: &mut EngineSnapshot<'_>,
-    document: &DocumentSnapshot<'_>,
-    target: &Target,
-    caps: &CompletionClientCapabilities,
-    request: &mut CompletionRead,
-) -> Option<Documentation> {
-    let key = path_key(&target.file);
-    if key == path_key(document.path()) && target.revision == SourceRev::document(document) {
-        return markup(document.indexed(), target.range, caps);
-    }
-    if let Some(source) = snapshot.docs().get(&key) {
-        return (target.revision == SourceRev::overlay(source))
-            .then(|| markup(source, target.range, caps))
-            .flatten();
-    }
-    let Some(SourceRev::Disk(expected)) = &target.revision else {
-        return None;
-    };
-    let disk = Arc::clone(snapshot.shared_disk());
-    let cancelled = snapshot.completion_cancelled();
-    let prepared = request.declarations(&key).filter(|source| {
-        source
-            .ticket
+struct EagerDocs {
+    file: PathBuf,
+    key: PathBuf,
+    revision: Option<SourceRev>,
+    ranges: Vec<(usize, Range)>,
+}
+
+impl EagerDocs {
+    fn fill(
+        &self,
+        snapshot: &mut EngineSnapshot<'_>,
+        document: &DocumentSnapshot<'_>,
+        caps: &CompletionClientCapabilities,
+        request: &mut CompletionRead,
+        items: &mut [CompletionItem],
+    ) -> Result<()> {
+        let cancelled = snapshot.completion_cancelled();
+        if self.key == path_key(document.path()) && self.revision == SourceRev::document(document) {
+            return self.fill_from(document.indexed(), caps, items, cancelled);
+        }
+        if let Some(source) = snapshot.docs().get(&self.key) {
+            if self.revision == SourceRev::overlay(source) {
+                self.fill_from(source, caps, items, cancelled)?;
+            }
+            return Ok(());
+        }
+        let Some(SourceRev::Disk(expected)) = &self.revision else {
+            return Ok(());
+        };
+        let disk = Arc::clone(snapshot.shared_disk());
+        let prepared = request.declarations(&self.key).filter(|source| {
+            source
+                .ticket
+                .as_ref()
+                .is_some_and(|ticket| ticket.source_revision() == *expected)
+        });
+        let cached = prepared
             .as_ref()
-            .is_some_and(|ticket| ticket.source_revision() == *expected)
-    });
-    let text = prepared
-        .as_ref()
-        .and_then(|source| source.text.clone())
-        .filter(|text| disk.validates_read(&target.file, text))
-        .or_else(|| disk.read(&target.file, cancelled, None).ok())?;
-    let actual = text.read_ticket.as_ref()?.source_revision();
-    if actual != *expected {
-        return None;
+            .and_then(|source| source.text.clone())
+            .filter(|text| disk.validates_read(&self.file, text));
+        let mut text = match cached {
+            Some(text) => text,
+            None => match disk.read(&self.file, cancelled, None) {
+                Ok(text) => text,
+                Err(error) if stale_presentation(&error) => return Err(error),
+                Err(_) => return check_optional_cancelled(cancelled),
+            },
+        };
+        let Some(ticket) = text.read_ticket.as_ref() else {
+            return Ok(());
+        };
+        if ticket.source_revision() != *expected {
+            return Err(StaleCompletion.into());
+        }
+        if let Some(saved) = prepared.as_ref().and_then(|source| source.ticket.as_ref()) {
+            if !ticket.same_revision(saved) {
+                return Err(StaleCompletion.into());
+            }
+            disk.attach_presentation_proof(&self.file, &mut text, saved)?;
+        }
+        disk.recover_presentation_proof(&self.file, &mut text, cancelled)?;
+        let cached_syntax = request.get_syntax(&self.key, &text.text);
+        let source = match disk.completion_doc_syntax(
+            snapshot.parser(),
+            &self.file,
+            &text,
+            cached_syntax,
+            prepared.is_some(),
+            cancelled,
+        ) {
+            Ok(source) => source,
+            Err(error) if stale_presentation(&error) => return Err(error),
+            Err(_) => return check_optional_cancelled(cancelled),
+        };
+        if let Some(source) = source {
+            self.fill_from(&source, caps, items, cancelled)?;
+        }
+        if !request.validates_completion_text(&disk, &self.file, &self.key, &text) {
+            return Err(StaleCompletion.into());
+        }
+        Ok(())
     }
-    let display = disk
-        .presentation_snapshot(snapshot.parser(), &target.file, &text, cancelled)
-        .ok()?;
-    if prepared.is_none()
-        && !disk
-            .can_document_presentation(&text, &display, false)
-            .ok()?
-    {
-        return None;
+
+    fn fill_from(
+        &self,
+        source: &Source,
+        caps: &CompletionClientCapabilities,
+        items: &mut [CompletionItem],
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let mut docs = HashMap::new();
+        for &(item, range) in &self.ranges {
+            check_optional_cancelled(cancelled)?;
+            items[item].documentation = docs
+                .entry(range)
+                .or_insert_with(|| markup(source, range, caps))
+                .clone();
+        }
+        Ok(())
     }
-    disk.validates_read(&target.file, &text)
-        .then(|| declaration_markup(&display, target.range, caps))
-        .flatten()
 }
 
 pub(super) fn declaration_markup(

@@ -8,7 +8,6 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 use lsp_types::Range;
 
-use super::diagnostics::DiagnosticPackageNames;
 use super::index::PackageSources;
 use super::shared_disk::SharedDeclarations;
 use super::source::check_cancelled;
@@ -150,7 +149,6 @@ pub(super) struct PackageDeclIndex {
     pub(super) types: FileCandidates,
     pub(super) type_sites: Option<HashMap<String, Range>>,
     pub(super) members: HashMap<String, ReceiverCandidates>,
-    pub(super) diagnostics: DiagnosticPackageNames,
 }
 
 pub(super) type FileCandidates = HashMap<Box<str>, FileOrdinals>;
@@ -247,18 +245,10 @@ impl PackageDeclIndex {
             types: FileCandidates::new(),
             type_sites: Some(HashMap::new()),
             members: HashMap::new(),
-            diagnostics: DiagnosticPackageNames {
-                incomplete: true,
-                ..Default::default()
-            },
         }
     }
 
-    pub(super) fn collect(
-        files: &[PackageDeclFile],
-        package_name: &str,
-        cancelled: &AtomicBool,
-    ) -> Result<Self> {
+    pub(super) fn collect(files: &[PackageDeclFile], cancelled: &AtomicBool) -> Result<Self> {
         let mut index = Self::captured(files.len());
         index.persistent_eligible = true;
         for file in files {
@@ -269,7 +259,6 @@ impl PackageDeclIndex {
                 cancelled,
             )?;
         }
-        index.diagnostics = DiagnosticPackageNames::collect(files, package_name, cancelled)?;
         Ok(index)
     }
 
@@ -380,7 +369,6 @@ impl PackageDeclIndex {
                         + candidates_weight(&receiver.names)
                 })
                 .sum::<usize>()
-            + self.diagnostics.cache_weight()
     }
 }
 
@@ -1110,7 +1098,16 @@ mod tests {
                 &live,
                 &lookup(&mut engine, id, &QueryReadMemo::default()).unwrap()
             ));
-            for _ in 0..2 {
+            if current.is_none() {
+                assert!(
+                    engine
+                        .state
+                        .shared_disk
+                        .cached_package_diagnostics(&live)
+                        .is_none()
+                );
+            }
+            for replay in 0..2 {
                 let (absent, misses) = navigate(&mut engine, "MissingName", true);
                 assert_eq!(absent, navigate(&mut engine, "MissingName", false).0);
                 assert!(absent.is_none());
@@ -1133,7 +1130,16 @@ mod tests {
                 let (_, diagnostic, cold) = diagnose(&mut engine, &origin);
                 assert!(Arc::ptr_eq(&live, diagnostic.index.as_ref().unwrap()));
                 assert_eq!(diagnostic.directories, usize::from(cfg!(windows)));
-                assert_eq!((cold.reads, cold.parses), (0, 0));
+                if replay != 0 {
+                    assert_eq!((cold.reads, cold.parses), (0, 0));
+                }
+                assert!(
+                    engine
+                        .state
+                        .shared_disk
+                        .cached_package_diagnostics(&live)
+                        .is_some()
+                );
             }
             let (exact, proof) = engine.state.shared_disk.package_index_weights(
                 &LivePackageKey {

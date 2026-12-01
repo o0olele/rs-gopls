@@ -30,7 +30,7 @@ const LOCAL_EDITED: &str =
     "package local\nfunc OnlyHere() int {\n\n\tlocalValue := 12\n\treturn localValue\n}\n";
 const DEP_SOURCE: &str = "package stubdep\n\nfunc OnlyThere() int { return 23 }\n";
 const DEP_MOD: &str = "module example.test/stubdep\n\ngo 1.22\n";
-const STUB_SCHEMA: u16 = 3;
+const STUB_SCHEMA: u16 = 5;
 
 struct Project {
     root: PathBuf,
@@ -524,7 +524,7 @@ fn warm_records(project: &Project, sdk_line: usize) {
 }
 
 #[test]
-fn large_scalar_projection_interoperates_with_v3_file_and_package_records() {
+fn large_scalar_projection_interoperates_with_persisted_file_and_package_records() {
     let project = Project::new();
     let source = large_fixture(&project);
     let digest = source_digest(&project.local);

@@ -24,7 +24,9 @@ use super::{Engine, EngineState, GraphChanges};
 use crate::go_environment::GoEnvironment;
 use crate::scope::{Binding, lexical_binding};
 use crate::symbols::{FileOutline, FileSymbols};
-use crate::workspace::{DiagnosticFileObservation, Package, Workspace, WorkspaceLoad, path_key};
+use crate::workspace::{
+    CancelToken, DiagnosticFileObservation, Package, Workspace, WorkspaceLoad, path_key,
+};
 
 static UNCANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -43,6 +45,7 @@ pub(crate) struct EngineSnapshot<'a> {
     shared_disk: &'a Arc<SharedDiskCache>,
     foreground: Option<&'a QueryReadMemo>,
     completion_cancelled: Option<&'a AtomicBool>,
+    completion_cancel: Option<&'a CancelToken>,
     hover_docs: &'a RefCell<super::hover::HoverDocCache>,
     navigation_texts: &'a mut HashMap<PathBuf, CachedNavigationText>,
     disk_names: &'a mut HashMap<Arc<Path>, FileNames>,
@@ -93,6 +96,7 @@ impl EngineState {
             shared_disk: &self.shared_disk,
             foreground: None,
             completion_cancelled: None,
+            completion_cancel: None,
             hover_docs: &self.hover_docs,
             navigation_texts: &mut self.navigation_texts,
             disk_names: &mut self.completion_names,
@@ -122,6 +126,15 @@ impl<'a> EngineSnapshot<'a> {
     pub(super) fn with_completion_cancelled(mut self, cancelled: &'a AtomicBool) -> Self {
         self.completion_cancelled = Some(cancelled);
         self
+    }
+
+    pub(super) fn with_completion_cancel_token(mut self, cancel: &'a CancelToken) -> Self {
+        self.completion_cancel = Some(cancel);
+        self.with_completion_cancelled(cancel.flag())
+    }
+
+    pub(super) fn completion_cancel_token(&self) -> Option<&'a CancelToken> {
+        self.completion_cancel
     }
 
     pub(super) fn completion_cancelled(&self) -> Option<&'a AtomicBool> {
@@ -181,10 +194,11 @@ impl<'a> EngineSnapshot<'a> {
     where
         'a: 'd,
     {
+        let cancelled = self.completion_cancelled();
         self.document(path)?
             .map(|document| {
                 if document.indexed().scalar_hole_at(position) {
-                    document.with_full_tree(self.parser, self.completion_cancelled)
+                    document.with_full_tree(self.parser, cancelled)
                 } else {
                     Ok(document)
                 }
@@ -221,11 +235,10 @@ impl<'a> EngineSnapshot<'a> {
             counts.scanned_files += 1;
             counts.ast_access(false);
         });
+        let cancelled = self.completion_cancelled();
         let source = match self.foreground {
             Some(memo) => self.shared_disk.load_foreground(path, memo, probe)?,
-            None => self
-                .shared_disk
-                .load(self.parser, path, self.completion_cancelled, probe)?,
+            None => self.shared_disk.load(self.parser, path, cancelled, probe)?,
         };
         Ok(Some(DocumentSnapshot {
             path,
@@ -409,7 +422,8 @@ impl<'a> EngineSnapshot<'a> {
         workspace: &'a Workspace,
         completion: Option<&'s mut CompletionRead>,
     ) -> Resolver<'a, 's> {
-        self.resolver_for(workspace, completion, self.completion_cancelled, false)
+        let cancelled = self.completion_cancelled();
+        self.resolver_for(workspace, completion, cancelled, false)
     }
 
     pub(super) fn diagnostic_resolver<'s>(

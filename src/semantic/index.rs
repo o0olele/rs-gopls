@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
@@ -14,10 +15,10 @@ use lsp_types::{CompletionItemKind, Range, TextDocumentContentChangeEvent};
 use tree_sitter::Parser;
 
 use super::completion::{
-    InferredMemo, Trace,
+    CompletionDependencies, CompletionDependencyProof, InferredMemo, Trace,
     disk_observation::{DirectoryObservations, DirectoryWatch},
     prefilter::{BYTE_LIMIT, FileNames, SOURCE_LIMIT, Stamp},
-    render::package_name,
+    render::{Description, package_name},
     sdk_names::scan_function_bodies_cancellable,
 };
 use super::disk_selection::{DiskPackageSelection, PackageSelection};
@@ -39,12 +40,17 @@ use super::source::{
     node_text,
 };
 use crate::symbols::{self, FileSymbols, TypeDetails};
+use crate::telemetry::{PresentationMemo, presentation_memo};
 use crate::workspace::{DiagnosticFileObservation, Package, PackageFiles, Workspace, path_key};
 
+mod completion_metadata;
 mod declaration_summary;
+mod export_names;
 mod reference_identifiers;
 
+pub(super) use completion_metadata::{CompletionMetadata, CompletionRow};
 pub(super) use declaration_summary::DeclarationSummary;
+pub(super) use export_names::{ExportName, ExportNames, ExportNamesRead};
 pub(super) use reference_identifiers::ReferenceIdentifiers;
 
 static UNCANCELLED: AtomicBool = AtomicBool::new(false);
@@ -54,6 +60,8 @@ pub(super) struct FileIndex {
     pub(super) imports: Arc<[Import]>,
     pub(super) package_selection: Option<PackageSelection>,
     pub(super) package_name: Option<String>,
+    pub(super) completion: CompletionMetadata,
+    pub(super) export_names: Option<Arc<ExportNames>>,
 }
 
 impl FileIndex {
@@ -64,7 +72,8 @@ impl FileIndex {
             |name| source.range(name),
             |_, _, _| {},
         );
-        Self::from_symbols(source, symbols)
+        Self::from_symbols(source, symbols, &UNCANCELLED)
+            .expect("uncancellable declaration collection")
     }
 
     fn cancellable(source: &Source, cancelled: &AtomicBool) -> Result<Self> {
@@ -74,16 +83,35 @@ impl FileIndex {
             |name| source.range(name),
             cancelled,
         )?;
-        Ok(Self::from_symbols(source, symbols))
+        Self::from_symbols(source, symbols, cancelled)
     }
 
-    fn from_symbols(source: &Source, symbols: FileSymbols) -> Self {
-        Self {
+    fn from_symbols(source: &Source, symbols: FileSymbols, cancelled: &AtomicBool) -> Result<Self> {
+        let completion = CompletionMetadata::collect(source, &symbols, cancelled)?;
+        let export_names = if source.tree.root_node().has_error() {
+            None
+        } else {
+            ExportNames::from_symbols(&symbols, Some(cancelled))?.map(Arc::new)
+        };
+        Ok(Self {
             symbols,
             imports: source.imports.clone(),
             package_selection: PackageSelection::from_source(source),
             package_name: package_name(source).map(str::to_owned),
-        }
+            completion,
+            export_names,
+        })
+    }
+
+    pub(super) fn completion_description(
+        &self,
+        range: Range,
+        name: &str,
+        default_kind: CompletionItemKind,
+        detect_deprecation: bool,
+    ) -> Option<Description> {
+        self.completion
+            .description(range, name, default_kind, detect_deprecation)
     }
 }
 
@@ -342,7 +370,11 @@ impl DiskIndex {
     pub(super) fn from_declarations(prepared: &PreparedDeclarations) -> Self {
         Self {
             declarations: Arc::downgrade(&prepared.declarations.index),
-            text: prepared.text.as_ref().map(NavigationText::downgrade),
+            text: prepared.text.as_ref().map(NavigationText::downgrade).or_else(|| {
+                let ticket = prepared.ticket.as_ref()?;
+                (!ticket.is_captured() && ticket.source_sha256().is_some())
+                    .then(|| CachedNavigationText::from_ticket(ticket.clone()))
+            }),
             fingerprint: prepared.fingerprint,
             stamp: prepared
                 .ticket
@@ -1066,12 +1098,16 @@ type TypeDetailsMemo = HashMap<String, Option<(PathBuf, TypeDetails)>>;
 
 pub(super) struct CompletionRead {
     pub(super) trace: Option<Trace>,
+    dependencies: RefCell<CompletionDependencies>,
     pub(super) prefetched: HashMap<PathBuf, NavigationText>,
     sources: VecDeque<(PathBuf, CompletionSource)>,
+    presentations: Lru<PathBuf, (PresentationRevision, Arc<SharedPresentation>)>,
     pub(super) document: Option<(Rc<IndexedSource>, FileReadTicket)>,
     bytes: usize,
     disk_observations: DirectoryObservations,
+    sdk_name_observations: BTreeMap<PathBuf, FileObservation>,
     scan_validation: ScanValidation,
+    verified_declarations: HashMap<PathBuf, FileReadTicket>,
     sdk_watch: Option<SdkRead>,
     // The completion task owns this value for a single graph and set of
     // overlays. Edits and graph replacements discard the task and its keys.
@@ -1085,18 +1121,71 @@ struct SdkRead {
     trusted_names: bool,
 }
 
+const REQUEST_PRESENTATION_ENTRIES: usize = 16;
+const REQUEST_PRESENTATION_BYTES: usize = 64 * 1024 * 1024;
+
+enum PresentationRevision {
+    Overlay(u64, u64, u64),
+    Disk(NavigationText),
+}
+
+impl PresentationRevision {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Overlay(open, content, syntax),
+                Self::Overlay(next_open, next_content, next_syntax),
+            ) => (open, content, syntax) == (next_open, next_content, next_syntax),
+            (Self::Disk(left), Self::Disk(right)) => {
+                let same_ticket = match (&left.read_ticket, &right.read_ticket) {
+                    (Some(left), Some(right)) => {
+                        left.is_captured() == right.is_captured() && left.same_revision(right)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                same_ticket && (Arc::ptr_eq(&left.text, &right.text) || left.text == right.text)
+            }
+            _ => false,
+        }
+    }
+
+    fn weight(&self) -> usize {
+        match self {
+            Self::Overlay(..) => 0,
+            Self::Disk(text) => {
+                text.text.capacity()
+                    + text
+                        .read_ticket
+                        .as_ref()
+                        .map_or(0, FileReadTicket::path_capacity)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum CompletionSource {
     Declarations(Rc<PreparedDeclarations>),
     Syntax(Rc<IndexedSource>),
+    Scanned(NavigationText),
 }
+
+// A deferred auto-import can cross many scanner batches. Reserve additional
+// entries for raw text within the same byte budget as parsed sources.
+const SCANNED_HANDOFF_ENTRIES: usize = 128;
 
 impl CompletionSource {
     fn weight(&self) -> usize {
         match self {
             Self::Declarations(source) => declaration_weight(source),
             Self::Syntax(source) => source.text.len(),
+            Self::Scanned(text) => text.text.capacity(),
         }
+    }
+
+    fn is_scanned(&self) -> bool {
+        matches!(self, Self::Scanned(_))
     }
 }
 
@@ -1104,19 +1193,102 @@ impl CompletionRead {
     pub(super) fn new(trace: Option<Trace>) -> Self {
         Self {
             trace,
+            dependencies: RefCell::default(),
             prefetched: HashMap::new(),
             sources: VecDeque::new(),
+            presentations: Lru::new(REQUEST_PRESENTATION_ENTRIES, REQUEST_PRESENTATION_BYTES),
             document: None,
             bytes: 0,
             disk_observations: DirectoryObservations::default(),
+            sdk_name_observations: Default::default(),
             scan_validation: ScanValidation::default(),
+            verified_declarations: HashMap::new(),
             sdk_watch: None,
             types: HashMap::new(),
             type_kinds: HashMap::new(),
         }
     }
 
-    pub(super) fn observe_completion_sdk(&mut self, watch: Option<&Arc<DirectoryWatch>>) {
+    fn remember_presentation(
+        &mut self,
+        key: &Path,
+        revision: PresentationRevision,
+        display: Arc<SharedPresentation>,
+    ) {
+        let weight = display
+            .cache_weight()
+            .saturating_add(revision.weight())
+            .saturating_add(key.as_os_str().len())
+            .saturating_add(size_of::<(
+                PathBuf,
+                PresentationRevision,
+                Arc<SharedPresentation>,
+            )>());
+        if weight > REQUEST_PRESENTATION_BYTES {
+            presentation_memo(PresentationMemo::Bypass);
+            return;
+        }
+        self.presentations.remove(key);
+        let before = self.presentations.len();
+        self.presentations
+            .insert_untracked(key.to_owned(), (revision, display), weight);
+        for _ in self.presentations.len()..before + 1 {
+            presentation_memo(PresentationMemo::Eviction);
+        }
+    }
+
+    pub(super) fn disk_presentation(
+        &mut self,
+        disk: &SharedDiskCache,
+        path: &Path,
+        key: &Path,
+        text: NavigationText,
+        load: impl FnOnce(&mut NavigationText) -> Result<Arc<SharedPresentation>>,
+    ) -> Result<Arc<SharedPresentation>> {
+        let mut revision = PresentationRevision::Disk(text);
+        if let Some((saved, display)) = self.presentations.get(key)
+            && saved.matches(&revision)
+            && let PresentationRevision::Disk(saved) = saved
+        {
+            if presentation_revision_current(disk, path, key, saved, &mut self.scan_validation) {
+                presentation_memo(PresentationMemo::Hit);
+                return Ok(display.clone());
+            }
+            self.presentations.remove(key);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Go source changed").into());
+        }
+        presentation_memo(PresentationMemo::Miss);
+        let PresentationRevision::Disk(text) = &mut revision else {
+            unreachable!("disk presentation revision");
+        };
+        let display = load(text)?;
+        if !self.validates_completion_text(disk, path, key, text) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Go source changed").into());
+        }
+        self.remember_presentation(key, revision, display.clone());
+        Ok(display)
+    }
+
+    pub(super) fn validates_completion_text(
+        &mut self,
+        disk: &SharedDiskCache,
+        path: &Path,
+        key: &Path,
+        text: &NavigationText,
+    ) -> bool {
+        presentation_revision_current(disk, path, key, text, &mut self.scan_validation)
+            && text.read_ticket.as_ref().is_none_or(|ticket| {
+                !ticket.is_scanned()
+                    || ticket.source_sha256().is_none()
+                    || (ticket.is_captured() && !ticket.matches_disk(path))
+                    || disk.validates_completion_scan(path, key, ticket, &mut self.scan_validation)
+            })
+    }
+
+    pub(super) fn observe_completion_sdk(
+        &mut self,
+        watch: Option<&Arc<DirectoryWatch>>,
+    ) -> Option<u64> {
         self.sdk_watch = watch.and_then(|watch| {
             Some(SdkRead {
                 watch: Arc::clone(watch),
@@ -1129,22 +1301,56 @@ impl CompletionRead {
             // generation was observed. Only fresh metadata can validate it.
             self.disk_observations = DirectoryObservations::default();
         }
+        self.sdk_watch.as_ref().map(|sdk| sdk.generation)
     }
 
-    pub(super) fn completion_disk_is_current(&mut self, disk: &SharedDiskCache) -> bool {
-        self.sdk_watch
+    pub(super) fn observe_completion_directory(&self, directory: &Path) {
+        self.dependencies.borrow_mut().directory(directory);
+    }
+
+    pub(super) fn into_dependencies(self) -> CompletionDependencyProof {
+        self.dependencies.take().finish()
+    }
+
+    pub(super) fn completion_disk_is_current(
+        &mut self,
+        disk: &SharedDiskCache,
+        cancel: Option<&crate::workspace::CancelToken>,
+    ) -> Result<bool> {
+        check_optional_cancelled(cancel.map(crate::workspace::CancelToken::flag))?;
+        if self
+            .sdk_watch
             .as_ref()
-            .is_none_or(|sdk| !sdk.trusted_names || sdk.watch.generation() == Some(sdk.generation))
-            && disk.finish_completion_scan(&mut self.scan_validation)
+            .is_some_and(|sdk| sdk.trusted_names && sdk.watch.generation() != Some(sdk.generation))
+        {
+            return Ok(false);
+        }
+        if !self.sdk_name_observations.is_empty() {
+            let _phase = self
+                .trace
+                .as_ref()
+                .map(|trace| trace.phase("validate_sdk_names"));
+            let mut current = DirectoryObservations::default();
+            for (path, expected) in std::mem::take(&mut self.sdk_name_observations) {
+                check_optional_cancelled(cancel.map(crate::workspace::CancelToken::flag))?;
+                if current.observe(&path) != Some(expected) {
+                    return Ok(false);
+                }
+            }
+        }
+        disk.finish_completion_scan(&mut self.scan_validation, cancel)
     }
 
     pub(super) fn trust_completion_sdk_names(&mut self) -> Option<u64> {
         let sdk = self.sdk_watch.as_mut()?;
+        if sdk.generation != 0 {
+            return None;
+        }
         sdk.trusted_names = true;
         Some(sdk.generation)
     }
 
-    fn get_syntax(&mut self, key: &Path, text: &str) -> Option<Rc<IndexedSource>> {
+    pub(super) fn get_syntax(&mut self, key: &Path, text: &str) -> Option<Rc<IndexedSource>> {
         let CompletionSource::Syntax(source) = self.take_recent(key, |source| {
             matches!(source, CompletionSource::Syntax(source) if source.text.as_str() == text)
         })? else {
@@ -1161,6 +1367,24 @@ impl CompletionRead {
             unreachable!("completion declaration entry")
         };
         Some(source)
+    }
+
+    pub(super) fn retain_scanned_text(&mut self, key: &Path) {
+        if let Some(text) = self.prefetched.remove(key) {
+            self.store(key.to_owned(), CompletionSource::Scanned(text));
+        }
+    }
+
+    fn take_scanned_text(&mut self, key: &Path) -> Option<NavigationText> {
+        let position = self.sources.iter().position(|(path, entry)| {
+            path == key && matches!(entry, CompletionSource::Scanned(_))
+        })?;
+        let (_, entry) = self.sources.remove(position)?;
+        self.bytes -= entry.weight();
+        let CompletionSource::Scanned(text) = entry else {
+            unreachable!();
+        };
+        Some(text)
     }
 
     fn take_recent(
@@ -1189,7 +1413,7 @@ impl CompletionRead {
         }) {
             self.bytes -= self.sources.remove(position).unwrap().1.weight();
         }
-        self.make_room(1, len);
+        self.make_room(len, source.is_scanned());
         self.bytes += len;
         self.sources.push_back((key, source));
         self.report_size();
@@ -1198,17 +1422,40 @@ impl CompletionRead {
     pub(super) fn pin_document(&mut self, source: IndexedSource, ticket: FileReadTicket) {
         let len = source.text.len();
         if len <= BYTE_LIMIT {
-            self.make_room(1, len);
+            self.make_room(len, false);
             self.bytes += len;
             self.document = Some((Rc::new(source), ticket));
             self.report_size();
         }
     }
 
-    fn make_room(&mut self, count: usize, len: usize) {
-        let pinned = usize::from(self.document.is_some());
-        while self.sources.len() + pinned + count > SOURCE_LIMIT || self.bytes + len > BYTE_LIMIT {
-            self.bytes -= self.sources.pop_front().unwrap().1.weight();
+    fn make_room(&mut self, len: usize, scanned: bool) {
+        let limit = if scanned {
+            SCANNED_HANDOFF_ENTRIES
+        } else {
+            SOURCE_LIMIT - usize::from(self.document.is_some())
+        };
+        if self
+            .sources
+            .iter()
+            .filter(|(_, source)| source.is_scanned() == scanned)
+            .count()
+            >= limit
+        {
+            let oldest = self
+                .sources
+                .iter()
+                .position(|(_, source)| source.is_scanned() == scanned)
+                .expect("completion source entry limit");
+            self.bytes -= self.sources.remove(oldest).unwrap().1.weight();
+        }
+        while self.bytes + len > BYTE_LIMIT {
+            let oldest = self
+                .sources
+                .iter()
+                .position(|(_, source)| source.is_scanned())
+                .unwrap_or(0);
+            self.bytes -= self.sources.remove(oldest).unwrap().1.weight();
         }
     }
 
@@ -1227,10 +1474,30 @@ impl CompletionRead {
             .iter()
             .filter_map(|(_, entry)| match entry {
                 CompletionSource::Declarations(source) => Some(Rc::downgrade(source)),
-                CompletionSource::Syntax(_) => None,
+                CompletionSource::Syntax(_) | CompletionSource::Scanned(_) => None,
             })
             .collect()
     }
+}
+
+fn presentation_revision_current(
+    disk: &SharedDiskCache,
+    path: &Path,
+    key: &Path,
+    text: &NavigationText,
+    validation: &mut ScanValidation,
+) -> bool {
+    text.read_ticket.as_ref().is_none_or(|ticket| {
+        if ticket.is_captured() {
+            // The batch owns these exact bytes. A path change observed by the
+            // cache still supersedes the request.
+            return disk.ticket_path_is_current(ticket);
+        }
+        disk.validates_read(path, text)
+            || (ticket.is_scanned()
+                && ticket.source_sha256().is_some()
+                && disk.validates_completion_scan(path, key, ticket, validation))
+    })
 }
 
 impl Drop for CompletionRead {
@@ -1238,6 +1505,7 @@ impl Drop for CompletionRead {
         self.sources.clear();
         self.document.take();
         self.prefetched.clear();
+        self.presentations = Lru::new(0, 0);
         if let Some(trace) = &self.trace {
             trace.cache_released();
         }
@@ -1406,7 +1674,41 @@ impl<'a> IndexReader<'a> {
     }
 
     pub(super) fn has_overlay(&self, key: &Path) -> bool {
+        self.observe_completion_path(key);
         self.documents.contains_key(key) || self.pending_overlay(key).is_some()
+    }
+
+    pub(super) fn observe_completion_path(&self, key: &Path) {
+        if let Some(request) = self.completion.as_deref() {
+            request.dependencies.borrow_mut().path(key);
+        }
+    }
+
+    pub(super) fn observe_completion_directory(&self, directory: &Path) {
+        if let Some(request) = self.completion.as_deref() {
+            request.observe_completion_directory(directory);
+        }
+    }
+
+    pub(super) fn observe_completion_tree(&self, root: &Path) {
+        if let Some(request) = self.completion.as_deref() {
+            request.dependencies.borrow_mut().tree(root);
+        }
+    }
+
+    pub(super) fn mark_completion_dependencies_incomplete(&self) {
+        if let Some(request) = self.completion.as_deref() {
+            request.dependencies.borrow_mut().mark_incomplete();
+        }
+    }
+
+    fn observe_completion_package(&self, package: &Package) {
+        if let Some(request) = self.completion.as_deref() {
+            request
+                .dependencies
+                .borrow_mut()
+                .package(self.workspace, package);
+        }
     }
 
     fn pending_overlay(&self, key: &Path) -> Option<&PendingOpen> {
@@ -1415,6 +1717,7 @@ impl<'a> IndexReader<'a> {
 
     fn check_pending_overlay(&self, key: &Path) -> Result<()> {
         check_optional_cancelled(self.cancelled)?;
+        self.observe_completion_path(key);
         if let Some(memo) = self.foreground {
             track_overlay(memo, key, self.documents, self.pending_documents);
         }
@@ -1434,6 +1737,11 @@ impl<'a> IndexReader<'a> {
             return Ok((text.text, false));
         }
         if let Some(memo) = self.foreground {
+            if let Some(prepared) = self.request_declarations.peek(key) {
+                let materialize = prepared.text.is_none();
+                let text = self.text_for_declarations(path, key)?;
+                return Ok((text.text, materialize));
+            }
             let text = self
                 .shared_disk
                 .read_foreground(path, memo, self.navigation)?;
@@ -1665,6 +1973,44 @@ impl<'a> IndexReader<'a> {
             .map(|ticket| SourceRev::Disk(ticket.source_revision()))
     }
 
+    pub(super) fn validate_completion_declaration(&mut self, path: &Path) -> Result<()> {
+        let key = path_key(path);
+        let Some(request) = &mut self.completion else {
+            return Ok(());
+        };
+        let Some(prepared) = self.request_declarations.peek(&key) else {
+            return Ok(());
+        };
+        let Some(ticket) = prepared.ticket.as_ref() else {
+            return Ok(());
+        };
+        let changed = || io::Error::new(io::ErrorKind::Interrupted, "Go source changed");
+        let disk = self.shared_disk;
+        if !disk.ticket_path_is_current(ticket) {
+            return Err(changed().into());
+        }
+        if request
+            .verified_declarations
+            .get(&key)
+            .is_some_and(|read| read.same_revision(ticket))
+        {
+            return Ok(());
+        }
+        let valid = if let Some(mut text) = prepared.text.clone() {
+            disk.recover_presentation_proof(path, &mut text, self.cancelled)?;
+            request.validates_completion_text(disk, path, &key, &text)
+        } else if ticket.source_sha256().is_some() {
+            disk.validates_completion_scan(path, &key, ticket, &mut request.scan_validation)
+        } else {
+            disk.validates_ticket(path, ticket, None)
+        };
+        if !valid {
+            return Err(changed().into());
+        }
+        request.verified_declarations.insert(key, ticket.clone());
+        Ok(())
+    }
+
     pub(super) fn declaration_syntax(
         &mut self,
         path: &Path,
@@ -1682,10 +2028,7 @@ impl<'a> IndexReader<'a> {
             Err(error) if missing_source(&error) => return Ok(None),
             Err(error) => return Err(error),
         }
-        let text = match &self.request_declarations.loaded(&key).text {
-            Some(text) => text.clone(),
-            None => self.completion_text(path, &key, false, false)?,
-        };
+        let text = self.text_for_declarations(path, &key)?;
         if let Some(source) = self
             .completion
             .as_mut()
@@ -1737,6 +2080,34 @@ impl<'a> IndexReader<'a> {
             .unwrap()
             .store(key, CompletionSource::Syntax(Rc::clone(&source)));
         Ok(Some(ReferenceSource::Disk(source)))
+    }
+
+    pub(super) fn text_for_declarations(&mut self, path: &Path, key: &Path) -> Result<NavigationText> {
+        let prepared = self.request_declarations.loaded(key);
+        if let Some(text) = prepared.text.clone().or_else(|| self.captured_implementation_text(key)) {
+            return Ok(text);
+        }
+        let expected = prepared.ticket.clone();
+        let mut text = if let Some(memo) = self.foreground {
+            self.shared_disk.read_foreground(path, memo, self.navigation)?
+        } else if self.completion.is_some() {
+            self.completion_text(path, key, false, false)?
+        } else {
+            self.shared_disk.read(path, self.cancelled, self.navigation)?
+        };
+        if let Some(expected) = &expected {
+            let Some(actual) = text.read_ticket.as_ref().filter(|actual| actual.same_revision(expected)) else {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Go source changed").into());
+            };
+            if actual.source_sha256().is_none() {
+                if actual.is_captured() {
+                    self.shared_disk.validate_stub_ticket_text(path, expected, &text.text)?;
+                } else {
+                    self.shared_disk.attach_presentation_proof(path, &mut text, expected)?;
+                }
+            }
+        }
+        Ok(text)
     }
 
     fn load_navigation_source(
@@ -1823,6 +2194,7 @@ impl<'a> IndexReader<'a> {
     where
         'a: 'p,
     {
+        self.observe_completion_package(package);
         PackageSources {
             disk: self.workspace.package_files(package),
             drafts: self
@@ -1965,6 +2337,7 @@ impl<'a> IndexReader<'a> {
     where
         'a: 'p,
     {
+        self.observe_completion_package(package);
         if self.use_captured_disk && package_index::enabled() {
             if let Some(index) = self.captured_package_index(package)? {
                 self.record_implementation(|stats| stats.indexed_package_lookups += 1);
@@ -2266,7 +2639,11 @@ impl<'a> IndexReader<'a> {
                 // Keep source selection on the same bytes as the prefilter
                 // while this request owns a frozen batch revision.
                 !request.prefetched.is_empty() || request.sources.iter().any(|(_, source)| {
-                    matches!(source, CompletionSource::Declarations(source) if source.is_captured())
+                    match source {
+                        CompletionSource::Declarations(source) => source.is_captured(),
+                        CompletionSource::Scanned(text) => text.is_captured(),
+                        CompletionSource::Syntax(_) => false,
+                    }
                 })
             })
     }
@@ -2704,6 +3081,20 @@ impl<'a> IndexReader<'a> {
         self.file_index_at(file, &key)
     }
 
+    pub(super) fn completion_file_index(
+        &mut self,
+        file: &Path,
+        key: &Path,
+    ) -> Result<Arc<FileIndex>> {
+        self.check_pending_overlay(key)?;
+        if let Some(source) = self.overlay_or_owned(key) {
+            return source.declaration_index(self.cancelled.unwrap_or(&UNCANCELLED));
+        }
+        self.ensure_declarations(file, key)?;
+        let prepared = self.request_declarations.loaded(key);
+        Ok(Arc::clone(&prepared.declarations.index))
+    }
+
     pub(super) fn lookup_file_index(
         &mut self,
         files: &PackageLookupFiles<'_>,
@@ -2821,7 +3212,12 @@ impl<'a> IndexReader<'a> {
         if let Some(text) = self
             .completion
             .as_mut()
-            .and_then(|request| request.prefetched.remove(key))
+            .and_then(|request| {
+                request
+                    .prefetched
+                    .remove(key)
+                    .or_else(|| request.take_scanned_text(key))
+            })
         {
             if let Some(trace) = self.trace() {
                 trace.text_handoff();
@@ -2845,12 +3241,89 @@ impl<'a> IndexReader<'a> {
         self.completion.as_mut()?.disk_observations.listed(path)
     }
 
+    pub(super) fn completion_export_names(
+        &mut self,
+        path: &Path,
+        key: &Path,
+    ) -> Result<ExportNamesRead> {
+        check_optional_cancelled(self.cancelled)?;
+        if self.pending_overlay(key).is_some() {
+            return Ok(ExportNamesRead::Unknown);
+        }
+        if let Some(source) = self.overlay_or_owned(key) {
+            let index = source.cancellable_declarations(self.cancelled.unwrap_or(&UNCANCELLED))?;
+            return Ok(index
+                .export_names
+                .clone()
+                .map_or(ExportNamesRead::Unknown, ExportNamesRead::Verified));
+        }
+        let Some(request) = &mut self.completion else {
+            return Ok(ExportNamesRead::Unknown);
+        };
+        let file_names = self.disk_names.get(key);
+        if let Some(file) = file_names {
+            // The request already captured this watch generation; it must
+            // still hold when the response (including negative hits) is sent.
+            if let Some(sdk) = &mut request.sdk_watch
+                && let Some(names) = file.watched_exports(sdk.generation)
+            {
+                sdk.trusted_names = true;
+                return Ok(ExportNamesRead::Verified(names));
+            }
+            if let Some(ticket) = file.scan_ticket()
+                && let Some(names) = file.complete_exports()
+                && self.shared_disk.completion_exports_are_current(
+                    path, key, ticket, &mut request.scan_validation,
+                )
+            {
+                return Ok(ExportNamesRead::Verified(names));
+            }
+        }
+        let indexed = self
+            .request_declarations
+            .peek(key)
+            .and_then(|entry| {
+                Some((
+                    entry.declarations.index.export_names.clone()?,
+                    entry.ticket.clone()?,
+                ))
+            })
+            .or_else(|| self.shared_disk.retained_completion_exports(key))
+            .or_else(|| {
+                let disk = self.disk_index.get(key)?;
+                let index = disk.declarations.upgrade()?;
+                Some((
+                    index.export_names.clone()?,
+                    disk.text.as_ref()?.read_ticket()?.clone(),
+                ))
+            });
+        if let Some((names, ticket)) = indexed
+            && self.shared_disk.completion_exports_are_current(
+                path,
+                key,
+                &ticket,
+                &mut request.scan_validation,
+            )
+        {
+            return Ok(ExportNamesRead::Verified(names));
+        }
+        if let Some(names) = self.shared_disk.load_completion_stub_exports(
+            path,
+            key,
+            &mut request.scan_validation,
+            self.cancelled,
+        )? {
+            return Ok(ExportNamesRead::Verified(names));
+        }
+        Ok(ExportNamesRead::Unknown)
+    }
+
     pub(super) fn cached_completion_names(
         &mut self,
         path: &Path,
         key: &Path,
     ) -> Option<&FileNames> {
-        let names = self.disk_names.get_mut(key)?;
+        let names = self.disk_names.get(key)?;
         let Some(request) = &mut self.completion else {
             return names.scan_ticket().map_or_else(
                 || names.matches_disk(path),
@@ -2862,18 +3335,36 @@ impl<'a> IndexReader<'a> {
                 path, key, ticket, &mut request.scan_validation,
             ).then_some(names);
         }
-        let mut sdk = request.sdk_watch.as_mut();
-        if let Some(sdk) = &mut sdk
+        if let Some(sdk) = &mut request.sdk_watch
             && names.sdk_generation == Some(sdk.generation)
         {
             sdk.trusted_names = true;
             return Some(names);
         }
-        let valid = names.matches_observation(request.disk_observations.observe(path));
-        if valid && names.sdk_generation.is_some() {
-            names.sdk_generation = sdk.map(|sdk| sdk.generation);
+        names
+            .matches_observation(request.disk_observations.observe(path))
+            .then_some(names)
+    }
+
+    pub(super) fn track_sdk_name_prune(&mut self, path: &Path, key: &Path) {
+        let (Some(request), Some(names)) = (&mut self.completion, self.disk_names.get(key)) else {
+            return;
+        };
+        if request
+            .sdk_watch
+            .as_ref()
+            .is_some_and(|sdk| names.sdk_generation == Some(sdk.generation))
+        {
+            return;
         }
-        valid.then_some(names)
+        // The lexical fallback can use legacy directory observations, but
+        // they do not promote a cached name to the current watch generation.
+        if let Some(observed) = names.disk_observation() {
+            request
+                .sdk_name_observations
+                .entry(path.to_owned())
+                .or_insert(observed);
+        }
     }
 
     pub(super) fn completion_cached_text_is_current(
@@ -2883,11 +3374,15 @@ impl<'a> IndexReader<'a> {
         text: &CachedNavigationText,
     ) -> bool {
         if let Some(request) = &mut self.completion
-            && let Some(ticket) = text.read_ticket().filter(|ticket| ticket.source_sha256().is_some())
-            && text.text.strong_count() == 0
+            && let Some(ticket) = text
+                .read_ticket()
+                .filter(|ticket| ticket.source_sha256().is_some())
         {
             return self.shared_disk.validates_completion_scan(
-                path, key, ticket, &mut request.scan_validation,
+                path,
+                key,
+                ticket,
+                &mut request.scan_validation,
             );
         }
         text.is_current(path, self.shared_disk)
@@ -2963,7 +3458,7 @@ impl<'a> IndexReader<'a> {
         if self.overlay_or_owned(&key).is_some() || self.request_declarations.peek(&key).is_some() {
             return self.file_index_at(file, &key).map(Some);
         }
-        if let Some(prepared) = self.cached_declaration_source(file, &key) {
+        if let Some(prepared) = self.cached_declaration_source(file, &key)? {
             self.remember_declarations(key.clone(), prepared);
             return self.file_index_at(file, &key).map(Some);
         }
@@ -3262,6 +3757,25 @@ impl IndexReader<'_> {
             (*origin == key).then_some(source.as_ref())
         });
         if let Some(source) = syntax {
+            if let Some(request) = &mut self.completion {
+                let revision = PresentationRevision::Overlay(
+                    source.open_generation,
+                    source.content_revision,
+                    source.syntax_revision,
+                );
+                if let Some((saved, display)) = request.presentations.get(&key)
+                    && saved.matches(&revision)
+                {
+                    presentation_memo(PresentationMemo::Hit);
+                    return Ok(Some(display.clone()));
+                }
+                presentation_memo(PresentationMemo::Miss);
+                let display =
+                    self.shared_disk
+                        .source_presentation(source, self.parser, self.cancelled)?;
+                request.remember_presentation(&key, revision, display.clone());
+                return Ok(Some(display));
+            }
             return match self.foreground {
                 Some(memo) => self
                     .shared_disk
@@ -3278,7 +3792,7 @@ impl IndexReader<'_> {
             Err(error) if missing_source(&error) => return Ok(None),
             Err(error) => return Err(error),
         }
-        let prepared = self.request_declarations.loaded(&key);
+        let prepared = self.request_declarations.loaded(&key).clone();
         if !self.use_captured_disk
             && prepared.text.is_none()
             && let Some(ticket) = prepared.ticket.as_ref()
@@ -3288,35 +3802,25 @@ impl IndexReader<'_> {
         {
             return Ok(Some(display));
         }
-        let captured = prepared
-            .text
-            .clone()
-            .or_else(|| self.captured_implementation_text(&key));
-        let mut text = match (captured, self.foreground) {
-            (Some(text), _) => text,
-            (None, Some(memo)) => self
-                .shared_disk
-                .read_foreground(path, memo, self.navigation)?,
-            (None, None) => self
-                .shared_disk
-                .read(path, self.cancelled, self.navigation)?,
-        };
-        let expected = prepared
-            .ticket
-            .as_ref()
-            .map(FileReadTicket::source_revision);
-        if text
-            .read_ticket
-            .as_ref()
-            .map(FileReadTicket::source_revision)
-            != expected
-        {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Go source changed").into());
-        }
+        let mut text = self.text_for_declarations(path, &key)?;
         if let Some(memo) = self.foreground {
             return self
                 .shared_disk
                 .presentation_foreground(path, &text, memo)
+                .map(Some);
+        }
+        if let Some(request) = &mut self.completion {
+            return request
+                .disk_presentation(self.shared_disk, path, &key, text, |text| {
+                    if let Some(ticket) = &prepared.ticket {
+                        self.shared_disk
+                            .attach_presentation_proof(path, text, ticket)?;
+                    }
+                    self.shared_disk
+                        .recover_presentation_proof(path, text, self.cancelled)?;
+                    self.shared_disk
+                        .presentation_snapshot(self.parser, path, text, self.cancelled)
+                })
                 .map(Some);
         }
         if let Some(ticket) = &prepared.ticket {
@@ -3372,21 +3876,32 @@ impl IndexReader<'_> {
         &mut self,
         path: &Path,
         key: &Path,
-    ) -> Option<PreparedDeclarations> {
-        let index = self.disk_index.get(key)?;
-        let text = index.text.as_ref()?.upgrade()?;
+    ) -> Result<Option<PreparedDeclarations>> {
+        if !self.use_captured_disk
+            && self.reference_dependencies.is_none()
+            && let Some(prepared) = self.shared_disk.load_cached_core(path, key, None, self.cancelled)?
+        {
+            return Ok(Some(prepared));
+        }
+        let Some(index) = self.disk_index.get(key) else {
+            return Ok(None);
+        };
+        let Some(mut text) = index.text.as_ref().and_then(CachedNavigationText::upgrade) else {
+            return Ok(None);
+        };
         let fingerprint = index.fingerprint;
         self.record_implementation(|stats| stats.declaration_metadata_validations += 1);
         if !self.shared_disk.validates_read(path, &text) {
-            return None;
+            return Ok(None);
         }
-        let declarations = self.shared_disk.cached_declarations(&text)?;
-        Some(PreparedDeclarations::from_text(
-            path,
-            declarations,
-            text,
-            fingerprint,
-        ))
+        if self.completion.is_some()
+            && !self.shared_disk.renew_completion_text_ticket(path, &mut text, self.cancelled)?
+        {
+            return Ok(None);
+        }
+        Ok(self.shared_disk.cached_declarations(&text).map(|declarations| {
+            PreparedDeclarations::from_text(path, declarations, text, fingerprint)
+        }))
     }
 
     fn load_declarations_for(
@@ -3547,7 +4062,7 @@ impl IndexReader<'_> {
                 .read_ticket
                 .as_ref()
                 .filter(|ticket| ticket.is_captured())
-                && let Some(declarations) = self.shared_disk.captured_large_declarations(ticket)
+                && let Some(declarations) = self.shared_disk.captured_large_declarations(ticket, &text.text)
             {
                 let fingerprint = ticket.fingerprint();
                 self.record_implementation(|stats| stats.shared_large_declaration_reuses += 1);
@@ -3581,7 +4096,7 @@ impl IndexReader<'_> {
                     probe,
                 )
             }
-        } else if let Some(cached) = self.cached_declaration_source(file, key) {
+        } else if let Some(cached) = self.cached_declaration_source(file, key)? {
             Ok(cached)
         } else if let Some(observed) = self.observed_implementation_ticket(key).cloned() {
             self.load_implementation_declarations(file, key, &observed)
@@ -3608,14 +4123,6 @@ impl IndexReader<'_> {
     }
 
     fn remember_declarations(&mut self, key: PathBuf, prepared: PreparedDeclarations) {
-        if self.use_captured_disk
-            && prepared.produced
-            && declaration_weight(&prepared) > super::shared_disk::LARGE_DECLARATION_ITEM_BYTES
-            && let Some(ticket) = &prepared.ticket
-        {
-            self.shared_disk
-                .remember_captured_large_declarations(ticket, &prepared.declarations);
-        }
         // The implementation worker has a private path index. The direct
         // engine path still publishes verified baselines for file watches.
         let publish = self.reference_dependencies.is_none()
@@ -3655,6 +4162,32 @@ impl IndexReader<'_> {
             );
         }
         self.request_declarations.insert(key, prepared);
+    }
+
+    pub(super) fn diagnostic_outline(
+        &mut self,
+        path: &Path,
+    ) -> Result<Option<Arc<crate::symbols::DiagnosticOutline>>> {
+        let Some(core) = self.declaration_source(path)? else {
+            return Ok(None);
+        };
+        if !core.reliable_declarations {
+            return Ok(None);
+        }
+        if let Some(outline) = self.shared_disk.cached_diagnostic_outline(&core) {
+            return Ok(Some(outline));
+        }
+        let key = path_key(path);
+        if let Some(source) = self.overlay_or_owned(&key) {
+            return self
+                .shared_disk
+                .indexed_diagnostic_outline(&core, source, self.cancelled)
+                .map(Some);
+        }
+        let text = self.text_for_declarations(path, &key)?;
+        self.shared_disk
+            .disk_diagnostic_outline(&core, self.parser, path, &text, self.cancelled)
+            .map(Some)
     }
 
     pub(super) fn candidate_index(&mut self, file: &Path) -> Result<Option<&FileIndex>> {
@@ -3872,6 +4405,50 @@ mod tests {
             snapshot.declarations()
         ));
     }
+
+    #[test]
+    fn completion_metadata_follows_comment_only_edits() {
+        let original = "package sample\n// Deprecated: use Newer.\nfunc Old() {}\n";
+        let mut engine = Engine::new(PathBuf::new());
+        let source = Source::parse(
+            &mut engine.state.parser,
+            "sample.go".into(),
+            original.into(),
+            None,
+        )
+        .unwrap();
+        let mut document = IndexedSource::new(source, Some(1));
+        let snapshot = document.revision().into_indexed();
+        let description = |source: &IndexedSource, detect_deprecation| {
+            let index = source.declarations();
+            let range = index.symbols.declaration("Old").unwrap().range;
+            index
+                .completion_description(
+                    range,
+                    "Old",
+                    CompletionItemKind::FUNCTION,
+                    detect_deprecation,
+                )
+                .unwrap()
+        };
+        assert!(description(&document, true).deprecated);
+        assert!(!description(&document, false).deprecated);
+        document
+            .edit(
+                &mut engine.state.parser,
+                &[TextDocumentContentChangeEvent {
+                    text: original.replace("Deprecated:", "Recommended"),
+                    range: None,
+                    range_length: None,
+                }],
+                2,
+                None,
+            )
+            .unwrap();
+        assert!(!description(&document, true).deprecated);
+        assert!(description(&snapshot, true).deprecated);
+    }
+
     use crate::semantic::Engine;
 
     #[test]
@@ -4039,6 +4616,26 @@ mod tests {
         assert_eq!(stats.package_linear_fallbacks, 0);
         assert_eq!(stats.large_declaration_productions, 1);
         assert_eq!(stats.declaration_metadata_validations, 0);
+    }
+
+    #[test]
+    fn completion_keeps_scanned_bytes_for_deferred_candidate_expansion() {
+        let project = crate::test_support::TestProject::new();
+        let file = project.write("sample.go", "package sample\nvar Exported int\n");
+        let key = path_key(&file);
+        let disk = SharedDiskCache::default();
+        let (text, _) = disk.read_scan(&file, None, None).unwrap();
+        let expected = Arc::clone(&text.text);
+        let mut request = CompletionRead::new(None);
+        request.prefetched.insert(key.clone(), text.capture());
+        request.retain_scanned_text(&key);
+        assert!(request.prefetched.is_empty());
+        assert!(request.bytes > 0);
+        let retained = request.take_scanned_text(&key).unwrap();
+        assert!(Arc::ptr_eq(&retained.text, &expected));
+        assert!(retained.is_captured());
+        assert_eq!(request.bytes, 0);
+        assert!(request.take_scanned_text(&key).is_none());
     }
 
     #[test]

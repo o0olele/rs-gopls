@@ -103,6 +103,72 @@ fn oversized_text_ast_and_declarations_survive_foreground_replay() {
 }
 
 #[test]
+fn detached_large_core_requires_foreground_verification_without_file_event() {
+    let project = TestProject::new();
+    let padding = "x".repeat(DECLARATION_ITEM_BYTES);
+    let original = format!("package p\n// {padding}\nconst Old = 1\n");
+    let updated = format!("package p\n// {padding}\nconst New = 2\n");
+    assert_eq!(original.len(), updated.len());
+    let path = project.write("generated.go", &original);
+    let key = path_key(&path);
+    let observation = FileObservation::read(&path).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let cache = SharedDiskCache::default();
+    let declarations = cache
+        .load_declarations(&mut super::super::tests::parser(), &path, None, None, None)
+        .unwrap()
+        .declarations;
+    assert!(cache.cached_core_weight(&path).is_some());
+    let retired = cache.files.lock().unwrap().cached.remove(&key);
+    drop(retired);
+
+    let warm_memo = QueryReadMemo::default();
+    let warm = replay(&cache, || {
+        cache.load_declarations_foreground(&path, &warm_memo, None)
+    })
+    .unwrap();
+    assert!(warm.text.is_none());
+    assert!(Arc::ptr_eq(&warm.declarations, &declarations));
+
+    let generation = cache.generation();
+    fs::write(&path, updated).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let updated_observation = FileObservation::read(&path).unwrap();
+    assert_eq!(updated_observation.stamp, observation.stamp);
+    if cfg!(windows) {
+        assert_eq!(updated_observation, observation);
+    }
+    assert_eq!(cache.generation(), generation);
+    assert!(cache.ready_package_declarations(&key).unwrap().is_none());
+
+    let stale_memo = QueryReadMemo::default();
+    let error = replay(&cache, || {
+        cache.load_declarations_foreground(&path, &stale_memo, None)
+    })
+    .err()
+    .expect("verification must invalidate the request's disk generation");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert!(cache.cached_core_weight(&path).is_none());
+
+    let fresh_memo = QueryReadMemo::default();
+    let fresh = replay(&cache, || {
+        cache.load_declarations_foreground(&path, &fresh_memo, None)
+    })
+    .unwrap();
+    let symbols = &fresh.declarations.index.symbols;
+    assert!(symbols.declaration("Old").is_none());
+    assert!(symbols.declaration("New").is_some());
+}
+
+#[test]
 fn missing_and_unreadable_revisions_are_terminal_for_a_query() {
     let project = TestProject::new();
     let missing = project.root.join("missing.go");

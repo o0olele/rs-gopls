@@ -1,20 +1,26 @@
 use sha2::{Digest as _, Sha256};
 
+use crate::semantic::diagnostics::DiagnosticPackageNames;
 use crate::semantic::implementation::interface_probe::{
     InterfaceSpellings, ReceiverMethod, TypeReference,
 };
+use crate::semantic::index::{ExportName, ExportNames};
 use crate::semantic::package_index::PackageDeclIndex;
+use crate::semantic::resolver::is_exported;
 use crate::semantic::shared_disk::SharedDeclarations;
+use crate::symbols::DiagnosticOutline;
+use std::sync::Arc;
 
 mod declarations;
 mod package;
 mod symbols;
 mod wire;
 
+use declarations::FileDeclarations;
 use wire::{Reader, Wire, Writer};
 
 pub(in crate::semantic) type Digest = [u8; 32];
-pub(in crate::semantic) const SCHEMA_VERSION: u16 = 3;
+pub(in crate::semantic) const SCHEMA_VERSION: u16 = 5;
 pub(in crate::semantic) const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"RSGOSTUB";
 const PREFIX_SIZE: usize = 16;
@@ -98,12 +104,27 @@ impl RecordBuffers {
         fingerprint: u64,
         spellings: &Option<InterfaceSpellings>,
         declarations: &SharedDeclarations,
+        outline: &DiagnosticOutline,
     ) -> Option<()> {
         self.begin(RecordKind::File, key, revision);
         super::encode_revision(&mut self.record, source, fingerprint);
+        let size_offset = self.record.len();
+        self.record.extend(0_u32.to_le_bytes());
+        wire::append(
+            &declarations.index.export_names,
+            &mut self.record,
+            &mut self.scratch,
+        )?;
+        let export_size = u32::try_from(self.record.len() - size_offset - size_of::<u32>()).ok()?;
+        self.record[size_offset..size_offset + size_of::<u32>()]
+            .copy_from_slice(&export_size.to_le_bytes());
         wire::append(spellings, &mut self.record, &mut self.scratch)?;
         let metadata_len = self.record.len() - METADATA_START;
-        wire::append(declarations, &mut self.record, &mut self.scratch)?;
+        wire::append(
+            &FileDeclarations::Borrowed(declarations, outline),
+            &mut self.record,
+            &mut self.scratch,
+        )?;
         self.finish(metadata_len);
         Some(())
     }
@@ -114,11 +135,16 @@ impl RecordBuffers {
         revision: &Digest,
         metadata: impl FnOnce(&mut Vec<u8>) -> Option<()>,
         index: &PackageDeclIndex,
+        diagnostics: &DiagnosticPackageNames,
     ) -> Option<()> {
         self.begin(RecordKind::Package, key, revision);
         metadata(&mut self.record)?;
         let metadata_len = self.record.len() - METADATA_START;
-        wire::append(index, &mut self.record, &mut self.scratch)?;
+        wire::append(
+            &package::PackageWire::Borrowed(index, Some(diagnostics)),
+            &mut self.record,
+            &mut self.scratch,
+        )?;
         self.finish(metadata_len);
         Some(())
     }
@@ -140,6 +166,59 @@ impl RecordBuffers {
         self.record.extend_from_slice(body);
         self.finish(metadata.len());
         Some(())
+    }
+}
+
+pub(super) fn split_file_metadata(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (size, payload) = bytes.split_at_checked(size_of::<u32>())?;
+    let size = u32::from_le_bytes(size.try_into().ok()?) as usize;
+    payload.split_at_checked(size)
+}
+
+pub(super) fn decode_export_names(bytes: &[u8]) -> Option<Option<Arc<ExportNames>>> {
+    wire::decode(bytes, None)
+}
+
+impl Wire for ExportNames {
+    fn write<'a>(&'a self, out: &mut Writer<'a>) -> Option<()> {
+        out.blob(self.text.as_bytes())?;
+        out.count(self.len())?;
+        for row in &self.rows {
+            out.number(row.end.checked_sub(row.start)? as usize)?;
+            out.tag(u8::from(row.is_type))?;
+        }
+        Some(())
+    }
+
+    fn read(input: &mut Reader<'_>) -> Option<Self> {
+        let text = std::str::from_utf8(input.blob()?).ok()?;
+        input.account(text.len())?;
+        let count = input.count(size_of::<ExportName>())?;
+        let mut rows = Vec::with_capacity(count);
+        let mut start = 0_usize;
+        let mut previous = "";
+        for _ in 0..count {
+            let end = start.checked_add(input.number()?)?;
+            let name = text.get(start..end)?;
+            if name <= previous || !is_exported(name) {
+                return None;
+            }
+            rows.push(ExportName {
+                start: start.try_into().ok()?,
+                end: end.try_into().ok()?,
+                is_type: match input.tag()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                },
+            });
+            previous = name;
+            start = end;
+        }
+        (start == text.len()).then(|| Self {
+            text: text.into(),
+            rows: rows.into_boxed_slice(),
+        })
     }
 }
 
@@ -193,24 +272,33 @@ pub(in crate::semantic) fn decode_record<'a>(
     })
 }
 
-pub(in crate::semantic) fn encode_file(value: &SharedDeclarations) -> Option<Vec<u8>> {
-    wire::encode(value)
+pub(in crate::semantic) fn encode_file(
+    core: &SharedDeclarations,
+    outline: &DiagnosticOutline,
+) -> Option<Vec<u8>> {
+    wire::encode(&FileDeclarations::Borrowed(core, outline))
 }
 
 pub(in crate::semantic) fn decode_file(
     bytes: &[u8],
     source_len: u64,
-) -> Option<SharedDeclarations> {
-    wire::decode(bytes, Some(source_len))
+) -> Option<(SharedDeclarations, DiagnosticOutline)> {
+    let FileDeclarations::Decoded(core, outline) = wire::decode(bytes, Some(source_len))? else {
+        return None;
+    };
+    Some((core, outline))
 }
 
 #[cfg(test)]
 fn encode_package(value: &PackageDeclIndex) -> Option<Vec<u8>> {
-    wire::encode(value)
+    wire::encode(&package::PackageWire::Borrowed(value, None))
 }
 
-pub(in crate::semantic) fn decode_package(bytes: &[u8]) -> Option<PackageDeclIndex> {
-    wire::decode(bytes, None)
+pub(super) fn decode_package(bytes: &[u8]) -> Option<package::PackageRecord> {
+    match wire::decode(bytes, None)? {
+        package::PackageWire::Decoded(record) => Some(record),
+        package::PackageWire::Borrowed(..) => None,
+    }
 }
 
 wire::wire_fields!(InterfaceSpellings, {

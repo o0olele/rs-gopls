@@ -7,13 +7,13 @@ use crate::test_support::TestProject;
 fn start_build(engine: &mut Engine) {
     assert!(engine.implementation_sources.pending());
     while engine.implementation_sources.build.is_none() {
-        wait_for_idle_step(engine);
+        wait_for_index_step(engine);
         engine.advance_implementation_index().unwrap();
     }
 }
 
-fn wait_for_idle_step(engine: &Engine) {
-    while !engine.implementation_index_ready() {
+fn wait_for_index_step(engine: &Engine) {
+    while !engine.implementation_sources.idle_ready() {
         engine
             .implementation_wake()
             .recv_timeout(Duration::from_secs(10))
@@ -23,7 +23,7 @@ fn wait_for_idle_step(engine: &Engine) {
 
 fn finish_idle(engine: &mut Engine) {
     while engine.implementation_sources.pending() {
-        wait_for_idle_step(engine);
+        wait_for_index_step(engine);
         engine.advance_implementation_index().unwrap();
     }
 }
@@ -112,7 +112,12 @@ fn postings_admit_project_text_and_release_scan_only_dependencies() {
         true,
     );
     finish_idle(&mut engine);
-    let proof = &engine.implementation_sources.postings.as_ref().unwrap().disk_proofs;
+    let proof = &engine
+        .implementation_sources
+        .postings
+        .as_ref()
+        .unwrap()
+        .disk_proofs;
     assert!(proof.get(&path_key(&local)).unwrap().upgrade().is_some());
     assert!(proof.get(&path_key(&sdk)).unwrap().upgrade().is_none());
     assert!(proof.get(&path_key(&module)).unwrap().upgrade().is_none());
@@ -126,7 +131,7 @@ fn queue_idle_probes(engine: &mut Engine) -> Receiver<ProbeJob> {
 
 fn next_idle_probe(engine: &mut Engine, jobs: &Receiver<ProbeJob>) -> ProbeJob {
     while jobs.is_empty() {
-        wait_for_idle_step(engine);
+        wait_for_index_step(engine);
         engine.advance_implementation_index().unwrap();
     }
     jobs.try_recv().unwrap()
@@ -145,7 +150,7 @@ fn finish_controlled_probes(engine: &mut Engine, jobs: &Receiver<ProbeJob>) -> u
             run_idle_probe(job);
             batches += 1;
         }
-        wait_for_idle_step(engine);
+        wait_for_index_step(engine);
         engine.advance_implementation_index().unwrap();
     }
     batches
@@ -524,7 +529,7 @@ fn idle_batches_ready_before_edits_view_upgrades_and_disk_events_publish_nothing
         let job = next_idle_probe(engine, &jobs);
         let cancelled = job.cancelled.clone();
         run_idle_probe(job);
-        assert!(engine.implementation_index_ready());
+        assert!(engine.implementation_sources.idle_ready());
         assert!(engine.implementation_sources.files.is_empty());
         assert_eq!(engine.implementation_sources.background_file_probes, 0);
         cancelled
@@ -815,7 +820,7 @@ fn source_edit_and_view_upgrade_discard_work_before_publication() {
     let production = jobs.try_recv().unwrap();
     let cancelled = production.cancelled.clone();
     production.run();
-    assert!(engine.implementation_index_ready());
+    assert!(engine.implementation_sources.idle_ready());
     assert!(engine.implementation_sources.postings.is_none());
 
     project.write(
@@ -836,6 +841,243 @@ fn source_edit_and_view_upgrade_discard_work_before_publication() {
     assert!(!postings.has_receiver_method("Before"));
     assert!(postings.has_receiver_method("After"));
     assert!(postings.has_receiver_method("TestMethod"));
+    assert!(!engine.implementation_index_ready());
+}
+
+#[test]
+fn idle_postings_wait_for_repaired_overlay_and_quiet_period() {
+    let project = TestProject::new();
+    let initial = "package sample\ntype T struct{}\nfunc (T) Before() {}\nfunc exercise() {}\n";
+    let path = project.write("sample.go", initial);
+    let sibling = project.write("peer.go", "package sample\ntype Peer struct{}\n");
+    let key = path_key(&path);
+    let sibling_key = path_key(&sibling);
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["sample.go", "peer.go"], false),
+    ));
+    engine.open(path.clone(), initial.to_owned(), 1).unwrap();
+    finish_idle(&mut engine);
+    let sibling_spellings = Arc::clone(
+        engine.implementation_sources.files[&sibling_key]
+            .as_ref()
+            .unwrap(),
+    );
+    let (queue, jobs) = bounded(1);
+    engine.implementation_sources.worker.queue = Some(queue);
+
+    for version in 2..=17 {
+        let malformed = initial.replace(
+            "exercise() {}",
+            &format!("exercise() {{ _ = {version} + }}"),
+        );
+        replace_source(&mut engine, &path, &malformed, version);
+        let sources = &engine.implementation_sources;
+        assert_eq!(
+            sources.edited_overlays[&key].state,
+            OverlayPostingsState::Malformed
+        );
+        assert_eq!(
+            sources.edited_overlays[&key].content,
+            engine.state.documents[&key].content_revision
+        );
+        let late = sources.idle_after_edit.unwrap() + Duration::from_secs(1);
+        assert!(engine.implementation_index_deadline(late).is_none());
+        assert!(!engine.implementation_index_ready_at(late));
+        engine.advance_idle_implementation_index_at(late);
+        assert!(engine.implementation_sources.build.is_none());
+        assert!(engine.implementation_sources.probe.is_none());
+        assert!(jobs.is_empty());
+    }
+
+    replace_source(&mut engine, &path, &initial.replace("Before", "After"), 18);
+    let sources = &engine.implementation_sources;
+    assert_eq!(
+        sources.edited_overlays[&key].state,
+        OverlayPostingsState::Parsed
+    );
+    let deadline = sources.idle_after_edit.unwrap();
+    let before = deadline - Duration::from_millis(1);
+    assert_eq!(engine.implementation_index_deadline(before), Some(deadline));
+    assert!(engine.implementation_index_deadline(deadline).is_none());
+    engine.advance_idle_implementation_index_at(before);
+    assert!(engine.implementation_sources.probe.is_none());
+    while engine.implementation_sources.build.is_none() {
+        wait_for_index_step(&engine);
+        engine.advance_idle_implementation_index_at(deadline);
+    }
+    jobs.try_recv().unwrap().run();
+    engine.advance_idle_implementation_index_at(deadline);
+    let sources = &engine.implementation_sources;
+    let postings = sources.postings().unwrap();
+    assert!(postings.has_receiver_method("After"));
+    assert!(!postings.has_receiver_method("Before"));
+    assert!(sources.edited_overlays.is_empty());
+    assert!(Arc::ptr_eq(
+        &sibling_spellings,
+        sources.files[&sibling_key].as_ref().unwrap()
+    ));
+    engine.advance_idle_implementation_index_at(deadline + Duration::from_secs(1));
+    assert!(jobs.is_empty());
+}
+
+#[test]
+fn workspace_replacement_releases_the_idle_hold_for_pruned_overlays() {
+    let original = TestProject::new();
+    let removed = original.write("removed.go", "package sample\ntype Removed struct{}\n");
+    let original_workspace = original.workspace(&["removed.go"], false);
+    let replacement = TestProject::new();
+    replacement.write("current.go", "package sample\ntype Current struct{}\n");
+    let replacement_workspace = replacement.workspace(&["current.go"], false);
+    let cache = SharedDiskCache::default();
+    let now = Instant::now();
+    let mut sources = InterfaceSources::default();
+    sources.retain_workspace(&original_workspace);
+    sources.invalidate_after_edit(
+        &path_key(&removed),
+        &cache,
+        OverlayPostingsRevision {
+            open: 1,
+            content: 2,
+            state: OverlayPostingsState::Parsed,
+        },
+        now,
+    );
+
+    sources.retain_workspace(&original_workspace);
+    assert!(sources.idle_deferred(now));
+    assert_eq!(
+        sources.idle_edit_deadline(now),
+        Some(now + POSTINGS_EDIT_QUIET_PERIOD)
+    );
+
+    sources.retain_workspace(&replacement_workspace);
+    assert!(sources.edited_overlays.is_empty());
+    assert!(!sources.idle_deferred(now));
+    assert!(sources.idle_edit_deadline(now).is_none());
+}
+
+#[test]
+fn pending_edit_transitions_only_when_current_syntax_is_installed() {
+    let project = TestProject::new();
+    let initial = "package sample\ntype T struct{}\nfunc (T) Before() {}\n";
+    let path = project.write("sample.go", initial);
+    let key = path_key(&path);
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["sample.go"], false),
+    ));
+    engine
+        .open(
+            path.clone(),
+            initial.to_owned() + &" ".repeat(source::LARGE_OPEN_BYTES),
+            1,
+        )
+        .unwrap();
+    assert!(engine.document_parse_pending(&path));
+    replace_source(&mut engine, &path, &initial.replace("Before", "After"), 2);
+    let pending = engine.implementation_sources.edited_overlays[&key];
+    assert_eq!(pending.state, OverlayPostingsState::Pending);
+    let late = engine.implementation_sources.idle_after_edit.unwrap() + Duration::from_secs(1);
+    assert!(!engine.implementation_index_ready_at(late));
+    assert!(engine.implementation_index_deadline(late).is_none());
+
+    while engine.document_parse_pending(&path) {
+        let parsed = engine
+            .open_parse_wake()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        engine.complete_open_parse(parsed).unwrap();
+    }
+    let sources = &engine.implementation_sources;
+    let current = sources.edited_overlays[&key];
+    assert_eq!(
+        current,
+        OverlayPostingsRevision {
+            state: OverlayPostingsState::Parsed,
+            ..pending
+        }
+    );
+    let deadline = sources.idle_after_edit.unwrap();
+    assert_eq!(
+        engine.implementation_index_deadline(deadline - Duration::from_millis(1)),
+        Some(deadline)
+    );
+    assert!(engine.implementation_index_ready_at(deadline));
+}
+
+#[test]
+fn explicit_implementation_uses_current_overlay_while_idle_postings_are_held() {
+    let project = TestProject::new();
+    let initial =
+        "package sample\ntype Before struct{}\nfunc (Before) Read() {}\nfunc exercise() {}\n";
+    let contract = project.write(
+        "contract.go",
+        "package sample\ntype Contract interface { Read() }\n",
+    );
+    let path = project.write("receiver.go", initial);
+    let mut engine = Engine::new(project.root.clone());
+    engine.include_tests = true;
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["contract.go", "receiver.go"], true),
+    ));
+    engine.open(path.clone(), initial.to_owned(), 1).unwrap();
+    finish_idle(&mut engine);
+    let malformed = initial
+        .replace("Before", "After")
+        .replace("exercise() {}", "exercise() { _ = }")
+        .replace("type After", "\ntype After");
+    replace_source(&mut engine, &path, &malformed, 2);
+    assert!(engine.implementation_sources.has_unparsed_edits());
+    let QueryProgress::Searching(mut query) = engine
+        .implementation_request(&contract, Position::new(1, 6))
+        .unwrap()
+    else {
+        panic!("expected an explicit implementation query");
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "explicit implementation did not finish"
+        );
+        if query.ready(&engine) {
+            if query.advance(&mut engine).unwrap() {
+                break;
+            }
+        } else {
+            engine
+                .implementation_wake()
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+        }
+    }
+    let current = query.finish();
+    assert_eq!(
+        current,
+        vec![(path, Range::new(Position::new(2, 5), Position::new(2, 10)))]
+    );
+    engine.implementation_cache.clear();
+    let position = Position::new(1, 6);
+    let QueryProgress::Searching(mut exact) = engine.implementations(&contract, position).unwrap()
+    else {
+        panic!("expected an exact implementation search");
+    };
+    exact.package_filter = None;
+    exact.packages = engine
+        .state
+        .workspace
+        .as_ref()
+        .unwrap()
+        .navigation_packages()
+        .map(|package| package.id().to_owned())
+        .collect();
+    while !exact.advance(&mut engine).unwrap() {}
+    assert_eq!(current, exact.finish());
+    assert!(engine.implementation_sources.has_unparsed_edits());
     assert!(!engine.implementation_index_ready());
 }
 

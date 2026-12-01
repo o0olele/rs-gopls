@@ -339,6 +339,56 @@ fn children(engine: &mut Engine, item: &TypeHierarchyItem) -> Vec<String> {
 }
 
 #[test]
+fn subtype_embedding_falls_back_to_current_overlay_while_postings_are_held() {
+    let project = TestProject::new();
+    let before = concat!(
+        "package sample\ntype Base struct{}\ntype Contract interface { Read() }\n",
+        "type Old struct{}\nfunc (Old) Read() {}\nfunc edit() { _ = 1 }\n",
+    );
+    let path = project.write("sample.go", before);
+    let mut engine = Engine::new(project.root.clone());
+    engine.include_tests = true;
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["sample.go"], true),
+    ));
+    engine.open(path.clone(), before.to_owned(), 1).unwrap();
+    let contract = single(prepare_type_hierarchy(&mut engine, &path, Position::new(2, 6)).unwrap());
+    let warm = subtypes(&mut engine, &contract).unwrap();
+    assert_eq!(complete(&mut engine, warm).unwrap()[0].name, "Old");
+    let base = single(prepare_type_hierarchy(&mut engine, &path, Position::new(1, 6)).unwrap());
+
+    let changed = before
+        .replace("Old struct{}", "Current struct{ Base }")
+        .replace("(Old)", "(Current)")
+        .replace("_ = 1", "_ =");
+    engine
+        .edit(
+            &path,
+            &[TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: changed,
+            }],
+            2,
+        )
+        .unwrap();
+    assert!(engine.implementation_sources.pending());
+    assert!(!engine.implementation_index_ready());
+    let fallback = subtypes(&mut engine, &base).unwrap();
+    let items = complete(&mut engine, fallback).unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Current"]
+    );
+    assert_eq!(items[0].selection_range, span(3, 5, 12));
+    assert!(engine.implementation_sources.pending());
+}
+
+#[test]
 fn fixture_types_combine_implementations_with_direct_embedding() {
     let mut engine = fixture_engine();
     let reader = ty(&mut engine, "reader-subtypes");

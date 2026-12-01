@@ -53,6 +53,7 @@ type FileSpellings = HashMap<PathBuf, Option<Arc<InterfaceSpellings>>>;
 type PackageSummaries = HashMap<String, Arc<PackageSpellings>>;
 
 static NEXT_POSTINGS_GENERATION: AtomicU64 = AtomicU64::new(1);
+const POSTINGS_EDIT_QUIET_PERIOD: Duration = Duration::from_millis(400);
 
 pub(in crate::semantic) struct TypePostings {
     pub(super) disk_proofs: Arc<HashMap<PathBuf, CachedNavigationText>>,
@@ -78,6 +79,8 @@ pub(in crate::semantic) struct InterfaceSources {
     postings: Option<Arc<TypePostings>>,
     build: Option<PendingPostings>,
     probe: Option<PendingProbe>,
+    idle_after_edit: Option<Instant>,
+    edited_overlays: HashMap<PathBuf, OverlayPostingsRevision>,
     pub(super) idle_failure: Option<anyhow::Error>,
     worker: PostingsWorker,
     stats: IndexStats,
@@ -87,6 +90,42 @@ pub(in crate::semantic) struct InterfaceSources {
     sync_file_probes: usize,
     #[cfg(test)]
     background_file_probes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OverlayPostingsState {
+    Pending,
+    Malformed,
+    Parsed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::semantic) struct OverlayPostingsRevision {
+    open: u64,
+    content: u64,
+    state: OverlayPostingsState,
+}
+
+impl OverlayPostingsRevision {
+    pub(in crate::semantic) fn pending(open: u64, content: u64) -> Self {
+        Self {
+            open,
+            content,
+            state: OverlayPostingsState::Pending,
+        }
+    }
+
+    pub(in crate::semantic) fn parsed(source: &IndexedSource) -> Self {
+        Self {
+            open: source.open_generation,
+            content: source.content_revision,
+            state: if source.tree.root_node().has_error() {
+                OverlayPostingsState::Malformed
+            } else {
+                OverlayPostingsState::Parsed
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -112,16 +151,80 @@ impl InterfaceSources {
         &mut self,
         key: &Path,
         cache: &SharedDiskCache,
+        revision: OverlayPostingsRevision,
+        now: Instant,
     ) {
-        self.invalidate_with(key, Some(cache));
+        if self.invalidate_with(key, Some(cache)) || self.owners.is_empty() {
+            self.defer_edited_overlay(key, revision, now);
+        }
     }
 
-    fn invalidate_with(&mut self, key: &Path, reclaimer: Option<&SharedDiskCache>) {
+    pub(in crate::semantic) fn replace_overlay(
+        &mut self,
+        key: &Path,
+        revision: OverlayPostingsRevision,
+        now: Instant,
+    ) {
+        // A pending edit owns the idle hold until its replacement syntax is installed.
+        if let Some(edited) = self.edited_overlays.get(key) {
+            if (revision.open, revision.content) < (edited.open, edited.content) {
+                return;
+            }
+            self.defer_edited_overlay(key, revision, now);
+        }
+        self.invalidate(key);
+    }
+
+    pub(in crate::semantic) fn update_equivalent_overlay(
+        &mut self,
+        key: &Path,
+        revision: OverlayPostingsRevision,
+    ) {
+        if let Some(edited) = self.edited_overlays.get_mut(key) {
+            *edited = revision;
+        }
+    }
+
+    pub(in crate::semantic) fn close_overlay(&mut self, key: &Path) {
+        self.edited_overlays.remove(key);
+        if self.edited_overlays.is_empty() {
+            self.idle_after_edit = None;
+        }
+        self.invalidate(key);
+    }
+
+    fn defer_edited_overlay(
+        &mut self,
+        key: &Path,
+        revision: OverlayPostingsRevision,
+        now: Instant,
+    ) {
+        self.idle_after_edit = Some(now + POSTINGS_EDIT_QUIET_PERIOD);
+        self.edited_overlays.insert(key.to_owned(), revision);
+    }
+
+    pub(super) fn idle_edit_deadline(&self, now: Instant) -> Option<Instant> {
+        self.idle_after_edit
+            .filter(|deadline| *deadline > now && !self.has_unparsed_edits())
+    }
+
+    pub(super) fn idle_deferred(&self, now: Instant) -> bool {
+        self.idle_after_edit.is_some_and(|deadline| deadline > now) || self.has_unparsed_edits()
+    }
+
+    fn has_unparsed_edits(&self) -> bool {
+        self.edited_overlays
+            .values()
+            .any(|revision| revision.state != OverlayPostingsState::Parsed)
+    }
+
+    fn invalidate_with(&mut self, key: &Path, reclaimer: Option<&SharedDiskCache>) -> bool {
         let owners = self
             .owners
             .get(key)
             .or_else(|| key.parent().and_then(|dir| self.directories.get(dir)));
-        if owners.is_some() {
+        let affected = owners.is_some();
+        if affected {
             self.build = None;
             self.probe = None;
             if let Some(mut retired) = self.postings.take() {
@@ -148,7 +251,9 @@ impl InterfaceSources {
         if self.files.contains_key(key) {
             Arc::make_mut(&mut self.files).remove(key);
         }
-        Arc::make_mut(&mut self.disk_proofs).remove(key);
+        if self.disk_proofs.contains_key(key) {
+            Arc::make_mut(&mut self.disk_proofs).remove(key);
+        }
         self.disk_stamps.remove(key);
         for id in owners.into_iter().flatten() {
             if self.pending.front() == Some(id) {
@@ -158,6 +263,7 @@ impl InterfaceSources {
                 self.pending.push_back(id.clone());
             }
         }
+        affected
     }
 
     pub(in crate::semantic) fn retain_workspace(&mut self, workspace: &Workspace) {
@@ -209,6 +315,15 @@ impl InterfaceSources {
         Arc::make_mut(&mut self.disk_proofs).retain(|key, _| self.owners.contains_key(key));
         self.disk_stamps
             .retain(|key, _| self.owners.contains_key(key));
+        self.edited_overlays.retain(|key, _| {
+            self.owners.contains_key(key)
+                || key
+                    .parent()
+                    .is_some_and(|dir| self.directories.contains_key(dir))
+        });
+        if self.edited_overlays.is_empty() {
+            self.idle_after_edit = None;
+        }
     }
 
     pub(in crate::semantic) fn pending(&self) -> bool {
@@ -396,6 +511,13 @@ impl InterfaceSources {
             }
             self.postings = Some(Arc::new(result.index));
             self.build = None;
+            // Non-equivalent edits drop the producer before it can publish. A
+            // newer equivalent overlay still has the spellings in this table.
+            self.edited_overlays
+                .retain(|_, revision| revision.state != OverlayPostingsState::Parsed);
+            if self.edited_overlays.is_empty() {
+                self.idle_after_edit = None;
+            }
             (result.duration, result.finished)
         });
         if let Some(started) = started {

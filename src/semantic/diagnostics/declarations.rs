@@ -6,7 +6,6 @@ use super::*;
 use crate::scope::{initializer_at, receiver_type_parameters};
 use crate::semantic::completion::render::package_name;
 use crate::semantic::index::draft_files;
-use crate::semantic::package_index::PackageDeclFile;
 use crate::semantic::source::EditorNames;
 use crate::symbols::{DiagnosticOutline, OutlineKind};
 use crate::workspace::path_key;
@@ -695,32 +694,34 @@ pub(in crate::semantic) struct DiagnosticPackageNames {
 
 impl DiagnosticPackageNames {
     pub(in crate::semantic) fn collect(
-        files: &[PackageDeclFile],
+        files: &[PathBuf],
         package_name: &str,
-        cancelled: &AtomicBool,
+        cancelled: Option<&AtomicBool>,
+        mut outline: impl FnMut(&Path) -> Result<Option<Arc<DiagnosticOutline>>>,
     ) -> Result<Self> {
-        let mut files: Vec<_> = files.iter().collect();
-        files.sort_by(|left, right| left.key.cmp(&right.key));
+        let mut files: Vec<_> = files.iter().map(|path| (path_key(path), path)).collect();
+        files.sort_by(|left, right| left.0.cmp(&right.0));
         let mut globals = HashMap::new();
         let mut first_globals = HashMap::new();
         let mut first_methods = HashMap::<String, HashMap<String, usize>>::new();
         let mut direct_fields = HashMap::<String, HashSet<String>>::new();
         let mut paths = Vec::with_capacity(files.len());
         let mut incomplete = false;
-        for file in files {
-            checkpoint(Some(cancelled))?;
-            let outline = &file.declarations.outline;
-            if !file.declarations.reliable_declarations
-                || outline.package.as_deref() != Some(package_name)
-            {
+        for (key, file) in files {
+            checkpoint(cancelled)?;
+            let Some(outline) = outline(file)? else {
+                incomplete = true;
+                continue;
+            };
+            if outline.package.as_deref() != Some(package_name) {
                 incomplete = true;
                 continue;
             }
             let index = paths.len();
-            paths.push(file.key.clone());
+            paths.push(key);
             for (i, symbol) in outline.declarations.iter().enumerate() {
                 if i & 255 == 0 {
-                    checkpoint(Some(cancelled))?;
+                    checkpoint(cancelled)?;
                 }
                 if let Some(receiver) = &symbol.receiver {
                     first_methods
@@ -736,7 +737,7 @@ impl DiagnosticPackageNames {
                     let fields = direct_fields.entry(symbol.name.clone()).or_default();
                     for (i, field) in symbol.direct_fields.iter().enumerate() {
                         if i & 255 == 0 {
-                            checkpoint(Some(cancelled))?;
+                            checkpoint(cancelled)?;
                         }
                         fields.insert(field.clone());
                     }
@@ -808,20 +809,38 @@ fn package_declarations(analysis: &mut Analysis<'_, '_, '_>) -> Result<()> {
         .resolver
         .indexes
         .indexed_declarations(analysis.source)?;
+    let cache = analysis.resolver.indexes.shared_disk;
+    let outline =
+        cache.indexed_diagnostic_outline(&current, analysis.source, analysis.cancelled)?;
     let Some(index) = analysis
         .resolver
         .indexes
         .prepare_package_index(analysis.package)?
     else {
-        return package_declarations_linear(analysis, &current.outline);
+        return package_declarations_linear(analysis, &outline);
     };
 
     let key = path_key(&analysis.source.path);
-    let names = &index.diagnostics;
+    let names = if let Some(names) = cache.cached_package_diagnostics(&index) {
+        names
+    } else {
+        let names = DiagnosticPackageNames::collect(
+            &index.files,
+            analysis.package.name(),
+            analysis.cancelled,
+            |file| {
+                if path_key(file) == key {
+                    return Ok(current.reliable_declarations.then(|| Arc::clone(&outline)));
+                }
+                analysis.resolver.indexes.diagnostic_outline(file)
+            },
+        )?;
+        cache.remember_package_diagnostics(&index, names)
+    };
     analysis.locals.globals = names.globals.clone();
     analysis.locals.incomplete_package = names.incomplete;
     let mut seen = HashSet::new();
-    for (i, symbol) in current.outline.declarations.iter().enumerate() {
+    for (i, symbol) in outline.declarations.iter().enumerate() {
         if i & 255 == 0 {
             checkpoint(analysis.cancelled)?;
         }
@@ -879,16 +898,12 @@ fn package_declarations_linear(
         let file_outline = if path == key {
             outline
         } else {
-            let Some(declarations) = analysis.resolver.indexes.declaration_source(file)? else {
+            let Some(sibling_outline) = analysis.resolver.indexes.diagnostic_outline(file)? else {
                 analysis.locals.incomplete_package = true;
                 continue;
             };
-            if !declarations.reliable_declarations {
-                analysis.locals.incomplete_package = true;
-                continue;
-            }
-            sibling = declarations;
-            &sibling.outline
+            sibling = sibling_outline;
+            &sibling
         };
         if file_outline.package.as_deref() != Some(analysis.package.name()) {
             analysis.locals.incomplete_package = true;

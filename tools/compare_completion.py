@@ -102,6 +102,7 @@ class CaseMeasurements:
     timings: dict
     matched_samples: list = field(default_factory=list)
     divergent_samples: list = field(default_factory=list)
+    truncated_samples: list = field(default_factory=list)
     rs_gopls_results: list = field(default_factory=list)
     result_indexes: dict = field(default_factory=dict)
     warmup_errors: list = field(default_factory=list)
@@ -135,7 +136,7 @@ class CaseMeasurements:
     def record(self, comparison, phase, index=None):
         goland_ms, goland_result, reason = self.goland_sample(phase, index)
         warmups_failed = phase != "first" and bool(self.warmup_errors)
-        matched = comparison.matched and reason is None and not warmups_failed
+        matched = comparison.matched and not comparison.is_incomplete and reason is None and not warmups_failed
         sample = {
             "phase": phase, "index": index, "matched": matched, "goland_ms": goland_ms,
             "rs_gopls_ms": comparison.completion_ms, "rs_gopls_resolve_ms": comparison.resolve_ms,
@@ -152,7 +153,8 @@ class CaseMeasurements:
                           rs_gopls_result=self.result_indexes[digest])
             if warmups_failed:
                 sample["rs_gopls_reason"] = "rs_gopls_warmup_failed"
-            self.divergent_samples.append(sample)
+            samples = self.truncated_samples if comparison.is_incomplete else self.divergent_samples
+            samples.append(sample)
         else:
             self.matched_samples.append(sample)
 
@@ -208,6 +210,7 @@ def measure(args, corpus, bench, environment, report):
                 "position": expected.params["position"], "post_edit_position": edited.params["position"],
                 "goland_results": results, "rs_gopls_results": measurements.rs_gopls_results,
                 "matched_samples": measurements.matched_samples, "divergent_samples": measurements.divergent_samples,
+                "truncated_samples": measurements.truncated_samples,
                 "goland_rejected_warmups": row["rejectedWarmups"],
                 "goland_repeat_order_changes": row["orderChanges"],
                 "rs_gopls_warmup_errors": measurements.warmup_errors,
@@ -218,8 +221,8 @@ def measure(args, corpus, bench, environment, report):
             with buffers.replay(expected.query):
                 for index in range(bench["warmupRuns"]):
                     try:
-                        completion_items(client.request(COMPLETION, **expected.params))
-                    except (OSError, RuntimeError, ValueError) as exc:
+                        expected.read_candidates(completion_items(client.request(COMPLETION, **expected.params)))
+                    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
                         measurements.warmup_errors.append({"index": index, "message": str(exc)})
                 for index in range(bench["sampleRuns"]):
                     measurements.record(expected.request(client), "warm", index)
@@ -237,12 +240,14 @@ def common_summary(cases):
     for phase in PHASES:
         matched = [sample for case in cases for sample in case["matched_samples"] if sample["phase"] == phase]
         divergent_count = sum(sample["phase"] == phase for case in cases for sample in case["divergent_samples"])
+        truncated = [sample for case in cases for sample in case["truncated_samples"] if sample["phase"] == phase]
         verified = [
             sample for case in cases for sample in (*case["matched_samples"], *case["divergent_samples"])
             if sample["phase"] == phase and not sample["rs_gopls_failure"]
         ]
         summary[phase] = {
-            "samples": len(matched) + divergent_count, "matched": len(matched), "divergent": divergent_count,
+            "samples": len(matched) + divergent_count + len(truncated),
+            "matched": len(matched), "divergent": divergent_count, "truncated": len(truncated),
             "goland": summarize([sample["goland_ms"] for sample in matched]),
             "rs_gopls": summarize([sample["rs_gopls_ms"] for sample in matched]),
             "rs_gopls_resolve": summarize([
@@ -250,6 +255,9 @@ def common_summary(cases):
             ]),
             "rs_gopls_resolve_verified": summarize([
                 sample["rs_gopls_resolve_ms"] for sample in verified if sample["rs_gopls_resolve_ms"] is not None
+            ]),
+            "rs_gopls_truncated": summarize([
+                sample["rs_gopls_ms"] for sample in truncated if not sample["rs_gopls_failure"]
             ]),
         }
     return summary
@@ -293,6 +301,8 @@ def main(argv=None):
                                           "as the first query, with UTF-16 ranges shifted after edits. Acceptance "
                                           "text comes from separate capture probes. Repeat variants record their "
                                           "indices and complete results.",
+                "truncated": "Incomplete responses are reported separately from complete paired timings. "
+                             "Only verified incomplete responses contribute to truncated rs-gopls percentiles.",
             },
             "cases": [],
         }
@@ -302,13 +312,16 @@ def main(argv=None):
             report["run_error"] = str(exc)
         report["common"] = common_summary(report["cases"])
         report["failed_samples"] = sum(
-            sample["rs_gopls_failure"] for case in report["cases"] for sample in case["divergent_samples"]
+            sample["rs_gopls_failure"] for case in report["cases"]
+            for sample in (*case["divergent_samples"], *case["truncated_samples"])
         )
         if args.json_out:
             write_report(args.json_out, report)
         for phase, stats in report["common"].items():
-            print(f"{phase}: {stats['matched']}/{stats['samples']} matched, {stats['divergent']} divergent")
-            for side in ("goland", "rs_gopls", "rs_gopls_resolve", "rs_gopls_resolve_verified"):
+            complete = stats["samples"] - stats["truncated"]
+            print(f"{phase}: {stats['matched']}/{complete} complete matched, {stats['divergent']} divergent, "
+                  f"{stats['truncated']} truncated")
+            for side in ("goland", "rs_gopls", "rs_gopls_resolve", "rs_gopls_resolve_verified", "rs_gopls_truncated"):
                 values = stats[side]
                 if values["count"]:
                     print(f"  {side}: P50 {values['p50_ms']:.3f} ms, P95 {values['p95_ms']:.3f} ms "

@@ -54,17 +54,32 @@ impl SharedDiskCache {
         stub_checked: bool,
     ) -> Result<PreparedDeclarations> {
         let key = ContentKey::new(&text);
+        if let Some(core) = self.cached_core_for_bytes(
+            path,
+            key.fingerprint(),
+            &text.text,
+            text.read_ticket.as_ref(),
+        ) {
+            return Ok(PreparedDeclarations::from_text(
+                path,
+                core,
+                text,
+                key.fingerprint(),
+            ));
+        }
         let mut produced = false;
         let declarations =
             self.project_declarations(path, &key, cancelled, probe, inline, |slot, trace| {
                 produced = true;
                 // A postings or exact read has already checked this file's
                 // Stub. Revisit it when another reader has since offered one.
-                let ticket = text.read_ticket.as_ref().filter(|ticket| {
-                    !stub_checked || self.has_pending_or_ready_file_stub(&ticket.key)
-                });
+                let ticket = text.read_ticket.clone();
+                let probe_stub = !stub_checked
+                    || ticket
+                        .as_ref()
+                        .is_some_and(|ticket| self.has_pending_or_ready_file_stub(&ticket.key));
                 let produce =
-                    self.declaration_job(path.to_owned(), key.clone(), ticket.cloned(), trace);
+                    self.declaration_job(path.to_owned(), key.clone(), ticket, probe_stub, trace);
                 Self::dispatch_parse(parser, slot, trace, produce)
             })?;
         let mut prepared =
@@ -79,6 +94,12 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Arc<SharedDeclarations>> {
         let key = ContentKey::for_source(source);
+        if let ContentKey::Disk { .. } = &key
+            && let Some(core) =
+                self.cached_core_for_bytes(&source.path, key.fingerprint(), &source.text, None)
+        {
+            return Ok(core);
+        }
         self.project_declarations(&source.path, &key, cancelled, None, false, |slot, trace| {
             let abort = self.abort_parse(&key, DeclarationProducer::Stub);
             let produce = move |source: &IndexedSource, cache: &Self, key: &ContentKey| {
@@ -186,7 +207,13 @@ impl SharedDiskCache {
                 }
                 SourceRequest::Produce(flight) => {
                     let _parse = sample(probe, |counts| &mut counts.parse);
-                    let produce = self.full_job(path.to_owned(), key.clone(), flight.trace, "full");
+                    let produce = self.full_job(
+                        path.to_owned(),
+                        key.clone(),
+                        text.read_ticket.clone(),
+                        flight.trace,
+                        "full",
+                    );
                     Self::dispatch_parse(parser, slot, flight.trace, produce)?;
                     record(probe, |counts| counts.ast_parses += 1);
                     diagnostic_cold_parse(path);
@@ -222,13 +249,14 @@ impl SharedDiskCache {
         path: PathBuf,
         key: ContentKey,
         ticket: Option<FileReadTicket>,
+        probe_stub: bool,
         trace: Option<FlightTrace>,
     ) -> impl FnOnce(&mut Parser) + Send + 'static {
         let cache = self.clone();
         let abort = self.abort_parse(&key, DeclarationProducer::Stub);
         move |parser| {
             let mut abort = abort;
-            cache.produce_declarations(parser, &path, &key, ticket.as_ref(), trace);
+            cache.produce_declarations(parser, &path, &key, ticket.as_ref(), probe_stub, trace);
             abort.0.take();
         }
     }
@@ -237,6 +265,7 @@ impl SharedDiskCache {
         &self,
         path: PathBuf,
         key: ContentKey,
+        ticket: Option<FileReadTicket>,
         trace: Option<FlightTrace>,
         parse_mode: &'static str,
     ) -> impl FnOnce(&mut Parser) + Send + 'static {
@@ -244,7 +273,7 @@ impl SharedDiskCache {
         let abort = self.abort_parse(&key, DeclarationProducer::Full);
         move |parser| {
             let mut abort = abort;
-            cache.produce_full(parser, &path, &key, trace, parse_mode);
+            cache.produce_full(parser, &path, &key, ticket.as_ref(), trace, parse_mode);
             abort.0.take();
         }
     }
@@ -294,6 +323,7 @@ impl SharedDiskCache {
         path: &Path,
         key: &ContentKey,
         ticket: Option<&FileReadTicket>,
+        probe_stub: bool,
         trace: Option<FlightTrace>,
     ) {
         let producer = DeclarationProducer::Stub;
@@ -303,14 +333,24 @@ impl SharedDiskCache {
             let result = trace::measure(trace, FlightPhase::Index, None, || {
                 self.collect_declarations(path, &source)
             });
-            self.publish_declarations(path, key, producer, result, trace);
+            self.publish_disk_declarations(path, key, ticket, producer, result, None, false, trace);
             return;
         }
 
-        if let Some(ticket) = ticket
+        if probe_stub
+            && let Some(ticket) = ticket
             && let Some(prepared) = self.hydrate_file_stub(path, key, ticket)
         {
-            self.publish_declarations(path, key, producer, Ok(prepared.declarations), trace);
+            self.publish_disk_declarations(
+                path,
+                key,
+                prepared.ticket.as_ref().or(Some(ticket)),
+                producer,
+                Ok(prepared.declarations),
+                prepared.persistent_spellings.as_ref(),
+                true,
+                trace,
+            );
             return;
         }
 
@@ -356,12 +396,15 @@ impl SharedDiskCache {
                 _ => Ok(None),
             });
         match projected {
-            Ok(None) => self.fallback_to_full(parser, path, key, trace),
-            result => self.publish_declarations(
+            Ok(None) => self.fallback_to_full(parser, path, key, ticket, trace),
+            result => self.publish_disk_declarations(
                 path,
                 key,
+                ticket,
                 producer,
                 result.map(|declarations| declarations.expect("successful projection")),
+                None,
+                false,
                 trace,
             ),
         }
@@ -372,6 +415,7 @@ impl SharedDiskCache {
         parser: &mut Parser,
         path: &Path,
         key: &ContentKey,
+        ticket: Option<&FileReadTicket>,
         trace: Option<FlightTrace>,
     ) {
         let (full, fallback_trace) = {
@@ -407,11 +451,21 @@ impl SharedDiskCache {
             let result = trace::measure(trace, FlightPhase::Index, None, || {
                 self.collect_declarations(path, &source)
             });
-            self.publish_declarations(path, key, DeclarationProducer::Stub, result, trace);
+            self.publish_disk_declarations(
+                path,
+                key,
+                ticket,
+                DeclarationProducer::Stub,
+                result,
+                None,
+                false,
+                trace,
+            );
         } else {
             self.full_job(
                 path.to_owned(),
                 key.clone(),
+                ticket.cloned(),
                 fallback_trace,
                 "fallback_full",
             )(parser);
@@ -435,6 +489,7 @@ impl SharedDiskCache {
         parser: &mut Parser,
         path: &Path,
         key: &ContentKey,
+        ticket: Option<&FileReadTicket>,
         trace: Option<FlightTrace>,
         parse_mode: &'static str,
     ) {
@@ -487,6 +542,8 @@ impl SharedDiskCache {
                 }
             }
         }
+        let mut large = None;
+        let mut files = None;
         let mut declarations =
             if let Some((DeclarationProducer::Full, flight)) = &loads.declarations {
                 let declarations_trace = flight.trace;
@@ -494,17 +551,36 @@ impl SharedDiskCache {
                 if let Some((declarations, full)) = declarations_trace.zip(trace) {
                     declarations.handoff(full);
                 }
-                let declarations = match source {
-                    Some(source) => {
+                let cached = (!recovery)
+                    .then(|| {
+                        self.cached_core_for_bytes(path, key.fingerprint(), key.disk_text(), ticket)
+                    })
+                    .flatten();
+                let declarations = match (cached, source) {
+                    (Some(declarations), _) => Ok(declarations),
+                    (None, Some(source)) => {
                         trace::measure(declarations_trace, FlightPhase::Index, None, || {
                             self.collect_declarations(path, &source)
                         })
                     }
-                    None => Err(anyhow::anyhow!(
+                    (None, None) => Err(anyhow::anyhow!(
                         "full Go parse failed: {:#}",
                         result.as_ref().err().unwrap()
                     )),
                 };
+                if let (Some(ticket), Ok(core)) = (ticket, &declarations) {
+                    large = self.prepare_large_core(
+                        path,
+                        ticket,
+                        Some(key.disk_text()),
+                        core,
+                        None,
+                        declarations_trace,
+                    );
+                    if large.is_some() {
+                        files = Some(self.files.lock().unwrap());
+                    }
+                }
                 let declarations =
                     Self::weigh_declarations(path, key, declarations, declarations_trace);
                 parsed = self.parsed.lock().unwrap();
@@ -522,8 +598,13 @@ impl SharedDiskCache {
             retired_full = parsed.cached.insert(key.clone(), revision.clone(), weight);
             revision
         });
+        let mut retired_large = Retired::empty();
         let published =
-            parsed.publish_declarations(key, DeclarationProducer::Full, &mut declarations);
+            parsed.publish_declarations(key, DeclarationProducer::Full, &mut declarations, || {
+                if let (Some(files), Some(large)) = (&mut files, large) {
+                    retired_large = files.publish_large_core(large, false);
+                }
+            });
         let full = parsed
             .loading
             .get(key)
@@ -532,6 +613,8 @@ impl SharedDiskCache {
         full.finish(result);
         let _retired_flights = parsed.retire_flights(key);
         drop(parsed);
+        drop(files);
+        retired_large.report(CacheKind::LargeDeclarations);
         retired_full.report(CacheKind::FullAst);
         if let Some(published) = published {
             published.report();
@@ -547,12 +630,44 @@ impl SharedDiskCache {
         result: Result<Arc<SharedDeclarations>>,
         trace: Option<FlightTrace>,
     ) {
+        self.publish_disk_declarations(path, key, None, producer, result, None, false, trace);
+    }
+
+    fn publish_disk_declarations(
+        &self,
+        path: &Path,
+        key: &ContentKey,
+        ticket: Option<&FileReadTicket>,
+        producer: DeclarationProducer,
+        result: Result<Arc<SharedDeclarations>>,
+        spellings: Option<
+            &Arc<crate::semantic::implementation::interface_probe::InterfaceSpellings>,
+        >,
+        hydrated: bool,
+        trace: Option<FlightTrace>,
+    ) {
+        let large = match (ticket, &result) {
+            (Some(ticket), Ok(core)) => {
+                self.prepare_large_core(path, ticket, Some(key.disk_text()), core, spellings, trace)
+            }
+            _ => None,
+        };
+        // Acquire proof before either lock. Publish the detached core only if
+        // this flight remains the producer, before any subscriber can resume.
+        let mut files = large.as_ref().map(|_| self.files.lock().unwrap());
         let mut result = Some(Self::weigh_declarations(path, key, result, trace));
+        let mut retired_large = Retired::empty();
         let published =
             self.parsed
                 .lock()
                 .unwrap()
-                .publish_declarations(key, producer, &mut result);
+                .publish_declarations(key, producer, &mut result, || {
+                    if let (Some(files), Some(large)) = (&mut files, large) {
+                        retired_large = files.publish_large_core(large, hydrated);
+                    }
+                });
+        drop(files);
+        retired_large.report(CacheKind::LargeDeclarations);
         if let Some(published) = published {
             published.report();
         }
@@ -567,46 +682,73 @@ impl SharedDiskCache {
         result.map(|declarations| {
             let source = key.source_capacity();
             let weight = declarations.cache_weight().saturating_add(source);
-            if weight > LARGE_DECLARATION_ITEM_BYTES && telemetry::enabled() {
-                let core = declarations.weights();
-                if let Some(summary) = telemetry::cache_summary() {
-                    let largest = [
-                        ("source_capacity", source),
-                        ("file_index", core.index),
-                        ("diagnostic_outline", core.outline),
-                        ("other_declarations", core.remaining),
-                    ]
-                    .into_iter()
-                    .max_by_key(|(_, bytes)| *bytes)
-                    .unwrap();
-                    summary.reject(telemetry::Rejection {
-                        cache: CacheKind::LargeDeclarations,
-                        object: telemetry::object_key(&path_key(path)),
-                        weight,
-                        limit: LARGE_DECLARATION_ITEM_BYTES,
-                        size: telemetry::RejectionSize::SourceCapacity(source),
-                        largest,
-                        flight_id: trace.map(FlightTrace::id),
-                    });
-                } else if telemetry::verbose() {
-                    telemetry::event!("shared_disk_lru", {
-                        "cache": "large_declarations",
-                        "reason": "oversized_reject",
-                        "count": 1,
-                        "document": telemetry::path_key(&path_key(path)),
-                        "weight_bytes": weight,
-                        "limit_bytes": LARGE_DECLARATION_ITEM_BYTES,
-                        "weight_parts": {
-                            "source_capacity": source,
-                            "file_index": core.index,
-                            "diagnostic_outline": core.outline,
-                            "other_declarations": core.remaining,
-                        },
-                    });
-                }
+            if matches!(key, ContentKey::Overlay { .. }) && weight > LARGE_DECLARATION_ITEM_BYTES {
+                Self::report_declaration_rejection(
+                    path,
+                    &declarations,
+                    weight,
+                    LARGE_DECLARATION_ITEM_BYTES,
+                    trace,
+                );
             }
             (declarations, weight)
         })
+    }
+
+    pub(super) fn report_large_core_rejection(
+        path: &Path,
+        core: &SharedDeclarations,
+        weight: usize,
+        trace: Option<FlightTrace>,
+    ) {
+        Self::report_declaration_rejection(path, core, weight, LARGE_CORE_ITEM_BYTES, trace);
+    }
+
+    fn report_declaration_rejection(
+        path: &Path,
+        core: &SharedDeclarations,
+        weight: usize,
+        limit: usize,
+        trace: Option<FlightTrace>,
+    ) {
+        if !telemetry::enabled() {
+            return;
+        }
+        let core = core.weights();
+        let key = weight.saturating_sub(core.index.saturating_add(core.remaining));
+        if let Some(summary) = telemetry::cache_summary() {
+            let largest = [
+                ("file_index", core.index),
+                ("other_declarations", core.remaining),
+            ]
+            .into_iter()
+            .max_by_key(|(_, bytes)| *bytes)
+            .unwrap();
+            summary.reject(telemetry::Rejection {
+                cache: CacheKind::LargeDeclarations,
+                object: telemetry::object_key(&path_key(path)),
+                weight,
+                limit,
+                size: telemetry::RejectionSize::SourceCapacity(0),
+                largest,
+                flight_id: trace.map(FlightTrace::id),
+            });
+        } else if telemetry::verbose() {
+            telemetry::event!("shared_disk_lru", {
+                "cache": "large_declarations",
+                "reason": "oversized_reject",
+                "count": 1,
+                "document": telemetry::path_key(&path_key(path)),
+                "weight_bytes": weight,
+                "limit_bytes": limit,
+                "weight_parts": {
+                    "source_capacity": 0,
+                    "file_index": core.index,
+                    "other_declarations": core.remaining,
+                    "cache_key": key,
+                },
+            });
+        }
     }
 }
 
@@ -670,6 +812,7 @@ impl Parsed {
         key: &ContentKey,
         producer: DeclarationProducer,
         result: &mut Option<Result<(Arc<SharedDeclarations>, usize)>>,
+        publish_detached_core: impl FnOnce(),
     ) -> Option<DeclarationPublication> {
         let loads = self.loading.get_mut(key)?;
         if loads
@@ -687,7 +830,11 @@ impl Parsed {
             if !self.overlays.admits(key) {
                 return declarations;
             }
-            if weight <= LARGE_DECLARATION_ITEM_BYTES {
+            publish_detached_core();
+            if weight <= DECLARATION_ITEM_BYTES
+                || (matches!(key, ContentKey::Overlay { .. })
+                    && weight <= LARGE_DECLARATION_ITEM_BYTES)
+            {
                 let projection = if declarations.reliable_package_scope {
                     DeclarationProjection::Reliable(declarations.clone())
                 } else {

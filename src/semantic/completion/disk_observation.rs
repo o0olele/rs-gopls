@@ -83,7 +83,8 @@ fn directory_entries(path: &Path) -> Option<DirectoryEntries> {
 mod change_watch {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use std::sync::mpsc::{self, Sender, SyncSender};
+    use std::thread;
     use std::time::SystemTime;
 
     #[link(name = "kernel32")]
@@ -99,17 +100,51 @@ mod change_watch {
     // File name, directory name, size, last write, creation.
     const CONTENT_CHANGES: u32 = 0x5b;
 
-    /// Rearming and consuming a signal are serialized so two callers cannot
-    /// disagree about the revision that a signaled handle invalidates.
     pub(in crate::semantic) struct DirectoryWatch {
-        handle: isize,
-        path: PathBuf,
-        created: SystemTime,
-        generation: Mutex<Option<u64>>,
+        poll: Sender<SyncSender<Option<u64>>>,
     }
 
     impl DirectoryWatch {
         pub(in crate::semantic) fn new(path: &Path) -> Option<Self> {
+            let path = path.to_owned();
+            let (poll, requests) = mpsc::channel::<SyncSender<Option<u64>>>();
+            let (ready, started) = mpsc::sync_channel(0);
+            thread::Builder::new()
+                .name("go-sdk-watch".into())
+                .spawn(move || {
+                    // Windows signals the pending notification if the thread
+                    // that armed it exits. Inventory's thread is short-lived;
+                    // keep both arming and polling on this watch's own thread.
+                    let Some(mut watch) = NativeWatch::new(path) else {
+                        let _ = ready.send(false);
+                        return;
+                    };
+                    if ready.send(true).is_ok() {
+                        for reply in requests {
+                            let _ = reply.send(watch.generation());
+                        }
+                    }
+                })
+                .ok()?;
+            started.recv().ok()?.then_some(Self { poll })
+        }
+
+        pub(in crate::semantic) fn generation(&self) -> Option<u64> {
+            let (reply, received) = mpsc::sync_channel(1);
+            self.poll.send(reply).ok()?;
+            received.recv().ok().flatten()
+        }
+    }
+
+    struct NativeWatch {
+        handle: isize,
+        path: PathBuf,
+        created: SystemTime,
+        generation: Option<u64>,
+    }
+
+    impl NativeWatch {
+        fn new(path: PathBuf) -> Option<Self> {
             let created = path.symlink_metadata().ok()?.created().ok()?;
             let wide_path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
             // SAFETY: The nul-terminated buffer lives for the call.
@@ -117,43 +152,42 @@ mod change_watch {
                 unsafe { FindFirstChangeNotificationW(wide_path.as_ptr(), 1, CONTENT_CHANGES) };
             (handle != -1).then(|| Self {
                 handle,
-                path: path.to_owned(),
+                path,
                 created,
-                generation: Mutex::new(Some(0)),
+                generation: Some(0),
             })
         }
 
-        pub(in crate::semantic) fn generation(&self) -> Option<u64> {
-            let mut generation = self.generation.lock().unwrap();
-            let current = (*generation)?;
+        fn generation(&mut self) -> Option<u64> {
+            let current = self.generation?;
             if self.path.symlink_metadata().ok().and_then(|metadata| {
                 let direct_directory = metadata.is_dir() && !metadata.is_symlink();
                 direct_directory.then(|| metadata.created().ok()).flatten()
             }) != Some(self.created)
             {
-                *generation = None;
+                self.generation = None;
                 return None;
             }
             // SAFETY: The handle remains open for the lifetime of self.
             match unsafe { WaitForSingleObject(self.handle, 0) } {
                 WAIT_TIMEOUT => Some(current),
                 WAIT_OBJECT_0 => {
-                    *generation = if unsafe { FindNextChangeNotification(self.handle) } != 0 {
+                    self.generation = if unsafe { FindNextChangeNotification(self.handle) } != 0 {
                         current.checked_add(1)
                     } else {
                         None
                     };
-                    *generation
+                    self.generation
                 }
                 _ => {
-                    *generation = None;
+                    self.generation = None;
                     None
                 }
             }
         }
     }
 
-    impl Drop for DirectoryWatch {
+    impl Drop for NativeWatch {
         fn drop(&mut self) {
             // SAFETY: This instance owns the change notification handle.
             unsafe { FindCloseChangeNotification(self.handle) };
@@ -185,6 +219,16 @@ mod tests {
     use crate::test_support::TestProject;
 
     use super::*;
+
+    #[test]
+    fn sdk_watch_remains_current_after_inventory_thread_exits() {
+        let project = TestProject::new();
+        let root = project.root.clone();
+        let watch = std::thread::spawn(move || DirectoryWatch::new(&root).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(watch.generation(), Some(0));
+    }
 
     #[test]
     fn native_subtree_watch_reports_changes_and_rearms() {

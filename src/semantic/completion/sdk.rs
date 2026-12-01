@@ -67,6 +67,12 @@ impl Catalog {
         Arc::clone(&self.data.lock().unwrap().packages)
     }
 
+    fn source_watch_is_current(&self) -> bool {
+        self.watch
+            .as_ref()
+            .is_none_or(|watch| watch.generation() == Some(0))
+    }
+
     pub(super) fn with_data<T>(
         &self,
         f: impl FnOnce(&[Arc<Importable>], &HashMap<Arc<Path>, FileNames>) -> T,
@@ -250,6 +256,7 @@ impl Inventory {
             .zip(inputs)
             .is_some_and(|((root, catalog), inputs)| {
                 catalog.stats.method != "unavailable"
+                    && catalog.source_watch_is_current()
                     && catalog.key.as_ref().is_some_and(|key| {
                         *inputs == ProbeInputs::capture(project, &root, key, environment)
                     })
@@ -294,29 +301,18 @@ impl Inventory {
             if let Some(previous) = &state.ready
                 && previous.key == key
                 && previous.stats.method != "unavailable"
+                && previous.source_watch_is_current()
             {
                 return;
             }
             drop(state);
             let build = key.as_ref().unwrap();
-            let src = root.join("src");
             if native_supported(build) {
-                // Arm the watcher before the catalog observes the first file.
-                if cfg!(windows)
-                    && [&root, &src].into_iter().all(|path| {
-                        fs::symlink_metadata(path)
-                            .is_ok_and(|metadata| !is_reparse_point(&metadata))
-                    })
-                {
-                    watch = DirectoryWatch::new(&src).map(Arc::new);
-                }
-                match native_inventory(&src, &build.context) {
-                    Ok(native) => {
+                match watched_native_inventory(&root, &build.context) {
+                    Ok((native, source_watch)) => {
                         packages = native.packages;
                         names = native.names;
-                        if native.has_redirected_directory {
-                            watch = None;
-                        }
+                        watch = source_watch;
                         stats.method = "native";
                     }
                     Err(_) => {
@@ -590,6 +586,34 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     {
         metadata.is_symlink()
+    }
+}
+
+fn watched_native_inventory(
+    root: &Path,
+    build: &BuildContext,
+) -> Result<(NativeInventory, Option<Arc<DirectoryWatch>>)> {
+    let src = root.join("src");
+    let can_watch = cfg!(windows)
+        && [root, &src].into_iter().all(|path| {
+            fs::symlink_metadata(path).is_ok_and(|metadata| !is_reparse_point(&metadata))
+        });
+    let mut retry = true;
+    loop {
+        // Read the whole snapshot under the watcher. A delayed NTFS write
+        // notification (or a concurrent SDK edit) may invalidate this pass.
+        let watch = can_watch.then(|| DirectoryWatch::new(&src)).flatten();
+        let native = native_inventory(&src, build)?;
+        if native.has_redirected_directory || watch.is_none() {
+            return Ok((native, None));
+        }
+        if let Some(watch) = watch.filter(|watch| watch.generation() == Some(0)) {
+            return Ok((native, Some(Arc::new(watch))));
+        }
+        if !retry {
+            return Ok((native, None));
+        }
+        retry = false;
     }
 }
 
@@ -1230,6 +1254,7 @@ mod tests {
             inventory.ready().unwrap()
         };
         let base = set(&environment, &[], false);
+        assert!(base.source_watch_is_current());
         let packages = base.entries();
         assert_eq!(packages.len(), 2);
         assert_eq!(packages[0].path.as_ref(), "p");
@@ -1255,5 +1280,78 @@ mod tests {
             &tagged,
             &set(&changed, &["amd64.v3", "legacy"], true)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inventory_refreshes_same_build_after_sdk_watch_changes() {
+        use std::time::Duration;
+
+        let project = TestProject::new();
+        let version = project.write("sdk/VERSION", "go1.test");
+        let sdk = version.parent().unwrap();
+        let file = project.write("sdk/src/p/value.go", "package p\nvar First int\n");
+        let environment = GoEnvironment::capture();
+        let (wake, _) = crossbeam_channel::bounded(1);
+        let inventory = Inventory::new(wake);
+        let publish = || {
+            inventory.publish(
+                &project.root,
+                &environment,
+                Some((
+                    sdk.to_owned(),
+                    BuildContext {
+                        os: "windows".into(),
+                        arch: "amd64".into(),
+                        compiler: "gc".into(),
+                        cgo: false,
+                        tags: HashSet::new(),
+                    },
+                    BTreeMap::new(),
+                )),
+                InventoryStats {
+                    started_unix_ms: 0,
+                    ready_unix_ms: 0,
+                    context_ms: 0.0,
+                    discovery_ms: 0.0,
+                    method: "unavailable",
+                    reused: false,
+                    fallback: None,
+                    prewarmed_names: 0,
+                },
+            );
+            inventory.ready().unwrap()
+        };
+        let original = publish();
+        assert_eq!(original.watch.as_ref().unwrap().generation(), Some(0));
+        assert!(inventory.inputs_current(&project.root, &environment));
+        assert!(Arc::ptr_eq(&original, &publish()));
+
+        fs::write(&file, "package p\nvar Third int\n").unwrap();
+        let added = project.write("sdk/src/p/extra.go", "package p\nvar Extra int\n");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while original.source_watch_is_current() {
+            assert!(Instant::now() < deadline, "SDK watcher did not invalidate");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!inventory.inputs_current(&project.root, &environment));
+
+        let refreshed = publish();
+        assert_eq!(original.key, refreshed.key);
+        assert!(!Arc::ptr_eq(&original, &refreshed));
+        assert!(refreshed.watch.is_some());
+        assert!(refreshed.source_watch_is_current());
+        assert!(inventory.inputs_current(&project.root, &environment));
+        refreshed.with_data(|packages, names| {
+            assert_eq!(packages[0].files.len(), 2);
+            for (path, name) in [(&file, "Third"), (&added, "Extra")] {
+                let exports = names
+                    .get(path_key(path).as_path())
+                    .unwrap()
+                    .watched_exports(0)
+                    .unwrap();
+                assert!(exports.iter().eq([(name, false)]));
+            }
+        });
     }
 }

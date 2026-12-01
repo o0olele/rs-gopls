@@ -1,6 +1,8 @@
 use super::*;
+use crate::semantic::diagnostics::DiagnosticPackageNames;
 #[cfg(windows)]
 use stamp::DirectoryBatch;
+use std::io::{Seek, SeekFrom};
 
 #[cfg(windows)]
 const DIRECTORY_JOURNAL_TAG: &[u8; 4] = b"USN1";
@@ -122,6 +124,106 @@ pub(in crate::semantic::shared_disk) fn invalidate_package_stub(key: Digest, rev
     }
 }
 
+struct PackageStubSource {
+    key: PathBuf,
+    observation: FileObservation,
+    fingerprint: u64,
+    text: Option<Arc<String>>,
+    revision: Option<SourceRevision>,
+    outline: Option<Arc<DiagnosticOutline>>,
+}
+
+impl PackageStubSource {
+    fn verified_outline(
+        &mut self,
+        cache: &SharedDiskCache,
+        verification: &PackageVerification,
+        path: &Path,
+        parser: &mut Option<Parser>,
+    ) -> Option<Arc<DiagnosticOutline>> {
+        if cache.files.lock().ok()?.stubs.disproved.peek(&self.key) == Some(&self.fingerprint) {
+            return None;
+        }
+        let probe = if verification.batched() {
+            SourceProbe::open(path, &self.key).ok()?
+        } else {
+            SourceProbe::open_for_content(path, &self.key).ok()?
+        };
+        if FileObservation::from_metadata(probe.metadata().ok()?) != self.observation {
+            return None;
+        }
+        let mut text = self.text.take().map(|text| NavigationText {
+            text,
+            stamp: Some(self.observation.stamp),
+            read_ticket: None,
+        });
+        let revision = if let Some(text) = &text {
+            probe.verify_bytes(text.text.as_bytes()).ok()??
+        } else if self.outline.is_some() {
+            let saved = self.revision?;
+            match probe.verify(saved, false).ok()? {
+                Verification::StrongHit | Verification::WeakHit => saved,
+                Verification::Changed { .. } => return None,
+            }
+        } else {
+            let saved = self.revision?;
+            let mut file = probe.loaded_file();
+            file.seek(SeekFrom::Start(0)).ok()?;
+            let read =
+                NavigationText::read_open_file(file, self.observation, &SHARED_LOAD).ok()??;
+            if !probe.accepts_fingerprint(saved, sha256(read.text.as_bytes())) {
+                return None;
+            }
+            text = Some(read);
+            saved
+        };
+        #[cfg(windows)]
+        if let Some(batch) = &verification.batch
+            && batch.source_stamp(path, &self.key)? != revision.stamp
+        {
+            return None;
+        }
+        let saved = self.revision.replace(revision);
+        if let Some(outline) = self.outline.take()
+            && saved.is_some_and(|saved| saved.source_sha256 == revision.source_sha256)
+        {
+            return Some(outline);
+        }
+
+        let mut text = text?;
+        text.read_ticket = Some(FileReadTicket {
+            key: self.key.clone(),
+            observation: self.observation,
+            fingerprint: self.fingerprint,
+            generation: cache.generation(),
+            captured: true,
+            scanned: false,
+            persistent_revision: Some(revision),
+        });
+        let core = cache.cached_declarations(&text);
+        if let Some(outline) = core
+            .as_ref()
+            .and_then(|core| cache.cached_diagnostic_outline(core))
+        {
+            return Some(outline);
+        }
+        let parser = parser.get_or_insert_with(|| {
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_go::LANGUAGE.into())
+                .expect("Go parser");
+            parser
+        });
+        let outline = cache
+            .project_disk_diagnostic_outline(parser, path, &text, None)
+            .ok()?;
+        Some(match core {
+            Some(core) => cache.remember_diagnostic_outline(&core, outline),
+            None => Arc::new(outline),
+        })
+    }
+}
+
 impl SharedDiskCache {
     pub(in crate::semantic::shared_disk) fn enqueue_package_stub(
         &self,
@@ -159,15 +261,39 @@ impl SharedDiskCache {
                 .peek(&file.key)
                 .filter(|text| text.observation == observation && text.fingerprint == fingerprint)
                 .map(|text| text.text.text.clone());
-            let saved = current
-                .stubs
-                .ready(&file.key)
-                .filter(|entry| entry.fingerprint == fingerprint)
-                .and_then(|entry| entry.ticket?.persistent_revision);
-            if bytes.is_none() && saved.is_none() {
+            let ready = current.stubs.ready(&file.key).filter(|entry| {
+                entry.fingerprint == fingerprint
+                    && entry
+                        .ticket
+                        .as_ref()
+                        .is_some_and(|ticket| ticket.observation == observation)
+            });
+            let large = current.large_core.peek(&file.key).filter(|entry| {
+                entry.ticket.observation == observation && entry.ticket.fingerprint == fingerprint
+            });
+            let proved_core = ready
+                .as_ref()
+                .and_then(|entry| {
+                    Some((
+                        entry.ticket.as_ref()?.persistent_revision?,
+                        &entry.declarations,
+                    ))
+                })
+                .or_else(|| {
+                    let entry = large?;
+                    Some((entry.ticket.persistent_revision?, &entry.core))
+                });
+            if bytes.is_none() && proved_core.is_none() {
                 return;
             }
-            candidates.push((file.key.clone(), observation, fingerprint, bytes, saved));
+            candidates.push(PackageStubSource {
+                key: file.key.clone(),
+                observation,
+                fingerprint,
+                text: bytes,
+                revision: proved_core.map(|(revision, _)| revision),
+                outline: proved_core.and_then(|(_, core)| self.cached_diagnostic_outline(core)),
+            });
         }
         drop(current);
         let view = view.clone();
@@ -176,13 +302,18 @@ impl SharedDiskCache {
         let weight = index.cache_weight().saturating_add(
             candidates
                 .iter()
-                .filter_map(|entry| entry.3.as_ref())
-                .map(|text| text.capacity())
+                .map(|candidate| {
+                    candidate.text.as_ref().map_or(0, |text| text.capacity())
+                        + candidate
+                            .outline
+                            .as_ref()
+                            .map_or(0, |outline| outline.heap_weight())
+                })
                 .sum(),
         );
         let mut revision_hasher = Sha256::new();
-        for (_, _, fingerprint, _, _) in &candidates {
-            revision_hasher.update(fingerprint.to_le_bytes());
+        for candidate in &candidates {
+            revision_hasher.update(candidate.fingerprint.to_le_bytes());
         }
         let revision = revision_hasher.finalize().into();
         let _ = view.persistent.set((locator, revision));
@@ -198,41 +329,26 @@ impl SharedDiskCache {
                 Some(batch) => batch.guard_excluded(dir, &index.files)?,
                 None => Vec::new(),
             };
-            // Keep the verified revisions in the queued file list until this
-            // record is encoded, releasing each source text after verification.
-            for (path, (key, observation, fingerprint, bytes, saved)) in
-                index.files.iter().zip(&mut candidates)
-            {
-                let key = key.as_path();
-                if cache.files.lock().ok()?.stubs.disproved.peek(key) == Some(&*fingerprint) {
-                    return None;
-                }
-                let source = if verification.batched() {
-                    SourceProbe::open(path, key).ok()?
-                } else {
-                    SourceProbe::open_for_content(path, key).ok()?
-                };
-                if FileObservation::from_metadata(source.metadata().ok()?) != *observation {
-                    return None;
-                }
-                let revision = if let Some(text) = bytes.take() {
-                    source.verify_bytes(text.as_bytes()).ok()??
-                } else {
-                    let saved = (*saved)?;
-                    match source.verify(saved, false).ok()? {
-                        Verification::StrongHit | Verification::WeakHit => saved,
-                        Verification::Changed { .. } => return None,
-                    }
-                };
-                #[cfg(windows)]
-                if let Some(batch) = &verification.batch
-                    && batch.source_stamp(path, key)? != revision.stamp
-                {
-                    return None;
-                }
-                *saved = Some(revision);
-            }
-            if !view.valid.load(Ordering::Acquire) {
+            // The v4 writer still supplies names for older readers. Build
+            // them off the query path while verifying each file's exact bytes.
+            let ordinals = index
+                .files
+                .iter()
+                .enumerate()
+                .map(|(ordinal, path)| (path.as_path(), ordinal))
+                .collect::<HashMap<_, _>>();
+            let mut parser = None;
+            let diagnostics =
+                DiagnosticPackageNames::collect(&index.files, view.name(), None, |path| {
+                    Ok(candidates[ordinals[path]].verified_outline(
+                        &cache,
+                        &verification,
+                        path,
+                        &mut parser,
+                    ))
+                })
+                .ok()?;
+            if diagnostics.incomplete || !view.valid.load(Ordering::Acquire) {
                 return None;
             }
             let journal = verification.finish_record(dir, &index.files, directory_stamp)?;
@@ -242,9 +358,9 @@ impl SharedDiskCache {
                     &revision,
                     |metadata| {
                         metadata.extend_from_slice(&directory_stamp);
-                        for (key, _, fingerprint, _, verified) in &candidates {
-                            metadata.extend_from_slice(&file_locator(toolchain, key));
-                            encode_revision(metadata, (*verified)?, *fingerprint);
+                        for candidate in &candidates {
+                            metadata.extend_from_slice(&file_locator(toolchain, &candidate.key));
+                            encode_revision(metadata, candidate.revision?, candidate.fingerprint);
                             if metadata.len() > codec::MAX_RECORD_BYTES {
                                 return None;
                             }
@@ -258,6 +374,7 @@ impl SharedDiskCache {
                         Some(())
                     },
                     &index,
+                    &diagnostics,
                 )
             })
         });
@@ -465,7 +582,7 @@ fn read_package_stub_inner(
                 Some(PackageJournal::decode(meta)?)
             };
             let index = codec::decode_package(body)?;
-            if index.files != paths {
+            if index.index.files != paths {
                 return None;
             }
             Some((
@@ -483,7 +600,8 @@ fn read_package_stub_inner(
     if let Some((timing, start)) = timing.as_mut().zip(record_start) {
         timing.record = start.elapsed();
     }
-    let (directory_stamp, revisions, index, journal) = record?;
+    let (directory_stamp, revisions, decoded, journal) = record?;
+    let index = Arc::new(decoded.index);
     {
         let files = cache.files.lock().ok()?;
         if keys
@@ -536,7 +654,7 @@ fn read_package_stub_inner(
         }
         Some((
             files.into(),
-            Arc::new(index),
+            Arc::clone(&index),
             revision_hasher.finalize().into(),
         ))
     })();
@@ -551,6 +669,9 @@ fn read_package_stub_inner(
         timing.hit = unchanged.is_some();
     }
     unchanged?;
+    if let Some(diagnostics) = decoded.diagnostics {
+        cache.remember_package_diagnostics(&index, diagnostics);
+    }
     note_hit(StubKind::Package, directory);
     Some(verified_files)
 }

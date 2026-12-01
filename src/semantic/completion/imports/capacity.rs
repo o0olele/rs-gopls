@@ -33,9 +33,15 @@ impl ImportCache {
         }
         let (matches_bytes, subset_indices) = own.matches(&self.sdk_matches);
         joint_extra += joint.matches(&self.sdk_matches).0;
+        let package_match_bytes = self
+            .package_matches
+            .iter()
+            .map(|(_, bytes, _)| bytes)
+            .sum::<usize>();
+        joint_extra += package_match_bytes;
         let names_bytes = own.names(names);
         joint_extra += joint.names(names);
-        let total = graph_bytes + catalog_bytes + matches_bytes + names_bytes;
+        let total = graph_bytes + catalog_bytes + matches_bytes + names_bytes + package_match_bytes;
         telemetry::event!("completion_identity_capacity", {
             "graph_packages": self.graph.len(),
             "catalog_packages": catalog_packages,
@@ -47,6 +53,7 @@ impl ImportCache {
             "graph_bytes": graph_bytes,
             "catalog_bytes": catalog_bytes,
             "matches_bytes": matches_bytes,
+            "package_match_bytes": package_match_bytes,
             "names_bytes": names_bytes,
             "total_bytes": total,
             "workspace_shared_bytes": total - joint_extra,
@@ -127,7 +134,9 @@ impl Measure {
         let mut bytes = table_bytes(matches);
         let mut count = 0;
         for (path, matches) in matches {
-            bytes += self.strings.string(path) + self.entry(&matches.parent);
+            bytes += self.strings.string(path)
+                + self.entry(&matches.parent)
+                + matches.binding.heap_weight();
             if let Cow::Owned(prefix) = &matches.matcher.prefix {
                 bytes += prefix.capacity();
             }

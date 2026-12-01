@@ -1,5 +1,7 @@
+use super::diagnostic_outlines::DiagnosticProjectionCache;
 use super::persistent::{Digest, read_package_stub};
 use super::*;
+use crate::semantic::diagnostics::DiagnosticPackageNames;
 use crate::semantic::package_index::{PackageDeclOrigin, PackageLookup};
 use crate::semantic::resolver::is_predeclared_type;
 use crate::symbols::{SymbolKind, TypeRef, TypeRefKind};
@@ -76,6 +78,10 @@ impl LivePackageView {
                 });
         }
         Some(self.index.clone())
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     pub(super) fn current(&self, graph: u64) -> bool {
@@ -317,6 +323,7 @@ pub(super) struct PackageViews {
     exact: ExactPackageIndexes,
     cached: Lru<LivePackageKey, Arc<LivePackageView>>,
     captured: Lru<LivePackageKey, Arc<CapturedPackageView>>,
+    diagnostics: DiagnosticProjectionCache<PackageDeclIndex, DiagnosticPackageNames>,
     building: HashMap<LivePackageKey, BuildingPackageView>,
     unavailable: Lru<LivePackageKey, u64>,
     persistent_checked: Lru<LivePackageKey, u64>,
@@ -332,6 +339,7 @@ impl Default for PackageViews {
             exact: ExactPackageIndexes::default(),
             cached: Lru::new(256, PACKAGE_INDEX_BYTES),
             captured: Lru::new(64, PACKAGE_INDEX_BYTES / 2),
+            diagnostics: DiagnosticProjectionCache::new(64, PACKAGE_INDEX_BYTES / 4),
             building: HashMap::new(),
             unavailable: Lru::new(256, 512 * 1024),
             persistent_checked: Lru::new(256, 512 * 1024),
@@ -655,6 +663,31 @@ mod tests {
 }
 
 impl SharedDiskCache {
+    pub(in crate::semantic) fn cached_package_diagnostics(
+        &self,
+        index: &Arc<PackageDeclIndex>,
+    ) -> Option<Arc<DiagnosticPackageNames>> {
+        self.package_views.lock().unwrap().diagnostics.get(index)
+    }
+
+    pub(in crate::semantic) fn remember_package_diagnostics(
+        &self,
+        index: &Arc<PackageDeclIndex>,
+        names: DiagnosticPackageNames,
+    ) -> Arc<DiagnosticPackageNames> {
+        let names = Arc::new(names);
+        if !names.incomplete {
+            let weight = names.cache_weight();
+            let retired = self.package_views
+                .lock()
+                .unwrap()
+                .diagnostics
+                .insert(index, Arc::clone(&names), weight);
+            drop(retired);
+        }
+        names
+    }
+
     pub(in crate::semantic) fn has_package_index(&self, package_id: &str) -> bool {
         self.package_views.try_lock().is_ok_and(|views| {
             views
@@ -697,7 +730,7 @@ impl SharedDiskCache {
             }
         }
 
-        let index = Arc::new(PackageDeclIndex::collect(files, &key.name, cancelled)?);
+        let index = Arc::new(PackageDeclIndex::collect(files, cancelled)?);
         check_cancelled(cancelled)?;
         #[cfg(test)]
         if let Some((path, _)) = key.files.first() {

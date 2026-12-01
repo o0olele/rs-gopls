@@ -1,5 +1,6 @@
 mod candidates;
 mod cursor;
+mod dependencies;
 pub(in crate::semantic) mod disk_observation;
 mod expected;
 mod imports;
@@ -35,15 +36,16 @@ use super::{
     source::{check_optional_cancelled, is_test_source},
 };
 use cursor::{Edit, Probe, Site};
+pub(super) use dependencies::{CompletionDependencies, CompletionDependencyProof};
 pub(super) use expected::InferredMemo;
 pub(super) use imports::ImportCache;
-use imports::{Search, SearchKind};
+use imports::{Search, SearchKind, SearchProgress};
 #[cfg(test)]
 pub(crate) use profile::CompletionHook;
 pub(crate) use profile::Trace;
 use render::{
-    ItemData, SourceRev, Target, build_import_edits, declaration_markup, markup, nonoverlapping,
-    package_name, response,
+    CompletionEdits, ItemData, SourceRev, Target, build_import_edits, declaration_markup, markup,
+    nonoverlapping, package_name, response,
 };
 pub(crate) use worker::{CompletionInput, CompletionOutcome, CompletionStamp, CompletionWorker};
 
@@ -130,6 +132,13 @@ impl std::fmt::Display for StaleCompletion {
 
 impl std::error::Error for StaleCompletion {}
 
+fn stale_presentation(error: &anyhow::Error) -> bool {
+    error.is::<StaleCompletion>()
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)
+}
+
 impl Engine {
     #[cfg(test)]
     pub(crate) fn complete(
@@ -145,7 +154,11 @@ impl Engine {
             return Ok(empty());
         };
         let progress =
-            snapshot.complete_document(document, position, caps, Some(generation), None)?;
+            match snapshot.complete_document(document, position, caps, Some(generation), None)? {
+                QueryProgress::Ready((response, _)) => QueryProgress::Ready(response),
+                QueryProgress::Pending(load) => QueryProgress::Pending(load),
+                QueryProgress::Searching(task) => QueryProgress::Searching(task),
+            };
         if let QueryProgress::Pending(load) = &progress {
             self.include_tests |= load.include_tests;
         }
@@ -178,7 +191,8 @@ impl EngineSnapshot<'_> {
         caps: &CompletionClientCapabilities,
         generation: Option<u64>,
         trace: Option<&Trace>,
-    ) -> Result<QueryProgress<CompletionResponse, CompletionTask>> {
+    ) -> Result<QueryProgress<(CompletionResponse, CompletionDependencyProof), CompletionTask>>
+    {
         let mut request = CompletionRead::new(trace.cloned());
         let cancelled = self.completion_cancelled();
         let document = if document.indexed().scalar_hole_at(position) {
@@ -188,11 +202,19 @@ impl EngineSnapshot<'_> {
         };
         let phase = trace.map(|trace| trace.phase("cursor"));
         let Some(probe) = Probe::new(&document, self.parser(), position, trace, cancelled)? else {
-            return Ok(empty());
+            return Ok(QueryProgress::Ready((
+                CompletionResponse::Array(Vec::new()),
+                request.into_dependencies(),
+            )));
         };
         let source = probe.source(&document);
         let anchor = probe.anchor(source);
         let site = probe.site(source, document.text(), cancelled)?;
+        if matches!(site, Site::PackageClause)
+            && let Some(directory) = document.path().parent()
+        {
+            request.observe_completion_directory(&path_key(directory));
+        }
         let edit = &probe.edit;
         drop(phase);
         if let Some(candidates) = candidates::syntax_candidates(
@@ -204,7 +226,7 @@ impl EngineSnapshot<'_> {
             self.shared_disk(),
             cancelled,
         )? {
-            return Ok(QueryProgress::Ready(response(
+            let response = response(
                 self,
                 &document,
                 edit,
@@ -212,7 +234,13 @@ impl EngineSnapshot<'_> {
                 caps,
                 None,
                 &mut request,
-            )?));
+                false,
+                &mut CompletionEdits::default(),
+            )?;
+            return Ok(QueryProgress::Ready((
+                response,
+                request.into_dependencies(),
+            )));
         }
 
         let Some(generation) = generation else {
@@ -222,7 +250,7 @@ impl EngineSnapshot<'_> {
             )?
             .candidates;
             drop(local_candidates);
-            return Ok(QueryProgress::Ready(response(
+            let response = response(
                 self,
                 &document,
                 edit,
@@ -230,7 +258,13 @@ impl EngineSnapshot<'_> {
                 caps,
                 None,
                 &mut request,
-            )?));
+                false,
+                &mut CompletionEdits::default(),
+            )?;
+            return Ok(QueryProgress::Ready((
+                response,
+                request.into_dependencies(),
+            )));
         };
         let test = is_test_source(document.path());
         let workspace = match self.active_graph(test) {
@@ -280,11 +314,12 @@ impl EngineSnapshot<'_> {
                 caps: *caps,
                 search: Search::new(search, package),
                 request,
+                edits: CompletionEdits::default(),
                 candidates: items,
                 result: None,
             }));
         }
-        Ok(QueryProgress::Ready(response(
+        let response = response(
             self,
             &document,
             edit,
@@ -292,7 +327,13 @@ impl EngineSnapshot<'_> {
             caps,
             Some(generation),
             &mut request,
-        )?))
+            false,
+            &mut CompletionEdits::default(),
+        )?;
+        Ok(QueryProgress::Ready((
+            response,
+            request.into_dependencies(),
+        )))
     }
 
     fn resolve_completion_item(
@@ -489,6 +530,7 @@ fn completion_package<'w>(
         .min_by_key(|package| test == package.is_production())
 }
 
+#[cfg(test)]
 fn empty() -> QueryProgress<CompletionResponse, CompletionTask> {
     QueryProgress::Ready(CompletionResponse::Array(Vec::new()))
 }
@@ -503,6 +545,7 @@ pub(crate) struct CompletionTask {
     caps: CompletionClientCapabilities,
     search: Search,
     request: CompletionRead,
+    edits: CompletionEdits,
     candidates: Vec<ranking::Candidate>,
     result: Option<CompletionResponse>,
 }
@@ -543,7 +586,7 @@ impl SemanticTask<CompletionResponse> for CompletionTask {
     }
 
     fn finish(self) -> CompletionResponse {
-        self.into_response()
+        self.into_response().0
     }
 }
 
@@ -562,18 +605,21 @@ impl CompletionTask {
             completion_document(snapshot, &self.path, self.request.trace.as_ref())?
                 .ok_or(StaleCompletion)?
         };
-        if !self.search.advance(
+        let omitted = match self.search.advance(
             imports,
             snapshot,
             &document,
             self.generation,
             &self.prefix,
+            &self.edit,
             &mut self.candidates,
             &self.caps,
             &mut self.request,
+            &mut self.edits,
         )? {
-            return Ok(false);
-        }
+            SearchProgress::Pending => return Ok(false),
+            SearchProgress::Finished { omitted } => omitted,
+        };
         self.result = Some(response(
             snapshot,
             &document,
@@ -582,12 +628,17 @@ impl CompletionTask {
             &self.caps,
             Some(self.generation),
             &mut self.request,
+            omitted,
+            &mut self.edits,
         )?);
         Ok(true)
     }
 
-    fn into_response(self) -> CompletionResponse {
-        self.result
-            .expect("completion task must finish its last batch")
+    fn into_response(self) -> (CompletionResponse, CompletionDependencyProof) {
+        (
+            self.result
+                .expect("completion task must finish its last batch"),
+            self.request.into_dependencies(),
+        )
     }
 }

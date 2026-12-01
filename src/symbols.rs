@@ -74,7 +74,7 @@ pub(crate) struct Symbol {
     pub(crate) range: Range,
     pub(crate) kind: SymbolKind,
     pub(crate) pointer_receiver: bool,
-    pub(crate) receiver_parameters: Vec<Option<String>>,
+    pub(crate) receiver_parameters: Box<[Option<String>]>,
     pub(crate) addressable: bool,
 }
 
@@ -84,7 +84,7 @@ impl Symbol {
             range,
             kind,
             pointer_receiver: false,
-            receiver_parameters: Vec::new(),
+            receiver_parameters: Box::default(),
             addressable,
         }
     }

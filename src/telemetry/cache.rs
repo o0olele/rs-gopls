@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{CONTEXT, Context, DiskArtifact, DiskLookup, Entry, millis};
+use super::{CONTEXT, Context, DiskArtifact, DiskLookup, Entry, millis, object_hash};
 
 const SAMPLE_LIMIT: usize = 16;
 pub(super) const WINDOW: Duration = Duration::from_secs(30);
@@ -17,7 +17,7 @@ macro_rules! labels {
         }
 
         impl $type {
-            const LABELS: &'static [&'static str] = &[$($label),+];
+            pub(super) const LABELS: &'static [&'static str] = &[$($label),+];
 
             pub(crate) const fn name(self) -> &'static str {
                 Self::LABELS[self as usize]
@@ -74,6 +74,21 @@ labels!(StubOutcome {
     WeakStampVerify => "weak_stamp_verify",
     StampAccessError => "stamp_access_error",
 });
+labels!(PresentationAdmission {
+    Admitted => "admitted",
+    OldGeneration => "old_generation",
+    MissingProof => "missing_proof",
+    StalePath => "stale_path",
+    Overlay => "overlay",
+    Oversized => "oversized",
+    AlreadyCached => "already_cached",
+});
+labels!(PresentationMemo {
+    Hit => "hit",
+    Miss => "miss",
+    Eviction => "eviction",
+    Bypass => "bypass",
+});
 #[derive(Clone, Copy)]
 pub(crate) enum PackageOutcome {
     VerifyHit,
@@ -89,8 +104,11 @@ pub(crate) struct CacheSummary {
     wait: [[AtomicU64; WaitOutcome::LABELS.len()]; DiskArtifact::LABELS.len()],
     flight: [[AtomicU64; FlightPhase::LABELS.len()]; DiskArtifact::LABELS.len()],
     lru: [[AtomicU64; Removal::LABELS.len()]; CacheKind::LABELS.len()],
+    large_core_hits: AtomicU64,
     stub: [[AtomicU64; StubOutcome::LABELS.len()]; StubKind::LABELS.len()],
     package: [AtomicU64; PackageOutcome::Consumed as usize + 1],
+    presentation_admission: [AtomicU64; PresentationAdmission::LABELS.len()],
+    presentation_memo: [AtomicU64; PresentationMemo::LABELS.len()],
     samples: Mutex<WindowSamples>,
 }
 
@@ -101,6 +119,7 @@ struct SlowFlight {
     operation: &'static str,
     duration: Duration,
     context: Option<Context>,
+    object: Option<u64>,
 }
 
 impl SlowFlight {
@@ -113,6 +132,9 @@ impl SlowFlight {
         });
         if let Some(context) = self.context {
             context.add_fields(fields.as_object_mut().unwrap());
+        }
+        if let Some(object) = self.object {
+            fields["object"] = json!(object_hash(object));
         }
         fields
     }
@@ -144,7 +166,7 @@ impl RejectionSample {
         let rejection = &self.rejection;
         let mut fields = json!({
             "cache": rejection.cache.name(),
-            "object": format!("h:{:016x}", rejection.object),
+            "object": object_hash(rejection.object),
             "weight_bytes": rejection.weight,
             "limit_bytes": rejection.limit,
             "largest_component": rejection.largest.0,
@@ -232,6 +254,7 @@ impl CacheSummary {
         artifact: DiskArtifact,
         operation: &'static str,
         duration: Duration,
+        object: Option<u64>,
     ) {
         if duration >= SLOW_FLIGHT {
             let sample = SlowFlight {
@@ -240,6 +263,7 @@ impl CacheSummary {
                 operation,
                 duration,
                 context: CONTEXT.get(),
+                object,
             };
             self.samples.lock().unwrap().flight(sample);
         }
@@ -265,14 +289,32 @@ impl CacheSummary {
         self.package[outcome as usize].fetch_add(1, Relaxed);
     }
 
+    pub(crate) fn presentation_admission(&self, outcome: PresentationAdmission) {
+        self.presentation_admission[outcome as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn presentation_memo(&self, outcome: PresentationMemo) {
+        self.presentation_memo[outcome as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn large_core_hit(&self) {
+        self.large_core_hits.fetch_add(1, Relaxed);
+    }
+
     fn take_counts(&self) -> Value {
         let package = |outcome: PackageOutcome| self.package[outcome as usize].swap(0, Relaxed);
+        let mut lru = drain_grid(&self.lru, CacheKind::LABELS, Removal::LABELS);
+        let hits = self.large_core_hits.swap(0, Relaxed);
+        if hits != 0 {
+            lru.entry(CacheKind::LargeDeclarations.name().to_owned())
+                .or_insert_with(|| json!({}))["core_hit"] = json!(hits);
+        }
         json!({
             "lookup": drain_grid(&self.lookup, DiskArtifact::LABELS,
                 &["cache_hit", "producer_requested", "join"]),
             "wait": drain_grid(&self.wait, DiskArtifact::LABELS, WaitOutcome::LABELS),
             "flight": drain_grid(&self.flight, DiskArtifact::LABELS, FlightPhase::LABELS),
-            "lru": drain_grid(&self.lru, CacheKind::LABELS, Removal::LABELS),
+            "lru": lru,
             "stub": drain_grid(&self.stub, StubKind::LABELS, StubOutcome::LABELS),
             "package_verify": {
                 "hit": package(PackageOutcome::VerifyHit),
@@ -280,6 +322,10 @@ impl CacheSummary {
             },
             "package_ready": package(PackageOutcome::Ready),
             "package_consumed": package(PackageOutcome::Consumed),
+            "presentation": {
+                "admission": drain_counts(&self.presentation_admission, PresentationAdmission::LABELS),
+                "memo": drain_counts(&self.presentation_memo, PresentationMemo::LABELS),
+            },
         })
     }
 }

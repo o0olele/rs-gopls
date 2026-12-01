@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Replay GoLand BASIC completion fixtures against rs-gopls over stdio."""
+"""Replay GoLand BASIC completion fixtures against rs-gopls over stdio.
+
+An intentionally truncated case can declare completionBudget with limit (default
+1000), protected (a list of lookup spellings), and retrigger (suffix to append at
+the cursor, label of an omitted item, and its importPath). All other cases require
+complete results.
+"""
 
 import argparse
 from collections import Counter, defaultdict
@@ -163,8 +169,8 @@ class DocumentText:
         return lf(text).replace("\n", self.eol)
 
 
-def completion_params(path, point, trigger_character=None):
-    context = {"triggerKind": 1}
+def completion_params(path, point, trigger_character=None, *, retrigger=False):
+    context = {"triggerKind": 3 if retrigger else 1}
     if trigger_character is not None:
         context = {"triggerKind": 2, "triggerCharacter": trigger_character}
     return {"textDocument": {"uri": path.as_uri()}, "position": position(point), "context": context}
@@ -214,16 +220,24 @@ def completion_session(server, root, timeout, *, environment=None, watch_files=F
         client.close()
 
 
+class CompletionItems(list):
+    def __init__(self, items=(), *, is_incomplete=False):
+        super().__init__(items)
+        self.is_incomplete = is_incomplete
+
+
 def completion_items(response):
     if response is None:
-        return []
+        return CompletionItems()
+    is_incomplete = False
     if isinstance(response, dict):
-        if response.get("isIncomplete") is not False or response.get("itemDefaults"):
-            raise ValueError("expected a complete list with per-item edits for explicit completion")
+        is_incomplete = response.get("isIncomplete")
+        if type(is_incomplete) is not bool or response.get("itemDefaults", {}) != {}:
+            raise ValueError("expected a CompletionList with boolean isIncomplete and per-item edits")
         response = response.get("items")
     if not isinstance(response, list) or any(not isinstance(item, dict) for item in response):
         raise ValueError("expected a CompletionList, CompletionItem array, or null")
-    return response
+    return CompletionItems(response, is_incomplete=is_incomplete)
 
 
 def primary_edit(item, source, point):
@@ -277,6 +291,30 @@ def apply_completion(source, point, item, *, replace=False):
 
 
 @dataclass
+class CompletionBudget:
+    limit: int
+    protected: list[str]
+    suffix: str
+    label: str
+    import_path: str
+
+    @classmethod
+    def from_fixture(cls, row):
+        if "completionBudget" not in row:
+            return None
+        budget = row["completionBudget"]
+        if not isinstance(budget, dict):
+            raise ValueError(f"{row['id']}: invalid completionBudget")
+        limit, protected, retrigger = budget.get("limit", 1000), budget["protected"], budget["retrigger"]
+        suffix, label, path = (retrigger[key] for key in ("suffix", "label", "importPath"))
+        if (type(limit) is not int or limit < 1 or not isinstance(protected, list)
+                or any(not isinstance(name, str) or not name for name in [*protected, suffix, label, path])
+                or not all(char == "_" or char.isalnum() for char in suffix)):
+            raise ValueError(f"{row['id']}: invalid completionBudget")
+        return cls(limit, protected, suffix, label, path)
+
+
+@dataclass
 class Query:
     row: dict
     path: Path
@@ -284,6 +322,7 @@ class Query:
     edits: list
     edited_source: DocumentText
     point: tuple
+    budget: CompletionBudget | None = None
 
     @property
     def id(self):
@@ -378,7 +417,7 @@ class CompletionCorpus:
             if acceptance["status"] == "accepted":
                 DocumentText(acceptance["documentText"]).offset(tuple(acceptance["caret"]))
         post_edit = DocumentText(source.capture_text(self.edit_prefix) + source.text)
-        return Query(row, path, source, edits, post_edit, point)
+        return Query(row, path, source, edits, post_edit, point, CompletionBudget.from_fixture(row))
 
     def origin(self, path):
         if path is None:
@@ -567,6 +606,10 @@ class Candidate:
     target: dict
     origin: Path | None
 
+    @property
+    def pending_import(self):
+        return ((self.item.get("data") or {}).get("pending_import") or {}).get("path")
+
     @classmethod
     def from_item(cls, corpus, query, item, source, point):
         new_text, insert, replacement = primary_edit(item, source, point)
@@ -621,6 +664,7 @@ class Comparison:
     intentional_divergences: list
     completion_ms: float | None
     resolve_ms: float | None
+    is_incomplete: bool = False
 
     @property
     def matched(self):
@@ -651,7 +695,12 @@ class ExpectedCompletion:
             else:
                 self.expected.append(candidate)
 
-    def request(self, client):
+    def read_candidates(self, items, source=None, point=None):
+        source = self.source if source is None else source
+        point = self.point if point is None else point
+        return [Candidate.from_item(self.corpus, self.query, item, source, point) for item in items]
+
+    def request(self, client, *, buffers=None):
         actual, failures, divergences = {}, [], []
         response, elapsed = timed_request(client, COMPLETION, self.params)
         comparison = Comparison(self.goland, actual, failures, divergences, elapsed, None)
@@ -661,10 +710,17 @@ class ExpectedCompletion:
         actual["completion"] = response["result"]
         try:
             items = completion_items(actual["completion"])
-            candidates = [Candidate.from_item(self.corpus, self.query, item, self.source, self.point) for item in items]
+            comparison.is_incomplete = items.is_incomplete
+            candidates = self.read_candidates(items)
             keys = [candidate.item["sortText"] for candidate in candidates]
-            if keys != sorted(set(keys)):
+            if any(not isinstance(key, str) or not key for key in keys) or keys != sorted(set(keys)):
                 failures.append({"category": "unsorted_or_duplicate_sort_text", "rs_gopls": keys})
+            if self.query.budget:
+                if self.check_budget(items, candidates, comparison) and buffers is not None:
+                    self.check_retrigger(client, buffers, comparison)
+                return comparison
+            if items.is_incomplete:
+                failures.append({"category": "unexpected_incomplete_completion"})
             pairs = self.compare(candidates, failures, divergences)
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             failures.append({"category": "invalid_completion_result_or_edits", "message": str(exc)})
@@ -672,6 +728,50 @@ class ExpectedCompletion:
         if "acceptance" in self.goland:
             self.accept(client, candidates, pairs, comparison)
         return comparison
+
+    def check_budget(self, items, candidates, comparison):
+        budget = self.query.budget
+        protected = Counter(candidate.name for candidate in candidates if candidate.pending_import is None)
+        expected_protected = Counter(budget.protected)
+        imported_count = len(candidates) - protected.total()
+        expected_count = max(0, budget.limit - expected_protected.total())
+        checks = comparison.rs_gopls["budget"] = {"limit": budget.limit, "protected": dict(protected),
+                                                 "unimported_count": imported_count}
+        checks["recovered"] = {"label": budget.label, "importPath": budget.import_path}
+        if not items.is_incomplete:
+            comparison.failures.append({"category": "expected_incomplete_completion"})
+        if protected != expected_protected or imported_count != expected_count:
+            comparison.failures.append({"category": "incorrect_completion_budget", **checks,
+                                        "expected_protected": dict(expected_protected),
+                                        "expected_unimported_count": expected_count})
+        if self.includes_recovery(candidates):
+            comparison.failures.append({"category": "retrigger_candidate_already_present", **checks["recovered"]})
+        return not comparison.failures
+
+    def includes_recovery(self, candidates):
+        budget = self.query.budget
+        return any(candidate.item["label"] == budget.label and candidate.pending_import == budget.import_path
+                   for candidate in candidates)
+
+    def check_retrigger(self, client, buffers, comparison):
+        repeated = client.request(COMPLETION, **self.params)
+        if repeated != comparison.rs_gopls["completion"]:
+            comparison.failures.append({"category": "unstable_truncated_order", "repeat": repeated})
+        budget, path = self.query.budget, self.query.path
+        point = self.point[0], self.point[1] + len(budget.suffix.encode("utf-16-le")) // 2
+        narrowed = DocumentText(self.source.apply([((*self.point, *self.point), budget.suffix)]))
+        buffers.edit(path, (*self.point, *self.point), budget.suffix)
+        try:
+            response = client.request(COMPLETION, **completion_params(path, point, retrigger=True))
+            comparison.rs_gopls["retrigger"] = response
+            items = completion_items(response)
+            if items.is_incomplete:
+                comparison.failures.append({"category": "incomplete_retrigger"})
+            if not self.includes_recovery(self.read_candidates(items, narrowed, point)):
+                comparison.failures.append({"category": "missing_retrigger_candidate",
+                                            **comparison.rs_gopls["budget"]["recovered"]})
+        finally:
+            buffers.edit(path, (*self.point, *point), "")
 
     def compare(self, candidates, failures, divergences):
         actual_by_name = defaultdict(list)
@@ -874,7 +974,7 @@ def replay(args, corpus, environment, report):
         buffers = OpenBuffers(client, corpus)
         for query in corpus.queries.values():
             with buffers.replay(query):
-                comparison = ExpectedCompletion(corpus, query).request(client)
+                comparison = ExpectedCompletion(corpus, query).request(client, buffers=buffers)
             context = {key: query.row[key] for key in ("id", "kind", "path", "line", "character", "lineText")}
             if not comparison.failures:
                 report["core_passed"] += 1

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
 
@@ -14,7 +14,7 @@ use crate::semantic::completion::{
     CompletionWorker, StaleCompletion, Trace,
 };
 use crate::semantic::{Engine, SharedLoadPending};
-use crate::workspace::{CancelToken, WorkspaceLoad};
+use crate::workspace::{CancelToken, WorkspaceLoad, path_key};
 use crate::{rpc_telemetry, telemetry};
 
 pub(crate) struct Request {
@@ -247,6 +247,16 @@ impl Completions {
         }
     }
 
+    pub(super) fn interrupt_path(&mut self, path: &Path) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| path_key(&active.request.path) == path_key(path))
+        {
+            self.interrupt();
+        }
+    }
+
     pub(super) fn cancel(
         &mut self,
         connection: &Connection,
@@ -280,7 +290,7 @@ impl Completions {
                 State::Watching(identity) => {
                     identity != engine.open_document_identity(&active.request.path)
                 }
-                _ => active.stamp != engine.completion_stamp(&active.request.path),
+                _ => !engine.completion_identity_is_current(&active.request.path, active.stamp),
             })
         {
             return self.cancel(
@@ -384,6 +394,7 @@ impl Completions {
         self.next_sequence += 1;
         let sequence = self.next_sequence;
         let cancel = CancelToken::default();
+        active.stamp = engine.completion_stamp(&active.request.path);
         let input = engine.capture_completion(
             &active.request.path,
             active.request.position,
@@ -449,7 +460,17 @@ impl Completions {
         }
         let _trace = rpc_telemetry::step(&active.id, false);
         let response = match completed.outcome {
-            CompletionOutcome::Ready(value) => Ok(value),
+            CompletionOutcome::Ready(value, proof) => {
+                if engine.completion_dependencies_current(
+                    &active.request.path,
+                    active.stamp,
+                    &proof,
+                ) {
+                    Ok(value)
+                } else {
+                    Err((ErrorCode::ContentModified, StaleCompletion.to_string()))
+                }
+            }
             CompletionOutcome::NeedWorkspace(load) => {
                 let trigger = rpc_telemetry::wait_workspace(|| engine.workspace_wait_reason(load));
                 active.state = State::Workspace(load);
@@ -502,7 +523,7 @@ impl Completed {
             return;
         };
         let outcome = match self.outcome {
-            CompletionOutcome::Ready(_) => "ready",
+            CompletionOutcome::Ready(..) => "ready",
             CompletionOutcome::NeedWorkspace(_) => "workspace",
             CompletionOutcome::NeedOpenParse(_) => "open_parse",
             CompletionOutcome::Cancelled => "cancelled",

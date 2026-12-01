@@ -25,13 +25,16 @@ use super::index::{
 use super::large_file::LargeFileMemoryOpt;
 use super::navigation_trace::{NavigationProbe, record, sample};
 use super::package_index::{PackageDeclFile, PackageDeclIndex, PackageDeclKey};
-use super::source::{EditorNames, Source, check_cancelled};
+use super::source::{EditorNames, Source, check_cancelled, check_optional_cancelled};
 use crate::telemetry;
-use crate::workspace::path_key;
+use crate::workspace::{CancelToken, path_key};
 
 mod batch;
 mod declarations;
+mod diagnostic_outlines;
 mod foreground;
+#[cfg(all(test, target_pointer_width = "64"))]
+mod large_core_tests;
 mod package_views;
 mod parsing;
 mod persistent;
@@ -64,9 +67,7 @@ const DECLARATION_ITEM_BYTES: usize = 1024 * 1024;
 const LARGE_DECLARATION_ENTRIES: usize = 12;
 const LARGE_DECLARATION_BYTES: usize = 48 * 1024 * 1024;
 pub(super) const LARGE_DECLARATION_ITEM_BYTES: usize = 4 * 1024 * 1024;
-const CAPTURED_LARGE_DECLARATION_ENTRIES: usize = 32;
-const CAPTURED_LARGE_DECLARATION_BYTES: usize = 16 * 1024 * 1024;
-const CAPTURED_LARGE_DECLARATION_ITEM_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const LARGE_CORE_ITEM_BYTES: usize = 24 * 1024 * 1024;
 const PACKAGE_NAMES_ENTRIES: usize = 4096;
 const PACKAGE_NAMES_BYTES: usize = 16 * 1024 * 1024;
 const PACKAGE_INDEX_BYTES: usize = 32 * 1024 * 1024;
@@ -258,6 +259,7 @@ pub(super) struct SharedDiskCache {
     large_file_memory: LargeFileMemoryOpt,
     files: Arc<CacheLock<Files>>,
     parsed: Arc<CacheLock<Parsed>>,
+    diagnostic_outlines: Arc<Mutex<diagnostic_outlines::DiagnosticOutlineCache>>,
     disk_generation: Arc<AtomicU64>,
     persistent_active: Arc<AtomicBool>,
     presentation: Arc<CacheLock<presentation::PresentationCache>>,
@@ -389,6 +391,15 @@ impl FileReadTicket {
             .map(|revision| revision.source_sha256)
     }
 
+    fn declaration_key(&self) -> Option<DiskDeclarationKey> {
+        let revision = self.persistent_revision?;
+        Some(DiskDeclarationKey {
+            path: self.key.clone(),
+            stamp: revision.stamp,
+            source_sha256: revision.source_sha256,
+        })
+    }
+
     pub(super) fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
@@ -426,6 +437,7 @@ impl NavigationText {
 struct Files {
     cached: Lru<PathBuf, Arc<TextRevision>>,
     package_names: Lru<PathBuf, PackageNames>,
+    large_core: Lru<PathBuf, DiskDeclaration>,
     loading: HashMap<PathBuf, FileLoad>,
     checking: HashMap<foreground::ValidationKey, Arc<Flight<()>>>,
     stubs: persistent::FileStubs,
@@ -433,13 +445,78 @@ struct Files {
     invalidations: VecDeque<PathBuf>,
 }
 
+#[derive(Eq, PartialEq)]
+struct DiskDeclarationKey {
+    path: PathBuf,
+    stamp: persistent::Digest,
+    source_sha256: persistent::Digest,
+}
+
+struct DiskDeclaration {
+    key: DiskDeclarationKey,
+    ticket: FileReadTicket,
+    core: Arc<SharedDeclarations>,
+    bytes: Weak<String>,
+    spellings: Option<Arc<super::implementation::interface_probe::InterfaceSpellings>>,
+}
+
+impl DiskDeclaration {
+    fn weight(&self) -> usize {
+        self.core
+            .cache_weight()
+            .saturating_add(size_of::<(PathBuf, Self)>())
+            .saturating_add(self.key.path.capacity().saturating_mul(2))
+            .saturating_add(self.ticket.path_capacity())
+            .saturating_add(self.spellings.as_ref().map_or(0, |spellings| {
+                size_of_val(spellings.as_ref()) + spellings.heap_weight()
+            }))
+    }
+}
+
 impl Files {
+    fn publish_large_core(
+        &mut self,
+        entry: DiskDeclaration,
+        hydrated: bool,
+    ) -> Retired<PathBuf, DiskDeclaration> {
+        let key = &entry.key.path;
+        if !self.path_is_current(key, entry.ticket.generation)
+            || hydrated && self.stubs.is_disproved(key, entry.ticket.fingerprint)
+            || self.large_core.peek(key).is_some_and(|previous| {
+                previous.key == entry.key
+                    && previous.core.reliable_package_scope == entry.core.reliable_package_scope
+                    && previous.core.scalar_elided == entry.core.scalar_elided
+                    && (previous.spellings.is_some() || entry.spellings.is_none())
+            })
+        {
+            return Retired::empty();
+        }
+        let weight = entry.weight();
+        self.large_core
+            .insert(entry.key.path.clone(), entry, weight)
+    }
+
     fn path_is_current(&self, key: &Path, generation: u64) -> bool {
-        self.generation
-            .checked_sub(generation)
-            .and_then(|delta| usize::try_from(delta).ok())
-            .and_then(|delta| self.invalidations.len().checked_sub(delta))
-            .is_some_and(|start| !self.invalidations.range(start..).any(|path| path == key))
+        self.path_invalidated_since(key, generation) == Some(false)
+    }
+
+    fn path_invalidated_since(&self, key: &Path, generation: u64) -> Option<bool> {
+        let delta = usize::try_from(self.generation.checked_sub(generation)?).ok()?;
+        let total = self.invalidations.len();
+        if self
+            .invalidations
+            .range(total.saturating_sub(delta)..)
+            .any(|path| path == key)
+        {
+            return Some(true);
+        }
+        (delta <= total).then_some(false)
+    }
+
+    fn holds_text(&self, key: &Path, observation: FileObservation, text: &Arc<String>) -> bool {
+        self.cached.peek(key).is_some_and(|current| {
+            current.observation == observation && Arc::ptr_eq(&current.text.text, text)
+        })
     }
 }
 
@@ -652,6 +729,22 @@ pub(super) struct PreparedDeclarations {
 }
 
 impl PreparedDeclarations {
+    fn from_core(
+        path: &Path,
+        declarations: Arc<SharedDeclarations>,
+        ticket: FileReadTicket,
+    ) -> Self {
+        Self {
+            declarations,
+            text: None,
+            persistent_spellings: None,
+            fingerprint: ticket.fingerprint,
+            ticket: Some(ticket),
+            path: path.to_owned(),
+            produced: false,
+        }
+    }
+
     pub(super) fn from_text(
         path: &Path,
         declarations: Arc<SharedDeclarations>,
@@ -676,6 +769,14 @@ impl PreparedDeclarations {
             })
     }
 
+    fn large_disk_declaration(&self) -> bool {
+        self.ticket.as_ref().is_some_and(|ticket| {
+            self.declarations.cache_weight().saturating_add(
+                usize::try_from(ticket.observation.stamp.revision_parts().1).unwrap_or(usize::MAX),
+            ) > DECLARATION_ITEM_BYTES
+        })
+    }
+
     pub(super) fn is_captured(&self) -> bool {
         self.ticket
             .as_ref()
@@ -693,18 +794,14 @@ struct Parsed {
 struct DeclarationCache {
     ordinary: Lru<ContentKey, DeclarationProjection>,
     large: Lru<ContentKey, DeclarationProjection>,
-    captured_large: Lru<PathBuf, (FileReadTicket, Arc<SharedDeclarations>)>,
 }
 
 impl Default for DeclarationCache {
     fn default() -> Self {
         Self {
             ordinary: Lru::new(DECLARATION_ENTRIES, DECLARATION_BYTES),
-            large: Lru::new(LARGE_DECLARATION_ENTRIES, LARGE_DECLARATION_BYTES),
-            captured_large: Lru::new(
-                CAPTURED_LARGE_DECLARATION_ENTRIES,
-                CAPTURED_LARGE_DECLARATION_BYTES,
-            ),
+            // This tier serves large overlay syntax, whose key has no source bytes.
+            large: Lru::new(LARGE_DECLARATION_ENTRIES, LARGE_DECLARATION_ITEM_BYTES),
         }
     }
 }
@@ -857,6 +954,7 @@ impl SharedDiskCache {
                 Files {
                     cached: Lru::new(text_entries, text_bytes),
                     package_names: Lru::new(PACKAGE_NAMES_ENTRIES, PACKAGE_NAMES_BYTES),
+                    large_core: Lru::new(LARGE_DECLARATION_ENTRIES, LARGE_DECLARATION_BYTES),
                     loading: HashMap::new(),
                     checking: HashMap::new(),
                     stubs: persistent::FileStubs::default(),
@@ -875,6 +973,7 @@ impl SharedDiskCache {
                 &wake.0,
             )),
             disk_generation: Arc::default(),
+            diagnostic_outlines: Arc::default(),
             persistent_active: Arc::default(),
             presentation: Arc::new(CacheLock::new(
                 presentation::PresentationCache::default(),
@@ -972,13 +1071,25 @@ impl SharedDiskCache {
     }
 
     fn invalidate_key(&self, key: &Path, known_only: bool, reason: Removal) {
-        let (text, names, _loading, _stub, _packages) = {
+        self.invalidate_key_if(key, known_only, reason, |_| true);
+    }
+
+    fn invalidate_key_if(
+        &self,
+        key: &Path,
+        known_only: bool,
+        reason: Removal,
+        invalidate: impl FnOnce(&Files) -> bool,
+    ) {
+        let (text, names, core, _loading, _stub, _packages) = {
             let mut files = self.files.lock().unwrap();
-            if known_only
-                && files.cached.peek(key).is_none()
-                && files.package_names.peek(key).is_none()
-                && files.stubs.ready(key).is_none()
-                && !files.loading.contains_key(key)
+            if !invalidate(&files)
+                || (known_only
+                    && files.cached.peek(key).is_none()
+                    && files.package_names.peek(key).is_none()
+                    && files.large_core.peek(key).is_none()
+                    && files.stubs.ready(key).is_none()
+                    && !files.loading.contains_key(key))
             {
                 return;
             }
@@ -994,6 +1105,7 @@ impl SharedDiskCache {
             (
                 files.cached.remove(key),
                 files.package_names.remove(key),
+                files.large_core.remove(key),
                 files.loading.remove(key),
                 stub,
                 packages,
@@ -1001,6 +1113,7 @@ impl SharedDiskCache {
         };
         reason.report(CacheKind::Text, usize::from(text.is_some()));
         reason.report(CacheKind::PackageNames, usize::from(names.is_some()));
+        reason.report(CacheKind::LargeDeclarations, usize::from(core.is_some()));
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -1056,6 +1169,13 @@ impl SharedDiskCache {
     ) -> Option<Arc<SharedDeclarations>> {
         let content = {
             let mut files = self.files.try_lock().ok()?;
+            if let Some(entry) = files.large_core.get(key)
+                && entry.ticket.observation.stamp == stamp
+            {
+                trace::lookup(Artifact::Declarations, telemetry::DiskLookup::Hit, None);
+                Self::note_large_core_hit();
+                return Some(entry.core.clone());
+            }
             if let Some(prepared) = files.stubs.ready(key)
                 && prepared
                     .ticket
@@ -1153,7 +1273,11 @@ impl SharedDiskCache {
         })
     }
 
-    pub(super) fn prefetch_implementation_text(&self, path: &Path, ticket: &FileReadTicket) -> bool {
+    pub(super) fn prefetch_implementation_text(
+        &self,
+        path: &Path,
+        ticket: &FileReadTicket,
+    ) -> bool {
         let key = &ticket.key;
         let (flight, slot) = {
             let mut files = self.files.lock().unwrap();
@@ -1167,7 +1291,10 @@ impl SharedDiskCache {
             let Ok(slot) = self.queue_wake.try_reserve() else {
                 return false;
             };
-            (self.register_read(&mut files, key, ticket.observation), slot)
+            (
+                self.register_read(&mut files, key, ticket.observation),
+                slot,
+            )
         };
         trace::lookup(Artifact::Text, telemetry::DiskLookup::Produce, flight.trace);
         self.start_read(
@@ -1217,6 +1344,9 @@ impl SharedDiskCache {
         key: &Path,
         observed: Option<(FileObservation, u64)>,
     ) -> Option<PreparedDeclarations> {
+        if let Ok(Some(core)) = self.load_cached_core(path, key, observed, None) {
+            return Some(core);
+        }
         let (text, generation, bound_package_names) = {
             let mut files = self.files.lock().unwrap();
             let text = files.cached.get(key)?.clone();
@@ -1275,6 +1405,16 @@ impl SharedDiskCache {
         &self,
         text: &NavigationText,
     ) -> Option<Arc<SharedDeclarations>> {
+        if let Some(ticket) = text.read_ticket.as_ref()
+            && let Some(core) = self.cached_core_for_bytes(
+                &ticket.key,
+                ticket.fingerprint,
+                &text.text,
+                Some(ticket),
+            )
+        {
+            return Some(core);
+        }
         let declarations = self
             .parsed
             .lock()
@@ -1289,38 +1429,205 @@ impl SharedDiskCache {
     pub(super) fn captured_large_declarations(
         &self,
         ticket: &FileReadTicket,
+        text: &Arc<String>,
     ) -> Option<Arc<SharedDeclarations>> {
-        let declarations = {
-            let mut parsed = self.parsed.lock().unwrap();
-            let (saved, declarations) = parsed.declarations.captured_large.get(&ticket.key)?;
-            saved.same_revision(ticket).then(|| declarations.clone())?
-        };
-        trace::lookup(Artifact::Declarations, telemetry::DiskLookup::Hit, None);
-        Some(declarations)
+        self.cached_core_for_bytes(&ticket.key, ticket.fingerprint, text, Some(ticket))
     }
 
-    pub(super) fn remember_captured_large_declarations(
+    fn cached_core_for_bytes(
         &self,
-        ticket: &FileReadTicket,
-        declarations: &Arc<SharedDeclarations>,
-    ) {
-        // A snapshot reader can prove the revision before using this projection.
-        // The cache holds no source bytes and cannot supply them on its own.
-        let weight = declarations
-            .cache_weight()
-            .saturating_add(size_of::<(PathBuf, FileReadTicket, Arc<SharedDeclarations>)>())
-            .saturating_add(ticket.key.capacity().saturating_mul(2));
-        if weight <= CAPTURED_LARGE_DECLARATION_ITEM_BYTES {
-            let retired = {
-                let mut parsed = self.parsed.lock().unwrap();
-                parsed.declarations.captured_large.insert_untracked(
-                    ticket.key.clone(),
-                    (ticket.clone(), declarations.clone()),
-                    weight,
-                )
-            };
-            drop(retired);
+        path: &Path,
+        fingerprint: u64,
+        text: &Arc<String>,
+        ticket: Option<&FileReadTicket>,
+    ) -> Option<Arc<SharedDeclarations>> {
+        let key = path_key(path);
+        let (digest, core, same_bytes) = {
+            let mut files = self.files.lock().unwrap();
+            let saved = files.large_core.get(&key)?;
+            if saved.ticket.fingerprint != fingerprint
+                || ticket.is_some_and(|ticket| !ticket.same_revision(&saved.ticket))
+            {
+                return None;
+            }
+            (
+                saved.key.source_sha256,
+                saved.core.clone(),
+                saved.bytes.as_ptr() == Arc::as_ptr(text),
+            )
+        };
+        if !same_bytes {
+            if digest != persistent::sha256(text.as_bytes()) {
+                return None;
+            }
+            let mut files = self.files.lock().unwrap();
+            if let Some(saved) = files.large_core.get_mut(&key)
+                && Arc::ptr_eq(&saved.core, &core)
+            {
+                saved.bytes = Arc::downgrade(text);
+            }
         }
+        trace::lookup(Artifact::Declarations, telemetry::DiskLookup::Hit, None);
+        Self::note_large_core_hit();
+        Some(core)
+    }
+
+    pub(super) fn load_cached_core(
+        &self,
+        path: &Path,
+        key: &Path,
+        observed: Option<(FileObservation, u64)>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<PreparedDeclarations>> {
+        check_optional_cancelled(cancelled)?;
+        let (mut ticket, core, spellings, generation) = {
+            let mut files = self.files.lock().unwrap();
+            let generation = files.generation;
+            let Some(entry) = files.large_core.get(key) else {
+                return Ok(None);
+            };
+            (
+                entry.ticket.clone(),
+                entry.core.clone(),
+                entry.spellings.clone(),
+                generation,
+            )
+        };
+        let Some(revision) = ticket.persistent_revision else {
+            return Ok(None);
+        };
+        let source = persistent::SourceProbe::open(path, key).ok();
+        let stable_observation = observed
+            .filter(|(_, observed_generation)| *observed_generation == generation)
+            .is_none_or(|(observed, _)| observed == ticket.observation);
+        let verified = stable_observation
+            && source.as_ref().is_some_and(|source| {
+                source.metadata().ok().map(FileObservation::from_metadata)
+                    == Some(ticket.observation)
+                    && matches!(
+                        source.verify(revision, false),
+                        Ok(persistent::Verification::StrongHit | persistent::Verification::WeakHit)
+                    )
+            });
+        check_optional_cancelled(cancelled)?;
+        if !verified {
+            self.invalidate_key_if(key, true, Removal::Validation, |files| {
+                files.path_is_current(key, generation)
+                    && files
+                        .large_core
+                        .peek(key)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.core, &core))
+            });
+            return Ok(None);
+        }
+        let mut files = self.files.lock().unwrap();
+        if !files.path_is_current(key, generation) {
+            return Ok(None);
+        }
+        let generation = files.generation;
+        let Some(entry) = files
+            .large_core
+            .get_mut(key)
+            .filter(|entry| Arc::ptr_eq(&entry.core, &core))
+        else {
+            return Ok(None);
+        };
+        ticket.generation = generation;
+        entry.ticket.generation = generation;
+        drop(files);
+        trace::lookup(Artifact::Declarations, telemetry::DiskLookup::Hit, None);
+        Self::note_large_core_hit();
+        let mut prepared = PreparedDeclarations::from_core(path, core, ticket);
+        prepared.persistent_spellings = spellings;
+        Ok(Some(prepared))
+    }
+
+    fn note_large_core_hit() {
+        if let Some(summary) = telemetry::cache_summary() {
+            summary.large_core_hit();
+        }
+    }
+
+    fn remember_large_core(
+        &self,
+        path: &Path,
+        ticket: &FileReadTicket,
+        text: Option<&Arc<String>>,
+        core: &Arc<SharedDeclarations>,
+        spellings: Option<&Arc<super::implementation::interface_probe::InterfaceSpellings>>,
+        trace: Option<FlightTrace>,
+    ) {
+        if let Some(entry) = self.prepare_large_core(path, ticket, text, core, spellings, trace) {
+            let retired = self
+                .files
+                .lock()
+                .unwrap()
+                .publish_large_core(entry, text.is_none());
+            retired.report(CacheKind::LargeDeclarations);
+        }
+    }
+
+    fn prepare_large_core(
+        &self,
+        path: &Path,
+        ticket: &FileReadTicket,
+        text: Option<&Arc<String>>,
+        core: &Arc<SharedDeclarations>,
+        spellings: Option<&Arc<super::implementation::interface_probe::InterfaceSpellings>>,
+        trace: Option<FlightTrace>,
+    ) -> Option<DiskDeclaration> {
+        let source_len = text.map_or_else(
+            || usize::try_from(ticket.observation.stamp.revision_parts().1).unwrap_or(usize::MAX),
+            |text| text.capacity(),
+        );
+        if source_len.saturating_add(core.cache_weight()) <= DECLARATION_ITEM_BYTES
+            || ticket.key != path_key(path)
+            || !self.ticket_path_is_current(ticket)
+        {
+            return None;
+        }
+        let mut ticket = ticket.clone();
+        let path_key = ticket.key.clone();
+        let source = if ticket.persistent_revision.is_none() {
+            let source = persistent::SourceProbe::open(path, &path_key).ok();
+            ticket.persistent_revision = source.as_ref().zip(text).and_then(|(file, text)| {
+                (file.metadata().ok().map(FileObservation::from_metadata)
+                    == Some(ticket.observation))
+                .then(|| file.verify_bytes(text.as_bytes()).ok().flatten())
+                .flatten()
+            });
+            source
+        } else {
+            None
+        };
+        let key = ticket.declaration_key()?;
+        ticket.captured = false;
+        let entry = DiskDeclaration {
+            key,
+            ticket,
+            core: core.clone(),
+            bytes: text.map_or_else(Weak::new, Arc::downgrade),
+            spellings: spellings.cloned(),
+        };
+        let weight = entry.weight();
+        if weight > LARGE_CORE_ITEM_BYTES {
+            Self::report_large_core_rejection(path, core, weight, trace);
+            return None;
+        }
+        drop(source);
+        Some(entry)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_core_weight(&self, path: &Path) -> Option<usize> {
+        Some(
+            self.files
+                .lock()
+                .unwrap()
+                .large_core
+                .peek(&path_key(path))?
+                .weight(),
+        )
     }
 
     pub(super) fn load(
@@ -1358,6 +1665,12 @@ impl SharedDiskCache {
         cancelled: Option<&AtomicBool>,
         probe: Option<&NavigationProbe>,
     ) -> Result<PreparedDeclarations> {
+        if prefetched.is_none()
+            && let Some(prepared) = self.load_cached_core(path, &path_key(path), None, cancelled)?
+        {
+            record(probe, |counts| counts.declaration_hits += 1);
+            return Ok(prepared);
+        }
         if prefetched
             .as_ref()
             .and_then(|text| text.read_ticket.as_ref())
@@ -1436,6 +1749,15 @@ impl SharedDiskCache {
         text.read_ticket
             .as_ref()
             .is_some_and(|ticket| self.validates_ticket(path, ticket, Some(&text.text)))
+    }
+
+    pub(super) fn ticket_path_is_current(&self, ticket: &FileReadTicket) -> bool {
+        self.generation() == ticket.generation
+            || self
+                .files
+                .lock()
+                .unwrap()
+                .path_is_current(&ticket.key, ticket.generation)
     }
 
     pub(super) fn validates_ticket(
@@ -1615,31 +1937,28 @@ impl SharedDiskCache {
                     TextAdmission::Interactive => files.cached.get(key),
                     TextAdmission::Scan => files.cached.peek(key),
                 };
-                let request =
-                    if let Some(text) = cached.filter(|text| text.observation == observation) {
-                        SourceRequest::Cached(Some(text.clone()))
-                    } else {
-                        match files.loading.get(key) {
-                            Some(load)
-                                if load
-                                    .observation
-                                    .is_none_or(|current| current == observation) =>
-                            {
-                                SourceRequest::Join(load.flight.clone())
-                            }
-                            _ if let Err(pending) = self.reserve_for(cancelled, &mut slot) => {
-                                SourceRequest::Busy(pending)
-                            }
-                            _ => {
-                                on_demand = telemetry::enabled() && files.stubs.has_ready(key);
-                                SourceRequest::Produce(self.register_read(
-                                    &mut files,
-                                    key,
-                                    observation,
-                                ))
-                            }
+                let request = if let Some(text) =
+                    cached.filter(|text| text.observation == observation)
+                {
+                    SourceRequest::Cached(Some(text.clone()))
+                } else {
+                    match files.loading.get(key) {
+                        Some(load)
+                            if load
+                                .observation
+                                .is_none_or(|current| current == observation) =>
+                        {
+                            SourceRequest::Join(load.flight.clone())
                         }
-                    };
+                        _ if let Err(pending) = self.reserve_for(cancelled, &mut slot) => {
+                            SourceRequest::Busy(pending)
+                        }
+                        _ => {
+                            on_demand = telemetry::enabled() && files.stubs.has_ready(key);
+                            SourceRequest::Produce(self.register_read(&mut files, key, observation))
+                        }
+                    }
+                };
                 (request, generation, on_demand)
             };
             request.trace(Artifact::Text);
@@ -1886,21 +2205,31 @@ impl SharedDiskCache {
             && validation.confirms(path, key, proof, &self.completion_scan_directories)
         {
             return self.generation() == ticket.generation
-                || self.files.lock().unwrap().path_is_current(key, ticket.generation);
+                || self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .path_is_current(key, ticket.generation);
         }
         #[cfg(not(windows))]
         let _ = validation;
         self.validates_scan_ticket(path, ticket)
     }
 
-    pub(super) fn finish_completion_scan(&self, scan: &mut ScanValidation) -> bool {
-        #[cfg(windows)]
-        return scan.finish(&self.completion_scan_directories, &self.queue_wake);
-        #[cfg(not(windows))]
-        {
-            let _ = scan;
-            true
+    pub(super) fn finish_completion_scan(
+        &self,
+        scan: &mut ScanValidation,
+        cancel: Option<&CancelToken>,
+    ) -> Result<bool> {
+        let cancelled = cancel.map(CancelToken::flag);
+        if !scan.finish_export_files(cancelled)? {
+            return Ok(false);
         }
+        #[cfg(windows)]
+        if !scan.finish(&self.completion_scan_directories, &self.queue_wake, cancel)? {
+            return Ok(false);
+        }
+        scan.finish_export_epochs(self, cancelled)
     }
 
     pub(super) fn promote_scan_read(&self, path: &Path, text: &NavigationText) -> Result<()> {
@@ -2103,10 +2432,11 @@ impl SharedDiskCache {
         if self.generation() == generation {
             return true;
         }
-        let files = self.files.lock().unwrap();
-        files.cached.peek(key).is_some_and(|current| {
-            current.observation == observation
-                && text.is_some_and(|text| Arc::ptr_eq(&current.text.text, text))
+        text.is_some_and(|text| {
+            self.files
+                .lock()
+                .unwrap()
+                .holds_text(key, observation, text)
         })
     }
 }
@@ -2441,12 +2771,19 @@ impl<K: Eq + Hash, V> Lru<K, V> {
     where
         K: std::borrow::Borrow<Q>,
     {
+        self.get_mut(key).map(|value| &*value)
+    }
+
+    fn get_mut<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         let (_, slot) = self.find(key)?;
         if self.mru != Some(slot) {
             self.unlink(slot);
             self.link_as_mru(slot);
         }
-        Some(&self.entry(slot).value)
+        Some(&mut self.entry_mut(slot).value)
     }
 
     fn unlink(&mut self, slot: LruSlot) {
@@ -2717,7 +3054,14 @@ impl SharedDiskCache {
             let mut parsed = self.parsed.lock().unwrap();
             std::mem::take(&mut parsed.declarations)
         };
-        drop(retired);
+        let disk = {
+            let mut files = self.files.lock().unwrap();
+            std::mem::replace(
+                &mut files.large_core,
+                Lru::new(LARGE_DECLARATION_ENTRIES, LARGE_DECLARATION_BYTES),
+            )
+        };
+        drop((retired, disk));
     }
 
     pub(super) fn set_hook(&self, hook: Option<TestHook>) {
@@ -2775,28 +3119,32 @@ mod tests {
     }
 
     #[test]
-    fn captured_large_declaration_cache_has_its_own_projection_budget() {
+    fn detached_large_declaration_cache_admits_by_core_weight() {
         let project = TestProject::new();
         let text = "package sample\ntype T struct{}\n";
         let cache = SharedDiskCache::default();
         for (filename, weight, retained) in [
             ("accepted.go", 4_935_129, true),
-            ("rejected.go", CAPTURED_LARGE_DECLARATION_ITEM_BYTES, false),
+            ("rejected.go", LARGE_CORE_ITEM_BYTES, false),
         ] {
             let path = project.write(filename, text);
             let read = cache.read(&path, None, None).unwrap().capture();
             let ticket = read.read_ticket.as_ref().unwrap();
-            let source = Source::parse(&mut parser(), path, text.to_owned(), None).unwrap();
+            let source = Source::parse(&mut parser(), path.clone(), text.to_owned(), None).unwrap();
             let mut declarations =
                 SharedDeclarations::collect(&IndexedSource::new(source, None), &SHARED_LOAD)
                     .unwrap();
             declarations.cache_weight = weight;
             let declarations = Arc::new(declarations);
-            cache.remember_captured_large_declarations(ticket, &declarations);
-            assert_eq!(
-                cache.captured_large_declarations(ticket).is_some(),
-                retained
-            );
+            cache.remember_large_core(&path, ticket, Some(&read.text), &declarations, None, None);
+            let hit = cache
+                .load_cached_core(&path, &path_key(&path), None, None)
+                .unwrap();
+            assert_eq!(hit.is_some(), retained);
+            if let Some(hit) = hit {
+                assert!(hit.text.is_none());
+                assert!(Arc::ptr_eq(&declarations, &hit.declarations));
+            }
         }
     }
 
@@ -3021,7 +3369,7 @@ mod tests {
                 _ => {}
             })));
             let read = || cache.read(&path, Some(&SHARED_LOAD), None).unwrap();
-            thread::scope(|scope| {
+            let raw = thread::scope(|scope| {
                 let producer = scope.spawn(read);
                 reading.recv_timeout(timeout).unwrap();
                 let subscriber = scope.spawn(read);
@@ -3031,15 +3379,36 @@ mod tests {
                 let produced = producer.join().unwrap();
                 let subscribed = subscriber.join().unwrap();
                 assert!(Arc::ptr_eq(&produced.text, &subscribed.text));
+                produced
             });
+            cache.set_hook(None);
             let request = lsp_server::RequestId::from(42);
             telemetry::with_context(Some(telemetry::Context::request(&request)), || {
                 for _ in 0..100 {
                     read();
                 }
             });
-            cache.invalidate_disk_change(&path_key(&path), true);
             let mut parser = parser();
+            let source = Source::parse(
+                &mut parser,
+                path.clone(),
+                raw.text.as_str().to_owned(),
+                None,
+            )
+            .unwrap();
+            let mut core =
+                SharedDeclarations::collect(&IndexedSource::new(source, None), &SHARED_LOAD)
+                    .unwrap();
+            core.cache_weight = LARGE_CORE_ITEM_BYTES;
+            cache.remember_large_core(
+                &path,
+                raw.read_ticket.as_ref().unwrap(),
+                Some(&raw.text),
+                &Arc::new(core),
+                None,
+                None,
+            );
+            cache.invalidate_disk_change(&path_key(&path), true);
             let malformed = NavigationText {
                 text: Arc::new("package p\nvar Broken = (\n".to_owned()),
                 stamp: None,
@@ -3181,11 +3550,12 @@ mod tests {
             .unwrap();
         assert!(oversized["document"].as_str().unwrap().starts_with("h:"));
         let weight = oversized["weight_bytes"].as_u64().unwrap();
-        assert_eq!(oversized["limit_bytes"], LARGE_DECLARATION_ITEM_BYTES);
-        assert!(weight > LARGE_DECLARATION_ITEM_BYTES as u64);
+        assert_eq!(oversized["limit_bytes"], LARGE_CORE_ITEM_BYTES);
+        assert!(weight > LARGE_CORE_ITEM_BYTES as u64);
         let parts = oversized["weight_parts"].as_object().unwrap();
         assert_eq!(parts.len(), 4);
-        assert!(parts.values().all(|part| part.as_u64().unwrap() > 0));
+        assert_eq!(parts["source_capacity"], 0);
+        assert!(parts["file_index"].as_u64().unwrap() > 0);
         assert_eq!(
             parts
                 .values()

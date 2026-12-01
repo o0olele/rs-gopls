@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use lsp_types::Position;
+use lsp_types::{CompletionItemKind, Position, Range};
 
 use super::*;
-use crate::semantic::index::IndexedSource;
+use crate::semantic::index::{CompletionMetadata, CompletionRow, IndexedSource};
 use crate::semantic::package_index::{
     FileOrdinals, PackageDeclFile, PackageLookup, PackageLookupFiles,
 };
@@ -44,35 +44,46 @@ var Duplicate string
 "#;
 
 fn collect(path: &Path, text: &str) -> SharedDeclarations {
+    collect_file(path, text).0
+}
+
+fn collect_file(path: &Path, text: &str) -> (SharedDeclarations, DiagnosticOutline) {
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_go::LANGUAGE.into())
         .unwrap();
     let source = Source::parse(&mut parser, path.to_owned(), text.to_owned(), None).unwrap();
-    SharedDeclarations::collect(&IndexedSource::new(source, None), &AtomicBool::new(false)).unwrap()
+    let outline =
+        crate::symbols::collect_diagnostic_outline(&source.tree, &source.text, None).unwrap();
+    let core =
+        SharedDeclarations::collect(&IndexedSource::new(source, None), &AtomicBool::new(false))
+            .unwrap();
+    (core, outline)
 }
 
 #[test]
-fn file_round_trip_preserves_core_declarations_without_display_data() {
+fn file_round_trip_preserves_core_declarations_and_completion_metadata_without_docs() {
     let path = Path::new("fixtures/a.go");
-    let original = collect(path, SOURCE);
-    let bytes = encode_file(&original).unwrap();
-    let restored = decode_file(&bytes, SOURCE.len() as u64).unwrap();
-    assert_eq!(bytes, encode_file(&restored).unwrap());
-    assert_eq!(bytes, encode_file(&collect(path, SOURCE)).unwrap());
+    let (original, original_outline) = collect_file(path, SOURCE);
+    let bytes = encode_file(&original, &original_outline).unwrap();
+    let (restored, restored_outline) = decode_file(&bytes, SOURCE.len() as u64).unwrap();
+    assert_eq!(bytes, encode_file(&restored, &restored_outline).unwrap());
+    let (cold, cold_outline) = collect_file(path, SOURCE);
+    assert_eq!(bytes, encode_file(&cold, &cold_outline).unwrap());
     assert_eq!(restored.index.package_name, original.index.package_name);
     assert_eq!(
         restored.index.package_selection,
         original.index.package_selection
     );
     assert_eq!(restored.summary, original.summary);
+    assert_eq!(restored.index.completion, original.index.completion);
     let ordinary_package_doc = "Package sample contains ordinary docs.";
-    let ordinary_package = collect(
+    let (ordinary_package, ordinary_outline) = collect_file(
         path,
         &format!("// {ordinary_package_doc}\npackage sample\n"),
     );
     assert!(
-        !encode_file(&ordinary_package)
+        !encode_file(&ordinary_package, &ordinary_outline)
             .unwrap()
             .windows(ordinary_package_doc.len())
             .any(|window| window == ordinary_package_doc.as_bytes())
@@ -99,9 +110,8 @@ fn file_round_trip_preserves_core_declarations_without_display_data() {
         original.index.imports[0].alias
     );
     assert_eq!(restored.editor_names.imports, original.editor_names.imports);
-    let outline = |declarations: &SharedDeclarations| {
+    let outline = |declarations: &DiagnosticOutline| {
         declarations
-            .outline
             .declarations
             .iter()
             .map(|entry| {
@@ -115,18 +125,16 @@ fn file_round_trip_preserves_core_declarations_without_display_data() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(outline(&restored), outline(&original));
+    assert_eq!(outline(&restored_outline), outline(&original_outline));
     assert_eq!(
-        restored
-            .outline
+        restored_outline
             .declarations
             .iter()
             .filter(|entry| entry.name == "Duplicate")
             .count(),
         2
     );
-    let structure = restored
-        .outline
+    let structure = restored_outline
         .declarations
         .iter()
         .find(|entry| entry.name == "Sequence")
@@ -152,6 +160,28 @@ fn file_round_trip_preserves_core_declarations_without_display_data() {
     assert!(signature.variadic);
     assert_eq!(signature.type_parameters[0].constraint.terms.len(), 2);
     assert_eq!(signature.results.len(), 2);
+    let transform = restored
+        .index
+        .completion_description(
+            function.range,
+            "Transform",
+            CompletionItemKind::FUNCTION,
+            true,
+        )
+        .unwrap();
+    assert_eq!(transform.kind, CompletionItemKind::FUNCTION);
+    assert_eq!(
+        transform.label_suffix.as_deref(),
+        Some("(first T, rest ...T)")
+    );
+    assert!(transform.deprecated && transform.has_parameters);
+    let constant = restored.index.symbols.declaration("Int").unwrap();
+    let constant = restored
+        .index
+        .completion_description(constant.range, "Int", CompletionItemKind::VARIABLE, false)
+        .unwrap();
+    assert_eq!(constant.kind, CompletionItemKind::CONSTANT);
+    assert_eq!(constant.detail.as_deref(), Some("const Int"));
     let ty = restored.index.symbols.member("Sequence", "Array").unwrap();
     let SymbolKind::Value(Some(ty)) = &ty.kind else {
         panic!("array expected")
@@ -166,7 +196,7 @@ fn file_round_trip_preserves_core_declarations_without_display_data() {
     assert!(matches!(element.kind, TypeRefKind::Function(_)));
     let method = restored.index.symbols.member("Sequence", "Method").unwrap();
     assert!(method.pointer_receiver);
-    assert_eq!(method.receiver_parameters, [Some("T".to_owned())]);
+    assert_eq!(method.receiver_parameters.as_ref(), [Some("T".to_owned())]);
 
     for (spelling, kind) in [
         ("-2", Some("int")),
@@ -209,10 +239,12 @@ fn package_round_trip_preserves_candidate_and_diagnostic_order() {
         }
     });
     let cancel = AtomicBool::new(false);
-    let original = PackageDeclIndex::collect(&files, "sample", &cancel).unwrap();
+    let original = PackageDeclIndex::collect(&files, &cancel).unwrap();
     let bytes = encode_package(&original).unwrap();
     let restored = decode_package(&bytes).unwrap();
-    assert_eq!(bytes, encode_package(&restored).unwrap());
+    assert_eq!(bytes, encode_package(&restored.index).unwrap());
+    assert!(restored.diagnostics.is_none());
+    let restored = restored.index;
     assert_eq!(restored.files, original.files);
     assert_eq!(restored.declarations, original.declarations);
     assert_eq!(restored.types, original.types);
@@ -224,26 +256,54 @@ fn package_round_trip_preserves_candidate_and_diagnostic_order() {
         ))
     );
     assert!(restored.type_location("Shared").is_none());
-    assert_eq!(restored.diagnostics.globals, original.diagnostics.globals);
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_go::LANGUAGE.into())
+        .unwrap();
+    let diagnostics = crate::semantic::diagnostics::DiagnosticPackageNames::collect(
+        &original.files,
+        "sample",
+        Some(&cancel),
+        |path| {
+            let (_, text) = inputs
+                .iter()
+                .find(|(file, _)| Path::new(file) == path)
+                .unwrap();
+            let source = Source::parse(&mut parser, path.to_owned(), (*text).to_owned(), None)?;
+            crate::symbols::collect_diagnostic_outline(&source.tree, &source.text, Some(&cancel))
+                .map(Arc::new)
+                .map(Some)
+        },
+    )
+    .unwrap();
+    let legacy = package::PackageRecord {
+        index: original,
+        diagnostics: Some(diagnostics),
+    };
+    let legacy_bytes = wire::encode(&package::PackageWire::Borrowed(
+        &legacy.index,
+        legacy.diagnostics.as_ref(),
+    ))
+    .unwrap();
+    let restored_legacy = decode_package(&legacy_bytes).unwrap();
     assert_eq!(
-        restored.diagnostics.first_globals,
-        original.diagnostics.first_globals
+        legacy_bytes,
+        wire::encode(&package::PackageWire::Borrowed(
+            &restored_legacy.index,
+            restored_legacy.diagnostics.as_ref()
+        ))
+        .unwrap()
     );
-    assert_eq!(
-        restored.diagnostics.first_methods,
-        original.diagnostics.first_methods
-    );
-    assert_eq!(
-        restored.diagnostics.direct_fields,
-        original.diagnostics.direct_fields
-    );
-    assert_eq!(restored.diagnostics.paths, original.diagnostics.paths);
-    assert_eq!(
-        restored.diagnostics.incomplete,
-        original.diagnostics.incomplete
-    );
-    assert_eq!(restored.diagnostics.first_globals["Shared"], 0);
-    assert_eq!(restored.diagnostics.paths[0], Path::new("a.go"));
+    let diagnostic = restored_legacy.diagnostics.unwrap();
+    let original_diagnostic = legacy.diagnostics.unwrap();
+    assert_eq!(diagnostic.globals, original_diagnostic.globals);
+    assert_eq!(diagnostic.first_globals, original_diagnostic.first_globals);
+    assert_eq!(diagnostic.first_methods, original_diagnostic.first_methods);
+    assert_eq!(diagnostic.direct_fields, original_diagnostic.direct_fields);
+    assert_eq!(diagnostic.paths, original_diagnostic.paths);
+    assert_eq!(diagnostic.incomplete, original_diagnostic.incomplete);
+    assert_eq!(diagnostic.first_globals["Shared"], 0);
+    assert_eq!(diagnostic.paths[0], Path::new("a.go"));
     let restored = PackageLookupFiles::Indexed(Arc::new(restored));
     for (lookup, expected) in [
         (PackageLookup::Symbol("Shared", None), vec!["z.go", "a.go"]),
@@ -261,7 +321,7 @@ fn package_round_trip_preserves_candidate_and_diagnostic_order() {
 }
 
 #[test]
-fn wire_append_preserves_schema_three_string_order_and_prefix() {
+fn wire_append_preserves_string_order_and_prefix() {
     let value = vec!["é".to_owned(), "x".to_owned(), "é".to_owned()];
     let mut record = Vec::with_capacity(32);
     record.extend_from_slice(&[0xaa, 0xbb]);
@@ -300,6 +360,7 @@ fn record_buffers_release_oversized_allocations_on_reset() {
 
 #[test]
 fn envelope_rejects_wrong_schema_length_checksum_kind_and_key() {
+    assert_eq!(SCHEMA_VERSION, 5);
     let key = sha256(b"file locator");
     let revision = sha256(b"revision");
     for kind in [RecordKind::File, RecordKind::Package] {
@@ -335,6 +396,60 @@ fn envelope_rejects_wrong_schema_length_checksum_kind_and_key() {
 }
 
 #[test]
+fn file_export_summary_is_independently_decodable_and_rejects_invalid_rows() {
+    let (core, outline) = collect_file(
+        Path::new("names.go"),
+        "package sample\ntype Public int\nvar Éxport int\nvar private int\n",
+    );
+    let key = sha256(b"name locator");
+    let source = super::super::SourceRevision {
+        stamp: [0; 32],
+        source_sha256: [0; 32],
+        journal: None,
+    };
+    let mut buffers = RecordBuffers::default();
+    buffers
+        .file(&key, &[0; 32], source, 0, &None, &core, &outline)
+        .unwrap();
+    let record = decode_record(buffers.bytes(), RecordKind::File, &key).unwrap();
+    let without_body =
+        encode_record(RecordKind::File, &key, &[0; 32], record.metadata, &[255]).unwrap();
+    let record = decode_record(&without_body, RecordKind::File, &key).unwrap();
+    let mut metadata = record.metadata;
+    super::super::decode_revision(&mut metadata).unwrap();
+    let (names, spellings) = split_file_metadata(metadata).unwrap();
+    let exports = decode_export_names(names).unwrap().unwrap();
+    assert_eq!(
+        exports.iter().collect::<Vec<_>>(),
+        [("Public", true), ("Éxport", false)]
+    );
+    assert!(decode_spellings(spellings).unwrap().is_none());
+    assert!(decode_file(record.body, 100).is_none());
+
+    for rows in [
+        [("Zulu", false), ("Alpha", false)],
+        [("Alpha", true), ("Alpha", false)],
+        [("Alpha", true), ("private", false)],
+    ] {
+        let names = ExportNames::from_sorted(rows).map(Arc::new);
+        assert!(decode_export_names(&wire::encode(&names).unwrap()).is_none());
+    }
+    let invalid_offset = Some(Arc::new(ExportNames {
+        text: "É".into(),
+        rows: Box::new([ExportName {
+            start: 0,
+            end: 1,
+            is_type: false,
+        }]),
+    }));
+    assert!(decode_export_names(&wire::encode(&invalid_offset).unwrap()).is_none());
+    let mut invalid_flag = names.to_vec();
+    *invalid_flag.last_mut().unwrap() = 2;
+    assert!(decode_export_names(&invalid_flag).is_none());
+    assert!(split_file_metadata(&[u8::MAX; 4]).is_none());
+}
+
+#[test]
 fn malformed_body_cannot_publish_partially_decoded_declarations() {
     for bytes in [
         &[0xff; 16][..],
@@ -346,14 +461,61 @@ fn malformed_body_cannot_publish_partially_decoded_declarations() {
         assert!(decode_file(bytes, 100).is_none());
         assert!(decode_package(bytes).is_none());
     }
-    let mut bytes = encode_file(&collect(
-        Path::new("valid.go"),
-        "package sample\ntype T int\n",
-    ))
-    .unwrap();
+    let (core, outline) = collect_file(Path::new("valid.go"), "package sample\ntype T int\n");
+    let mut bytes = encode_file(&core, &outline).unwrap();
     assert!(decode_file(&bytes, 1).is_none());
     bytes.push(0);
     assert!(decode_file(&bytes, 100).is_none());
+}
+
+#[test]
+fn boxed_receiver_parameters_keep_the_v4_vector_encoding() {
+    for previous in [Vec::new(), vec![Some("T".to_owned()), None]] {
+        let legacy = wire::encode(&previous).unwrap();
+        let boxed = previous.into_boxed_slice();
+        assert_eq!(wire::encode(&boxed).unwrap(), legacy);
+        assert_eq!(
+            wire::decode::<Box<[Option<String>]>>(&legacy, None),
+            Some(boxed),
+        );
+    }
+}
+
+#[test]
+fn malformed_completion_metadata_is_rejected() {
+    let row = |start, detail_id, flags| CompletionRow {
+        range: Range::new(Position::new(0, start), Position::new(0, start + 1)),
+        detail_id,
+        suffix_id: 0,
+        flags,
+    };
+    let table = |rows: Vec<CompletionRow>, offsets: &[u32], text: &str| CompletionMetadata {
+        rows: rows.into_boxed_slice(),
+        offsets: offsets.into(),
+        text: text.into(),
+    };
+    let valid = table(vec![row(0, 1, 0), row(1, 0, 0)], &[0, 2], "é");
+    let bytes = wire::encode(&valid).unwrap();
+    assert_eq!(
+        wire::decode::<CompletionMetadata>(&bytes, Some(2)),
+        Some(valid)
+    );
+    assert!(wire::decode::<CompletionMetadata>(&bytes, Some(1)).is_none());
+    assert!(wire::decode::<CompletionMetadata>(&bytes[..bytes.len() - 1], Some(2)).is_none());
+    for invalid in [
+        table(vec![row(0, 1, 0), row(0, 0, 0)], &[0, 2], "é"),
+        table(vec![row(1, 1, 0), row(0, 0, 0)], &[0, 2], "é"),
+        table(vec![row(0, 2, 0)], &[0, 2], "é"),
+        table(vec![row(0, 1, 0x80)], &[0, 2], "é"),
+        table(vec![row(0, 1, 0)], &[0, 1, 2], "é"),
+        table(vec![row(0, 1, 0)], &[0, 1, 2], "aa"),
+        table(vec![row(0, 1, 0)], &[0, 1], "ab"),
+    ] {
+        let bytes = wire::encode(&invalid).unwrap();
+        assert!(wire::decode::<CompletionMetadata>(&bytes, Some(2)).is_none());
+    }
+    // A table cannot reserve space for more entries than the record contains.
+    assert!(wire::decode::<CompletionMetadata>(&[0, 0xff, 0xff, 0x0f], None).is_none());
 }
 
 #[test]
@@ -364,7 +526,7 @@ fn package_rejects_postings_outside_the_file_and_diagnostic_vectors() {
         declarations: Arc::new(collect(&path, "package sample\nvar Value int\n")),
         path,
     };
-    let mut index = PackageDeclIndex::collect(&[file], "sample", &AtomicBool::new(false)).unwrap();
+    let mut index = PackageDeclIndex::collect(&[file], &AtomicBool::new(false)).unwrap();
     index
         .declarations
         .insert("Value".into(), FileOrdinals::One(1));
@@ -372,17 +534,37 @@ fn package_rejects_postings_outside_the_file_and_diagnostic_vectors() {
     index
         .declarations
         .insert("Value".into(), FileOrdinals::One(0));
-    index
-        .diagnostics
-        .first_globals
-        .insert("Value".to_owned(), 1);
-    assert!(decode_package(&encode_package(&index).unwrap()).is_none());
-    index
-        .diagnostics
-        .first_globals
-        .insert("Value".to_owned(), 0);
-    index.diagnostics.paths[0] = PathBuf::from("foreign.go");
-    assert!(decode_package(&encode_package(&index).unwrap()).is_none());
+    let mut record = package::PackageRecord {
+        index,
+        diagnostics: Some(crate::semantic::diagnostics::DiagnosticPackageNames {
+            paths: vec![PathBuf::from("fixture.go")],
+            first_globals: [("Value".to_owned(), 1)].into(),
+            ..Default::default()
+        }),
+    };
+    assert!(
+        decode_package(
+            &wire::encode(&package::PackageWire::Borrowed(
+                &record.index,
+                record.diagnostics.as_ref()
+            ))
+            .unwrap()
+        )
+        .is_none()
+    );
+    let diagnostics = record.diagnostics.as_mut().unwrap();
+    diagnostics.first_globals.insert("Value".to_owned(), 0);
+    diagnostics.paths[0] = PathBuf::from("foreign.go");
+    assert!(
+        decode_package(
+            &wire::encode(&package::PackageWire::Borrowed(
+                &record.index,
+                record.diagnostics.as_ref()
+            ))
+            .unwrap()
+        )
+        .is_none()
+    );
 }
 
 #[test]

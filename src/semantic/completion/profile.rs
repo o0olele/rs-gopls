@@ -146,6 +146,17 @@ impl Trace {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test(path: &Path, position: Position) -> Self {
+        Self::new(path, position, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(super) fn body_reads(&self) -> (usize, usize) {
+        let guard = self.profile.as_ref().unwrap().lock().unwrap();
+        (guard.stats.disk_reads, guard.stats.project_prefilter_reads)
+    }
+
     pub(super) fn sdk(&self, state: &'static str, stats: Option<InventoryStats>) {
         self.update(|profile| {
             if profile.stats.import_search_unix_ms.is_none() {

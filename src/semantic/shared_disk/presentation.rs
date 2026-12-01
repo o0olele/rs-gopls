@@ -1,15 +1,16 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use lsp_types::{CompletionItemKind, Range};
-use tree_sitter::Node;
 
-use crate::semantic::completion::render::{Description, describe_with_docs};
+use crate::semantic::completion::render::describe_with_docs;
+use crate::semantic::completion::sdk_names::scan_function_bodies_cancellable;
 use crate::semantic::hover::{projected_package_documentation, projected_signature};
+use crate::semantic::presentation::collect_member_names;
 use crate::semantic::source::node_text;
-use crate::symbols::{
-    WorkspaceSymbolProjection, collect_workspace_symbol_projection, named_type_name,
-};
+use crate::symbols::{WorkspaceSymbolProjection, collect_workspace_symbol_projection};
+use crate::telemetry::PresentationAdmission;
 
 use super::declarations::ARC_HEADER;
 use super::*;
@@ -61,6 +62,7 @@ impl PresentationCache {
 
     pub(super) fn request(
         &mut self,
+        path: &Path,
         key: &ContentKey,
         ticket: Option<&FileReadTicket>,
         wake: &Sender<()>,
@@ -81,7 +83,9 @@ impl PresentationCache {
         if let Err(pending) = reserve() {
             return SourceRequest::Busy(pending);
         }
-        let flight = Arc::new(Flight::traced(wake, Artifact::Presentation));
+        let trace = FlightTrace::new(Artifact::Presentation, Operation::Source)
+            .map(|trace| trace.with_object(path));
+        let flight = Arc::new(Flight::with_trace(Some(wake.clone()), trace));
         self.loading.insert(key.clone(), flight.clone());
         SourceRequest::Produce(flight)
     }
@@ -89,31 +93,204 @@ impl PresentationCache {
     fn finish(
         &mut self,
         key: ContentKey,
-        cached: Option<ProjectionContentKey>,
+        admission: std::result::Result<ProjectionContentKey, PresentationAdmission>,
         result: Result<Arc<SharedPresentation>>,
     ) -> (
         Retired<ProjectionContentKey, Arc<SharedPresentation>>,
         Arc<PresentationFlight>,
+        Option<PresentationAdmission>,
     ) {
         let flight = self
             .loading
             .remove(&key)
             .expect("registered display flight");
-        let retired = match (&result, cached) {
-            (Ok(display), Some(cached)) if self.overlays.admits(&key) => {
+        let (retired, outcome) = match (admission, &result) {
+            (Ok(cached), Ok(display)) if self.overlays.admits(&key) => {
                 let weight = display
                     .cache_weight()
                     .saturating_add(cached.source_weight());
-                self.cached.insert(cached, display.clone(), weight)
+                if self.cached.get(&cached).is_some() {
+                    (Retired::empty(), Some(PresentationAdmission::AlreadyCached))
+                } else {
+                    let outcome = if weight > self.cached.byte_limit || self.cached.entry_limit == 0
+                    {
+                        PresentationAdmission::Oversized
+                    } else {
+                        PresentationAdmission::Admitted
+                    };
+                    (
+                        self.cached.insert(cached, display.clone(), weight),
+                        Some(outcome),
+                    )
+                }
             }
-            _ => Retired::empty(),
+            (Ok(_), Ok(_)) => (Retired::empty(), Some(PresentationAdmission::Overlay)),
+            (Err(reason), _) => (Retired::empty(), Some(reason)),
+            (Ok(_), Err(_)) => (Retired::empty(), None),
         };
         flight.finish(result);
-        (retired, flight)
+        (retired, flight, outcome)
     }
 }
 
 impl SharedDiskCache {
+    pub(in crate::semantic) fn renew_completion_text_ticket(
+        &self,
+        path: &Path,
+        text: &mut NavigationText,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<bool> {
+        let Some(ticket) = &mut text.read_ticket else {
+            return Ok(false);
+        };
+        if self.generation() == ticket.generation {
+            return Ok(true);
+        }
+        let generation = {
+            let files = self.files.lock().unwrap();
+            match files.path_invalidated_since(&ticket.key, ticket.generation) {
+                Some(changed) => return Ok(!changed),
+                None if !files.holds_text(&ticket.key, ticket.observation, &text.text) => {
+                    return Ok(false);
+                }
+                None => files.generation,
+            }
+        };
+        // The invalidation window no longer covers this ticket. Prove the
+        // retained bytes against the live file before giving it a new epoch.
+        let cancelled = cancelled.unwrap_or(&SHARED_LOAD);
+        check_cancelled(cancelled)?;
+        let mut renewed = FileReadTicket {
+            generation,
+            persistent_revision: None,
+            ..ticket.clone()
+        };
+        let verified =
+            Self::prove_presentation_bytes(path, &renewed, &text.text).and_then(|proof| {
+                if proof.is_none() {
+                    Self::check_presentation_bytes(path, &renewed, &text.text, cancelled)?;
+                }
+                Ok(proof)
+            });
+        let proof = match verified {
+            Ok(proof) => proof,
+            Err(error) => {
+                check_cancelled(cancelled)?;
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)
+                {
+                    self.invalidate_key_if(&ticket.key, true, Removal::Validation, |files| {
+                        files.path_is_current(&ticket.key, generation)
+                            && files.holds_text(&ticket.key, ticket.observation, &text.text)
+                    });
+                }
+                return Err(error);
+            }
+        };
+        check_cancelled(cancelled)?;
+        let files = self.files.lock().unwrap();
+        if !files.path_is_current(&ticket.key, generation)
+            || !files.holds_text(&ticket.key, ticket.observation, &text.text)
+        {
+            return Ok(false);
+        }
+        let revision = proof.as_ref().map(|(_, revision)| *revision);
+        drop(proof);
+        renewed.persistent_revision = revision;
+        *ticket = renewed;
+        Ok(true)
+    }
+
+    pub(in crate::semantic) fn recover_presentation_proof(
+        &self,
+        path: &Path,
+        text: &mut NavigationText,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let Some(ticket) = text
+            .read_ticket
+            .as_mut()
+            .filter(|ticket| ticket.scanned && ticket.persistent_revision.is_none())
+        else {
+            return Ok(());
+        };
+        let cancelled = cancelled.unwrap_or(&SHARED_LOAD);
+        check_cancelled(cancelled)?;
+        if ticket.captured && !ticket.matches_disk(path) && self.ticket_path_is_current(ticket) {
+            // The frozen batch can still use its bytes. Without a matching
+            // live file there is no proof to promote to the shared cache.
+            return Ok(());
+        }
+        let proof = Self::prove_presentation_bytes(path, ticket, &text.text)?;
+        if proof.is_none() {
+            // A shared writer can prevent the guarded handle on Windows. The
+            // exact contents are still usable in the request if rereading them
+            // confirms the snapshot, but have no durable cache key.
+            Self::check_presentation_bytes(path, ticket, &text.text, cancelled)?;
+        }
+        check_cancelled(cancelled)?;
+        match self
+            .files
+            .lock()
+            .unwrap()
+            .path_invalidated_since(&ticket.key, ticket.generation)
+        {
+            Some(true) => return Err(changed_source(path)),
+            None => return Ok(()),
+            Some(false) => {}
+        }
+        let revision = proof.as_ref().map(|(_, revision)| *revision);
+        drop(proof);
+        ticket.persistent_revision = revision;
+        Ok(())
+    }
+
+    fn prove_presentation_bytes<'a>(
+        path: &'a Path,
+        ticket: &'a FileReadTicket,
+        text: &str,
+    ) -> Result<Option<(persistent::SourceProbe<'a>, persistent::SourceRevision)>> {
+        if ticket.key != path_key(path) || !ticket.matches_disk(path) {
+            return Err(changed_source(path));
+        }
+        let Ok(source) = persistent::SourceProbe::open(path, &ticket.key) else {
+            return Ok(None);
+        };
+        if source.metadata().ok().map(FileObservation::from_metadata) != Some(ticket.observation) {
+            return Err(changed_source(path));
+        }
+        let proof = if let Some(proof) = ticket.persistent_revision {
+            source
+                .verify(proof, false)
+                .is_ok_and(|verification| {
+                    matches!(
+                        verification,
+                        persistent::Verification::StrongHit | persistent::Verification::WeakHit
+                    )
+                })
+                .then_some(proof)
+        } else {
+            source.verify_bytes(text.as_bytes()).ok().flatten()
+        };
+        proof
+            .map(|proof| Some((source, proof)))
+            .ok_or_else(|| changed_source(path))
+    }
+
+    fn check_presentation_bytes(
+        path: &Path,
+        ticket: &FileReadTicket,
+        text: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<()> {
+        let read = NavigationText::read_observation(path, ticket.observation, cancelled)?;
+        if read.is_none_or(|read| read.text.as_str() != text) {
+            return Err(changed_source(path));
+        }
+        Ok(())
+    }
+
     pub(in crate::semantic) fn attach_presentation_proof(
         &self,
         path: &Path,
@@ -198,13 +375,49 @@ impl SharedDiskCache {
         }
         // Documentation-only requests have historically consumed recovery
         // declarations only after a semantic or full syntax request built them.
-        let key = ContentKey::new(text);
+        self.can_document_recovery(&ContentKey::new(text), foreground)
+    }
+
+    fn can_document_recovery(&self, key: &ContentKey, foreground: bool) -> Result<bool> {
         let parsed = if foreground {
             self.parsed.foreground()?
         } else {
             self.parsed.lock().unwrap()
         };
-        Ok(parsed.cached.peek(&key).is_some() || parsed.declarations.peek(&key).is_some())
+        Ok(parsed.cached.peek(key).is_some() || parsed.declarations.peek(key).is_some())
+    }
+
+    pub(in crate::semantic) fn completion_doc_syntax(
+        &self,
+        parser: &mut Parser,
+        path: &Path,
+        text: &NavigationText,
+        cached: Option<Rc<IndexedSource>>,
+        prepared: bool,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<Rc<IndexedSource>>> {
+        let cancelled = cancelled.unwrap_or(&SHARED_LOAD);
+        check_cancelled(cancelled)?;
+        if let Some(source) = cached {
+            let root = source.tree.root_node();
+            if (Arc::ptr_eq(&source.text, &text.text) || source.text == text.text)
+                && !root.has_error()
+                && has_reliable_package_scope(root, Some(cancelled))?
+            {
+                return Ok(Some(source));
+            }
+        }
+        if let Some(full) = self.cached_parse(path, text) {
+            return Ok(Some(Rc::new(full.into_indexed())));
+        }
+
+        let (source, recovered) =
+            self.parse_presentation_syntax(parser, path, text.text.clone(), cancelled)?;
+        if recovered && !prepared && !self.can_document_recovery(&ContentKey::new(text), false)? {
+            return Ok(None);
+        }
+        check_cancelled(cancelled)?;
+        Ok(Some(Rc::new(source)))
     }
 
     pub(in crate::semantic) fn source_presentation(
@@ -245,17 +458,54 @@ impl SharedDiskCache {
     ) -> Result<Arc<SharedPresentation>> {
         loop {
             check_cancelled(cancelled.unwrap_or(&SHARED_LOAD))?;
+            if let Some(ticket) =
+                ticket.filter(|ticket| !ticket.captured && self.generation() != ticket.generation)
+                && self
+                    .files
+                    .lock()
+                    .unwrap()
+                    .path_invalidated_since(&ticket.key, ticket.generation)
+                    == Some(true)
+            {
+                return Err(changed_source(path));
+            }
             let mut slot = None;
             let request =
                 self.presentation
                     .lock()
                     .unwrap()
-                    .request(key, ticket, &self.wake.0, || {
+                    .request(path, key, ticket, &self.wake.0, || {
                         self.reserve_for(cancelled, &mut slot)
                     });
             request.trace(Artifact::Presentation);
             match request {
-                SourceRequest::Cached(display) => return Ok(display),
+                SourceRequest::Cached(display) => {
+                    if let Some(ticket) = ticket
+                        .filter(|ticket| !ticket.captured && self.generation() != ticket.generation)
+                        && self.files.lock().unwrap().holds_text(
+                            &ticket.key,
+                            ticket.observation,
+                            key.disk_text(),
+                        )
+                    {
+                        let flag = cancelled.unwrap_or(&SHARED_LOAD);
+                        let source = Self::prove_presentation_bytes(path, ticket, key.disk_text())?;
+                        if source.is_none() {
+                            Self::check_presentation_bytes(path, ticket, key.disk_text(), flag)?;
+                        }
+                        check_cancelled(flag)?;
+                        if self
+                            .files
+                            .lock()
+                            .unwrap()
+                            .path_invalidated_since(&ticket.key, ticket.generation)
+                            == Some(true)
+                        {
+                            return Err(changed_source(path));
+                        }
+                    }
+                    return Ok(display);
+                }
                 SourceRequest::Join(flight) => return flight.wait(cancelled),
                 SourceRequest::Produce(flight) => {
                     let job = self.presentation_job(path, key, ticket, overlay, flight.trace);
@@ -298,21 +548,68 @@ impl SharedDiskCache {
         }));
         move |parser| {
             let mut abort = abort;
-            let result = cache.build_presentation(parser, &path, &key, overlay, trace);
-            let current = ticket
-                .as_ref()
-                .is_none_or(|ticket| ticket.captured || cache.generation() == ticket.generation);
-            let cached = if current {
-                presentation_key(&key, ticket.as_ref())
-            } else {
-                None
-            };
-            let (retired, _flight) = cache
+            let mut result = cache.build_presentation(parser, &path, &key, overlay, trace);
+            let mut admission =
+                presentation_key(&key, ticket.as_ref()).ok_or(PresentationAdmission::MissingProof);
+            let mut verified = None;
+            if let Some(ticket) = &ticket
+                && result.is_ok()
+                && !ticket.captured
+                && cache.generation() != ticket.generation
+                && cache.files.lock().unwrap().holds_text(
+                    &ticket.key,
+                    ticket.observation,
+                    key.disk_text(),
+                )
+            {
+                match Self::prove_presentation_bytes(&path, ticket, key.disk_text()) {
+                    Ok(current) => verified = current,
+                    Err(error) => {
+                        result = Err(error);
+                        admission = Err(PresentationAdmission::StalePath);
+                    }
+                }
+            }
+            // Keep a short-lived guarded handle and the path invalidation
+            // check until publication. Cache readers never acquire Files
+            // while holding PresentationCache.
+            let files = ticket.as_ref().map(|_| cache.files.lock().unwrap());
+            if let Some((ticket, files)) = ticket.as_ref().zip(files.as_ref()) {
+                match files.path_invalidated_since(&ticket.key, ticket.generation) {
+                    Some(true) => {
+                        admission = Err(PresentationAdmission::StalePath);
+                        if !ticket.captured && result.is_ok() {
+                            result = Err(changed_source(&path));
+                        }
+                    }
+                    None => admission = Err(PresentationAdmission::OldGeneration),
+                    Some(false)
+                        if !ticket.captured
+                            && files.generation != ticket.generation
+                            && admission.is_ok()
+                            && (verified.is_none()
+                                || !files.holds_text(
+                                    &ticket.key,
+                                    ticket.observation,
+                                    key.disk_text(),
+                                )) =>
+                    {
+                        admission = Err(PresentationAdmission::OldGeneration);
+                    }
+                    Some(false) => {}
+                }
+            }
+            let (retired, _flight, outcome) = cache
                 .presentation
                 .lock()
                 .unwrap()
-                .finish(key, cached, result);
+                .finish(key, admission, result);
+            drop(files);
+            drop(verified);
             abort.0.take();
+            if let Some((trace, outcome)) = trace.zip(outcome) {
+                trace.presentation_admission(outcome);
+            }
             retired.report(CacheKind::Presentation);
         }
     }
@@ -337,23 +634,13 @@ impl SharedDiskCache {
             Some(source) => (source.into_indexed(), false),
             None => {
                 let (source, recovered) = trace::measure(trace, FlightPhase::Parse, None, || {
-                    if let Some(bodies) = scan_function_bodies(key.disk_text())
-                        && let Some(source) = Source::try_parse_dependency_declarations(
-                            parser,
-                            path,
-                            key.disk_text().clone(),
-                            &bodies,
-                            &SHARED_LOAD,
-                            self.large_file_memory(),
-                        )?
-                        && has_reliable_package_scope(source.tree.root_node(), Some(&SHARED_LOAD))?
-                    {
-                        return Ok((source, false));
-                    }
-                    Source::parse_cancellable(parser, path, key.disk_text().clone(), &SHARED_LOAD)
-                        .map(|source| (source, true))
+                    self.parse_presentation_syntax(
+                        parser,
+                        path,
+                        key.disk_text().clone(),
+                        &SHARED_LOAD,
+                    )
                 })?;
-                let source = IndexedSource::new(source, None);
                 let index = self
                     .parsed
                     .lock()
@@ -374,6 +661,30 @@ impl SharedDiskCache {
             display.recovered_without_ast = recovered_without_ast;
             Ok(Arc::new(display))
         })
+    }
+
+    pub(super) fn parse_presentation_syntax(
+        &self,
+        parser: &mut Parser,
+        path: &Path,
+        text: Arc<String>,
+        cancelled: &AtomicBool,
+    ) -> Result<(IndexedSource, bool)> {
+        if let Some(bodies) = scan_function_bodies_cancellable(&text, Some(cancelled))?
+            && let Some(source) = Source::try_parse_dependency_declarations(
+                parser,
+                path,
+                text.clone(),
+                &bodies,
+                cancelled,
+                self.large_file_memory(),
+            )?
+            && has_reliable_package_scope(source.tree.root_node(), Some(cancelled))?
+        {
+            return Ok((IndexedSource::new(source, None), false));
+        }
+        let source = Source::parse_cancellable(parser, path, text, cancelled)?;
+        Ok((IndexedSource::new(source, None), true))
     }
 }
 
@@ -398,40 +709,15 @@ pub(in crate::semantic) struct SharedPresentation {
 
 pub(in crate::semantic) struct DeclPresentation {
     pub(in crate::semantic) documentation: Option<Arc<str>>,
-    hover: Option<HoverSignature>,
-    kind_override: Option<CompletionItemKind>,
-    detail: Option<Box<str>>,
-    label_suffix: Option<Box<str>>,
-    deprecated: bool,
-    has_parameters: bool,
-}
-
-enum HoverSignature {
-    CompletionDetail,
-    Separate(Box<str>),
+    hover: Option<Box<str>>,
 }
 
 impl DeclPresentation {
     pub(in crate::semantic) fn hover(&self) -> Option<(&str, &str)> {
-        let signature = match self.hover.as_ref()? {
-            HoverSignature::CompletionDetail => self.detail.as_deref()?,
-            HoverSignature::Separate(signature) => signature,
-        };
-        Some((signature, self.documentation.as_deref().unwrap_or_default()))
-    }
-
-    pub(in crate::semantic) fn description(
-        &self,
-        default_kind: CompletionItemKind,
-        detect_deprecation: bool,
-    ) -> Description {
-        Description {
-            kind: self.kind_override.unwrap_or(default_kind),
-            detail: self.detail.as_deref().map(str::to_owned),
-            label_suffix: self.label_suffix.as_deref().map(str::to_owned),
-            deprecated: detect_deprecation && self.deprecated,
-            has_parameters: self.has_parameters,
-        }
+        Some((
+            self.hover.as_deref()?,
+            self.documentation.as_deref().unwrap_or_default(),
+        ))
     }
 }
 
@@ -462,27 +748,18 @@ impl SharedPresentation {
             let std::collections::hash_map::Entry::Vacant(entry) = presentation.entry(range) else {
                 return;
             };
-            let default_kind = CompletionItemKind::TEXT;
             let (description, documentation) =
-                describe_with_docs(source, range, name, default_kind);
+                describe_with_docs(source, range, name, CompletionItemKind::TEXT);
             let documentation = intern_doc(documentation);
-            let hover = projected_signature(source, range, description.detail.as_deref()).map(
-                |signature| match signature {
-                    Cow::Borrowed(_) => HoverSignature::CompletionDetail,
-                    Cow::Owned(signature) if description.detail.as_deref() == Some(&signature) => {
-                        HoverSignature::CompletionDetail
-                    }
-                    Cow::Owned(signature) => HoverSignature::Separate(signature.into_boxed_str()),
-                },
-            );
+            let detail = description.detail;
+            let hover = match projected_signature(source, range, detail.as_deref()) {
+                Some(Cow::Borrowed(_)) => detail.map(String::into_boxed_str),
+                Some(Cow::Owned(signature)) => Some(signature.into_boxed_str()),
+                None => None,
+            };
             entry.insert(DeclPresentation {
                 documentation,
                 hover,
-                kind_override: (description.kind != default_kind).then_some(description.kind),
-                detail: description.detail.map(String::into_boxed_str),
-                label_suffix: description.label_suffix.map(String::into_boxed_str),
-                deprecated: description.deprecated,
-                has_parameters: description.has_parameters,
             });
         };
         for (name, symbol) in index.symbols.declarations().chain(index.symbols.members()) {
@@ -505,7 +782,7 @@ impl SharedPresentation {
         Ok(display)
     }
 
-    pub(super) fn cache_weight(&self) -> usize {
+    pub(in crate::semantic) fn cache_weight(&self) -> usize {
         self.cache_weight
     }
 
@@ -520,63 +797,13 @@ impl SharedPresentation {
             + self
                 .presentation
                 .values()
-                .map(|presentation| {
-                    presentation
-                        .detail
-                        .as_ref()
-                        .map_or(0, |detail| detail.len())
-                        + presentation
-                            .label_suffix
-                            .as_ref()
-                            .map_or(0, |suffix| suffix.len())
-                        + presentation.hover.as_ref().map_or(0, |hover| match hover {
-                            HoverSignature::CompletionDetail => 0,
-                            HoverSignature::Separate(signature) => signature.len(),
-                        })
-                })
+                .map(|presentation| presentation.hover.as_deref().map_or(0, str::len))
                 .sum::<usize>()
             + documentation_weight
             + self
                 .package_doc
                 .as_ref()
                 .map_or(0, |(name, _)| name.len() + ARC_HEADER)
-    }
-}
-
-// Fields and methods inside anonymous types are referenced by their selection
-// ranges, but do not have an entry in the file's named receiver index.
-fn collect_member_names<'tree>(
-    root: Node<'tree>,
-    cancelled: &AtomicBool,
-    mut member: impl FnMut(Node<'tree>),
-) -> Result<()> {
-    let mut cursor = root.walk();
-    loop {
-        check_cancelled(cancelled)?;
-        let node = cursor.node();
-        if matches!(node.kind(), "field_declaration" | "method_elem") {
-            let mut names_cursor = node.walk();
-            let mut names = node
-                .children_by_field_name("name", &mut names_cursor)
-                .peekable();
-            if names.peek().is_some() {
-                for name in names {
-                    member(name);
-                }
-            } else if node.kind() == "field_declaration"
-                && let Some(name) = node.child_by_field_name("type").and_then(named_type_name)
-            {
-                member(name);
-            }
-        }
-        if node.kind() != "block" && cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return Ok(());
-            }
-        }
     }
 }
 
@@ -750,7 +977,7 @@ mod tests {
             .presentation
             .lock()
             .unwrap()
-            .request(&old_key, None, &cache.wake.0, || Ok(()))
+            .request(&path, &old_key, None, &cache.wake.0, || Ok(()))
         else {
             panic!("first overlay presentation request must produce");
         };
@@ -880,13 +1107,15 @@ mod tests {
                     .is_none()
             );
             let SourceRequest::Produce(flight) =
-                pool.request(&key, ticket, &cache.wake.0, || Ok(()))
+                pool.request(&file, &key, ticket, &cache.wake.0, || Ok(()))
             else {
                 panic!("first display request must produce");
             };
-            let SourceRequest::Join(waiter) = pool.request(&key, ticket, &cache.wake.0, || {
-                panic!("no slot needed to join")
-            }) else {
+            let SourceRequest::Join(waiter) =
+                pool.request(&file, &key, ticket, &cache.wake.0, || {
+                    panic!("no slot needed to join")
+                })
+            else {
                 panic!("concurrent display request must join");
             };
             assert!(Arc::ptr_eq(&flight, &waiter));
@@ -1012,12 +1241,179 @@ mod tests {
         let (mut text, _) = cache.read_scan(&file, None, None).unwrap();
         text.read_ticket.as_mut().unwrap().persistent_revision = None;
         let source = Arc::downgrade(&text.text);
-        cache
-            .presentation_snapshot(&mut parser, &file, &text, None)
+        let key = path_key(&file);
+        let mut request = crate::semantic::index::CompletionRead::new(None);
+        let first = request
+            .disk_presentation(&cache, &file, &key, text.clone(), |text| {
+                cache.presentation_snapshot(&mut parser, &file, text, None)
+            })
             .unwrap();
+        let repeated = request
+            .disk_presentation(&cache, &file, &key, text.clone(), |_| {
+                unreachable!("the request retains its exact projection without a cache key")
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &repeated));
+        assert_eq!(cache.presentation_builds(&file), 1);
+        assert_eq!(cache.presentation.lock().unwrap().cached.len(), 0);
+        drop(request);
         drop(text);
         assert!(source.upgrade().is_none());
-        assert_eq!(cache.presentation.lock().unwrap().cached.len(), 0);
+    }
+
+    #[test]
+    fn unchanged_scan_recovers_display_proof_without_retaining_source_bytes() {
+        let project = TestProject::new();
+        let file = project.write("sample.go", "package sample\nvar Value int\n");
+        let cache = SharedDiskCache::default();
+        let mut parser = super::super::tests::parser();
+        let (mut first, _) = cache.read_scan(&file, None, None).unwrap();
+        first.read_ticket.as_mut().unwrap().persistent_revision = None;
+        let mut next = first.clone().capture();
+        let source = Arc::downgrade(&first.text);
+        cache
+            .recover_presentation_proof(&file, &mut first, None)
+            .unwrap();
+        assert!(
+            first
+                .read_ticket
+                .as_ref()
+                .unwrap()
+                .source_sha256()
+                .is_some()
+        );
+        let display = cache
+            .presentation_snapshot(&mut parser, &file, &first, None)
+            .unwrap();
+        cache
+            .recover_presentation_proof(&file, &mut next, None)
+            .unwrap();
+        let repeated = cache
+            .presentation_snapshot(&mut parser, &file, &next, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&display, &repeated));
+        assert_eq!(cache.presentation_builds(&file), 1);
+        drop((first, next));
+        assert!(source.upgrade().is_none());
+    }
+
+    #[test]
+    fn restoring_mtime_does_not_prove_old_scan_bytes() {
+        let project = TestProject::new();
+        let file = project.write("sample.go", "package sample\nvar Old int\n");
+        let cache = SharedDiskCache::default();
+        let (mut old, _) = cache.read_scan(&file, None, None).unwrap();
+        old.read_ticket.as_mut().unwrap().persistent_revision = None;
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "package sample\nvar New int\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let error = cache
+            .recover_presentation_proof(&file, &mut old, None)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(old.read_ticket.as_ref().unwrap().source_sha256().is_none());
+    }
+
+    #[test]
+    fn live_display_admits_old_generation_hot_text_after_unrelated_invalidation() {
+        let project = TestProject::new();
+        let file = project.write("sample.go", "package sample\nvar Old int\n");
+        let cache = SharedDiskCache::default();
+        let mut parser = super::super::tests::parser();
+        let text = cache.read(&file, None, None).unwrap();
+        cache.invalidate_disk_change(&path_key(&project.root.join("other.go")), true);
+        let display = cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .unwrap();
+        let key = presentation_key(&ContentKey::new(&text), text.read_ticket.as_ref()).unwrap();
+        assert!(
+            cache
+                .presentation
+                .lock()
+                .unwrap()
+                .cached
+                .peek(&key)
+                .is_some()
+        );
+        let repeated = cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&display, &repeated));
+        assert_eq!(cache.presentation_builds(&file), 1);
+
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "package sample\nvar New int\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let error = cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+
+        cache.invalidate_disk_change(&path_key(&file), true);
+        let error = cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        let current = cache.read(&file, None, None).unwrap();
+        let changed = cache
+            .presentation_snapshot(&mut parser, &file, &current, None)
+            .unwrap();
+        assert_ne!(changed.workspace_symbols, display.workspace_symbols);
+    }
+
+    #[test]
+    fn expired_completion_ticket_cannot_be_renewed_after_same_length_rewrite() {
+        let project = TestProject::new();
+        let file = project.write("sample.go", "package sample\nvar Old int\n");
+        let cache = SharedDiskCache::default();
+        let mut old = cache.read(&file, None, None).unwrap();
+        let unrelated = path_key(&project.root.join("other.go"));
+        for _ in 0..=INVALIDATION_HISTORY {
+            cache.invalidate(&unrelated);
+        }
+        assert!(!cache.ticket_path_is_current(old.read_ticket.as_ref().unwrap()));
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let changed = "package sample\nvar New int\n";
+        fs::write(&file, changed).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        let error = cache
+            .renew_completion_text_ticket(&file, &mut old, None)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            cache.read(&file, None, None).unwrap().text.as_str(),
+            changed
+        );
     }
 
     #[test]
@@ -1054,6 +1450,13 @@ mod tests {
         let cache = SharedDiskCache::default();
         let mut parser = super::super::tests::parser();
         let text = cache.read(&file, None, None).unwrap();
+        assert!(
+            cache
+                .completion_doc_syntax(&mut parser, &file, &text, None, false, None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(cache.presentation_builds(&file), 0);
         let display = cache
             .presentation_snapshot(&mut parser, &file, &text, None)
             .unwrap();
@@ -1071,5 +1474,59 @@ mod tests {
                 .can_document_presentation(&text, &display, false)
                 .unwrap()
         );
+        assert!(
+            cache
+                .completion_doc_syntax(&mut parser, &file, &text, None, false, None)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(cache.presentation_builds(&file), 1);
+    }
+
+    #[test]
+    fn completion_docs_reuse_exact_syntax_and_honor_cancellation() {
+        let project = TestProject::new();
+        let file = project.write("sample.go", "package sample\n// Old doc.\nvar Value int\n");
+        let cache = SharedDiskCache::default();
+        let mut parser = super::super::tests::parser();
+        let old = cache.read(&file, None, None).unwrap();
+        let old_source = cache
+            .completion_doc_syntax(&mut parser, &file, &old, None, false, None)
+            .unwrap()
+            .unwrap();
+        let repeated = cache
+            .completion_doc_syntax(
+                &mut parser,
+                &file,
+                &old,
+                Some(old_source.clone()),
+                false,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(Rc::ptr_eq(&old_source, &repeated));
+
+        fs::write(&file, "package sample\n// New doc.\nvar Value int\n").unwrap();
+        cache.invalidate_disk_change(&path_key(&file), true);
+        let new = cache.read(&file, None, None).unwrap();
+        let new_source = cache
+            .completion_doc_syntax(&mut parser, &file, &new, Some(old_source), false, None)
+            .unwrap()
+            .unwrap();
+        assert!(new_source.text.contains("New doc."));
+        assert!(
+            cache
+                .completion_doc_syntax(
+                    &mut parser,
+                    &file,
+                    &new,
+                    Some(new_source),
+                    false,
+                    Some(&AtomicBool::new(true)),
+                )
+                .is_err()
+        );
+        assert_eq!(cache.presentation_builds(&file), 0);
     }
 }

@@ -1,12 +1,51 @@
 use std::fmt::Write;
+use std::sync::atomic::AtomicBool;
 
 use lsp_types::Range;
 use tree_sitter::Node;
 
+use crate::symbols::named_type_name;
+
 use super::{
     Container, Package, Path, Resolver, Result, Source, TypeIdentity, TypeKind,
-    is_predeclared_type, node_text, path_key,
+    is_predeclared_type, node_text, path_key, source::check_cancelled,
 };
+
+// Anonymous type members have source ranges outside the named receiver index.
+pub(super) fn collect_member_names<'tree>(
+    root: Node<'tree>,
+    cancelled: &AtomicBool,
+    mut member: impl FnMut(Node<'tree>),
+) -> Result<()> {
+    let mut cursor = root.walk();
+    loop {
+        check_cancelled(cancelled)?;
+        let node = cursor.node();
+        if matches!(node.kind(), "field_declaration" | "method_elem") {
+            let mut names_cursor = node.walk();
+            let mut names = node
+                .children_by_field_name("name", &mut names_cursor)
+                .peekable();
+            if names.peek().is_some() {
+                for name in names {
+                    member(name);
+                }
+            } else if node.kind() == "field_declaration"
+                && let Some(name) = node.child_by_field_name("type").and_then(named_type_name)
+            {
+                member(name);
+            }
+        }
+        if node.kind() != "block" && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok(());
+            }
+        }
+    }
+}
 
 pub(super) fn documentation(declaration: Node<'_>, text: &str) -> String {
     let group = declaration_group(declaration);

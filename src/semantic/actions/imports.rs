@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, atomic::AtomicBool};
 
 use lsp_types::TextEdit;
 use regex::Regex;
 use tree_sitter::Node;
 
 use crate::semantic::snapshot::DocumentSnapshot;
-use crate::semantic::source::{decoded_import_path, node_text};
+use crate::semantic::source::{check_optional_cancelled, decoded_import_path, node_text};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ImportOperation<'a> {
@@ -30,6 +30,7 @@ pub(crate) enum ImportOperation<'a> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ImportEditError {
+    Cancelled,
     MissingPackageClause,
     InvalidImportPath,
     InvalidImportAlias,
@@ -45,6 +46,7 @@ pub(crate) enum ImportEditError {
 impl fmt::Display for ImportEditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("Go import edit cancelled"),
             Self::MissingPackageClause => f.write_str("missing Go package clause"),
             Self::InvalidImportPath => f.write_str("invalid Go import path"),
             Self::InvalidImportAlias => f.write_str("invalid Go import alias"),
@@ -72,17 +74,26 @@ pub(crate) fn import_edits(
     document: &DocumentSnapshot<'_>,
     operation: ImportOperation<'_>,
 ) -> Result<Vec<TextEdit>, ImportEditError> {
+    import_edits_cancellable(document, operation, None)
+}
+
+pub(crate) fn import_edits_cancellable(
+    document: &DocumentSnapshot<'_>,
+    operation: ImportOperation<'_>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Vec<TextEdit>, ImportEditError> {
+    check_edit_cancelled(cancelled)?;
     let text = document.text();
     let eol = match text.split_once('\n') {
         Some((first, _)) if first.ends_with('\r') => "\r\n",
         _ => "\n",
     };
-    let header = Header::parse(document)?;
+    let header = Header::parse(document, cancelled)?;
     match operation {
         ImportOperation::AddImport { path, alias }
         | ImportOperation::CompleteImport { path, alias } => {
             let completion = matches!(operation, ImportOperation::CompleteImport { .. });
-            header.add(document, path, alias, eol, completion)
+            header.add(document, path, alias, eol, completion, cancelled)
         }
         ImportOperation::OrganizeImports {
             unused_specs,
@@ -137,13 +148,20 @@ pub(crate) fn import_edits(
     }
 }
 
+fn check_edit_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), ImportEditError> {
+    check_optional_cancelled(cancelled).map_err(|_| ImportEditError::Cancelled)
+}
+
 struct Header<'a> {
     package: Node<'a>,
     declarations: Vec<Declaration<'a>>,
 }
 
 impl<'a> Header<'a> {
-    fn parse(document: &'a DocumentSnapshot<'_>) -> Result<Self, ImportEditError> {
+    fn parse(
+        document: &'a DocumentSnapshot<'_>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self, ImportEditError> {
         let text = document.text();
         let root = document.root_node();
         if root.is_error() {
@@ -154,13 +172,18 @@ impl<'a> Header<'a> {
         let mut previous_end = 0;
         let mut in_body = false;
         for node in root.children(&mut root.walk()) {
+            check_edit_cancelled(cancelled)?;
             if !in_body && (node.is_missing() || node.is_error()) {
                 return Err(ImportEditError::UnsafeSyntaxTree);
             }
             if !node.is_named() {
                 continue;
             }
-            match node.kind() {
+            let kind = node.kind();
+            if kind == "ERROR" && error_contains_import(node, cancelled)? {
+                return Err(ImportEditError::UnsafeSyntaxTree);
+            }
+            match kind {
                 "comment" => continue,
                 "package_clause" => {
                     if in_body || package.is_some() || node.has_error() {
@@ -181,12 +204,9 @@ impl<'a> Header<'a> {
                         return Err(ImportEditError::UnsafeSyntaxTree);
                     }
                     package.ok_or(ImportEditError::MissingPackageClause)?;
-                    let decl = Declaration::parse(node, text, previous_end)?;
+                    let decl = Declaration::parse(node, text, previous_end, cancelled)?;
                     previous_end = decl.bytes.end;
                     declarations.push(decl);
-                }
-                "ERROR" if error_contains_import(node) => {
-                    return Err(ImportEditError::UnsafeSyntaxTree);
                 }
                 _ if package.is_none() => return Err(ImportEditError::MissingPackageClause),
                 _ => in_body = true,
@@ -205,6 +225,7 @@ impl<'a> Header<'a> {
         alias: Option<&str>,
         eol: &str,
         completion: bool,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<Vec<TextEdit>, ImportEditError> {
         if !valid_path(path) {
             return Err(ImportEditError::InvalidImportPath);
@@ -214,13 +235,19 @@ impl<'a> Header<'a> {
         }) {
             return Err(ImportEditError::InvalidImportAlias);
         }
-        let specs = || self.declarations.iter().flat_map(|decl| &decl.block.specs);
-        if specs().any(|s| {
-            s.path == path && (s.alias == alias || (!completion && s.equivalent(path, alias)))
-        }) {
-            return Ok(Vec::new());
+        let mut conflict = None;
+        for spec in self.declarations.iter().flat_map(|decl| &decl.block.specs) {
+            check_edit_cancelled(cancelled)?;
+            if spec.path == path
+                && (spec.alias == alias || (!completion && spec.equivalent(path, alias)))
+            {
+                return Ok(Vec::new());
+            }
+            if conflict.is_none() && binding_conflicts(spec, path, alias) {
+                conflict = Some(spec);
+            }
         }
-        if let Some(existing) = specs().find(|s| binding_conflicts(s, path, alias)) {
+        if let Some(existing) = conflict {
             return Err(ImportEditError::ConflictingBinding {
                 path: path.to_owned(),
                 alias: alias.map(str::to_owned),
@@ -233,19 +260,23 @@ impl<'a> Header<'a> {
             Some(alias) => format!("{alias} \"{path}\""),
             None => format!("\"{path}\""),
         };
-        let target = self
-            .declarations
-            .iter()
-            .filter(|decl| path != "C" && !decl.cgo())
-            .min_by_key(|decl| {
-                let group = insertion_group(path, &decl.block.specs);
-                (
-                    decl.close.is_none(),
-                    !decl.block.specs.iter().any(|spec| spec.group == group),
-                )
-            });
-        let (bytes, new_text) = if let Some(decl) = target {
-            let key = (insertion_group(path, &decl.block.specs), path, alias);
+        let mut target = None;
+        for decl in &self.declarations {
+            check_edit_cancelled(cancelled)?;
+            if path == "C" || decl.cgo() {
+                continue;
+            }
+            let group = insertion_group(path, &decl.block.specs, cancelled)?;
+            let priority = (
+                decl.close.is_none(),
+                !decl.block.specs.iter().any(|spec| spec.group == group),
+            );
+            if target.as_ref().is_none_or(|(_, _, best)| priority < *best) {
+                target = Some((decl, group, priority));
+            }
+        }
+        let (bytes, new_text) = if let Some((decl, group, _)) = target {
+            let key = (group, path, alias);
             if let Some(close) = decl.close {
                 insert_in_block(&decl.block.specs, close, text, eol, &spec, key)
             } else {
@@ -259,6 +290,7 @@ impl<'a> Header<'a> {
                 &spec,
             )
         };
+        check_edit_cancelled(cancelled)?;
         Ok(vec![TextEdit::new(document.byte_range(bytes), new_text)])
     }
 }
@@ -275,10 +307,16 @@ impl<'a> Declaration<'a> {
         self.block.specs.iter().any(|s| s.path == "C")
     }
 
-    fn parse(node: Node<'a>, text: &'a str, previous_end: usize) -> Result<Self, ImportEditError> {
+    fn parse(
+        node: Node<'a>,
+        text: &'a str,
+        previous_end: usize,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self, ImportEditError> {
         let mut start = node;
         let mut block = ImportBlock::default();
         while let Some(comment) = start.prev_named_sibling() {
+            check_edit_cancelled(cancelled)?;
             if comment.kind() != "comment"
                 || comment.start_byte() < previous_end
                 || comment.end_position().row + 1 < start.start_position().row
@@ -291,6 +329,7 @@ impl<'a> Declaration<'a> {
         block.leading.reverse();
         let mut close = None;
         for child in node.named_children(&mut node.walk()) {
+            check_edit_cancelled(cancelled)?;
             match child.kind() {
                 "comment" => block.leading.push(comment_text(child, text)),
                 "import_spec" => {
@@ -306,7 +345,7 @@ impl<'a> Declaration<'a> {
                             .find(|n| n.kind() == ")" && !n.is_missing())
                             .ok_or(ImportEditError::UnsafeSyntaxTree)?,
                     );
-                    block.read_list(child, text)?;
+                    block.read_list(child, text, cancelled)?;
                 }
                 _ => return Err(ImportEditError::UnsafeSyntaxTree),
             }
@@ -358,7 +397,12 @@ struct ImportBlock<'a> {
 }
 
 impl<'a> ImportBlock<'a> {
-    fn read_list(&mut self, list: Node<'_>, text: &'a str) -> Result<(), ImportEditError> {
+    fn read_list(
+        &mut self,
+        list: Node<'_>,
+        text: &'a str,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(), ImportEditError> {
         let mut previous_end = list
             .child(0)
             .map_or(list.start_byte(), |open| trailing_end(open, text));
@@ -368,6 +412,7 @@ impl<'a> ImportBlock<'a> {
         let mut seen_external = false;
         let mut in_local = false;
         for child in list.named_children(&mut list.walk()) {
+            check_edit_cancelled(cancelled)?;
             let line = child.start_position().row;
             gap |= line > last_line + 1;
             match child.kind() {
@@ -657,24 +702,29 @@ fn classify(path: &str, local_prefixes: &[&str]) -> Group {
     }
 }
 
-fn insertion_group(path: &str, existing: &[Spec<'_>]) -> Group {
+fn insertion_group(
+    path: &str,
+    existing: &[Spec<'_>],
+    cancelled: Option<&AtomicBool>,
+) -> Result<Group, ImportEditError> {
     let default = classify(path, &[]);
     // AddImport has no module prefixes. An existing paragraph with a shared path
     // prefix gives a new sibling the same placement in this document snapshot.
-    existing
-        .iter()
-        .filter(|s| s.group == default || s.group == Group::Local)
-        .map(|s| {
+    let mut best = (0, std::cmp::Reverse(default));
+    for spec in existing {
+        check_edit_cancelled(cancelled)?;
+        if spec.group == default || spec.group == Group::Local {
             let shared = path
                 .split('/')
-                .zip(s.path.split('/'))
+                .zip(spec.path.split('/'))
                 .take_while(|(a, b)| a == b)
                 .count();
-            (shared, std::cmp::Reverse(s.group))
-        })
-        .filter(|(shared, _)| *shared > 0)
-        .max()
-        .map_or(default, |(_, group)| group.0)
+            if shared > 0 {
+                best = best.max((shared, std::cmp::Reverse(spec.group)));
+            }
+        }
+    }
+    Ok(best.1.0)
 }
 
 fn binding_conflicts(existing: &Spec<'_>, path: &str, alias: Option<&str>) -> bool {
@@ -689,13 +739,19 @@ fn binding_conflicts(existing: &Spec<'_>, path: &str, alias: Option<&str>) -> bo
     alias.is_some_and(|alias| alias != "." && existing.alias == Some(alias))
 }
 
-fn error_contains_import(node: Node<'_>) -> bool {
-    node.children(&mut node.walk())
-        .any(|child| match child.kind() {
-            "import" | "import_declaration" => true,
-            "ERROR" => error_contains_import(child),
-            _ => false,
-        })
+fn error_contains_import(
+    node: Node<'_>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<bool, ImportEditError> {
+    for child in node.children(&mut node.walk()) {
+        check_edit_cancelled(cancelled)?;
+        match child.kind() {
+            "import" | "import_declaration" => return Ok(true),
+            "ERROR" if error_contains_import(child, cancelled)? => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 fn leading_start(node: Node<'_>, previous_end: usize, text: &str) -> usize {
@@ -947,8 +1003,29 @@ mod tests {
     use lsp_types::{Position, Range, TextEdit};
 
     use crate::semantic::Engine;
-    use crate::semantic::actions::{ImportEditError, ImportOperation, import_edits};
+    use crate::semantic::actions::{
+        ImportEditError, ImportOperation, import_edits, import_edits_cancellable,
+    };
     use crate::test_support::TestProject;
+
+    #[test]
+    fn completion_import_cancellation_is_a_distinct_error() {
+        let text = "package p\nimport \"fmt\"\n";
+        let operation = ImportOperation::CompleteImport {
+            path: "strings",
+            alias: None,
+        };
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(
+            apply_with(text, |document| import_edits_cancellable(
+                document,
+                operation,
+                Some(&flag)
+            )),
+            Err(ImportEditError::Cancelled),
+        );
+        assert!(apply(text, operation).unwrap().1.contains("\"strings\""));
+    }
 
     fn apply(
         text: &str,
@@ -1001,7 +1078,7 @@ mod tests {
         after: &str,
     ) -> Vec<TextEdit> {
         let organize = |document: &super::DocumentSnapshot<'_>| {
-            let header = super::Header::parse(document)?;
+            let header = super::Header::parse(document, None)?;
             let specs = header
                 .declarations
                 .iter()

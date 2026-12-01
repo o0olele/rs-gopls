@@ -246,11 +246,15 @@ impl Expected {
         if let Some(weight) = key
             .as_ref()
             .and_then(|key| resolver.indexes.inferred_weights.get(key))
+            .copied()
         {
+            // This cache stores scores without the transitive initializer reads
+            // that produced them. Keep the global source guard for this result.
+            resolver.indexes.mark_completion_dependencies_incomplete();
             if let Some(trace) = resolver.indexes.trace() {
                 trace.expected_weight_hit();
             }
-            return Ok(*weight);
+            return Ok(weight);
         }
         let default = if *result_index != 0 {
             None

@@ -64,7 +64,7 @@ impl HeapWeight {
     fn symbols(&mut self, symbols: &HashMap<String, Symbol>) {
         self.bytes += map_weight(symbols);
         for (name, symbol) in symbols {
-            self.bytes += name.capacity() + vector_weight(&symbol.receiver_parameters);
+            self.bytes += name.capacity() + size_of_val(symbol.receiver_parameters.as_ref());
             self.bytes += symbol
                 .receiver_parameters
                 .iter()
@@ -170,4 +170,32 @@ fn vector_weight<T>(values: &Vec<T>) -> usize {
 fn map_weight<K, V>(map: &HashMap<K, V>) -> usize {
     // Include spare buckets and their control bytes.
     (map.capacity() * 8).div_ceil(7) * (size_of::<(K, V)>() + 1)
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use lsp_types::Range;
+
+    use super::*;
+
+    #[test]
+    fn boxed_receiver_parameters_shrink_symbol_buckets() {
+        #[allow(dead_code)]
+        struct PreviousSymbol {
+            range: Range,
+            kind: SymbolKind,
+            pointer_receiver: bool,
+            receiver_parameters: Vec<Option<String>>,
+            addressable: bool,
+        }
+
+        let previous = size_of::<PreviousSymbol>();
+        let current = size_of::<Symbol>();
+        assert_eq!(previous - current, size_of::<usize>());
+        assert_eq!(
+            size_of::<(String, PreviousSymbol)>() - size_of::<(String, Symbol)>(),
+            size_of::<usize>(),
+        );
+        eprintln!("Symbol {previous} B -> {current} B");
+    }
 }

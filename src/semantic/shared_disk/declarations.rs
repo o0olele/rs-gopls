@@ -10,14 +10,11 @@ use crate::semantic::diagnostics::{has_reliable_declarations, has_reliable_packa
 use crate::semantic::index::{DeclarationSummary, FileIndex, IndexedSource};
 use crate::semantic::resolver::untyped_default;
 use crate::semantic::source::{DiagnosticImport, EditorNames, Import, check_cancelled};
-use crate::symbols::{
-    DiagnosticOutline, WorkspaceSymbolProjection, collect_diagnostic_outline,
-    collect_workspace_symbol_projection,
-};
+use crate::symbols::{WorkspaceSymbolProjection, collect_workspace_symbol_projection};
 
 /// File declarations for the exact disk content or overlay syntax revision.
 /// Offsets refer to that input, including when function interiors were elided.
-pub(in crate::semantic) struct SharedDeclarations {
+pub(in crate::semantic) struct DeclarationCore {
     pub(in crate::semantic) index: Arc<FileIndex>,
     pub(in crate::semantic) summary: Option<Arc<DeclarationSummary>>,
     pub(in crate::semantic) scalar_elided: bool,
@@ -25,12 +22,13 @@ pub(in crate::semantic) struct SharedDeclarations {
     pub(in crate::semantic) reliable_package_scope: bool,
     pub(in crate::semantic) editor_names: Arc<EditorNames>,
     pub(in crate::semantic) diagnostic_imports: Arc<[DiagnosticImport]>,
-    pub(in crate::semantic) outline: DiagnosticOutline,
     pub(in crate::semantic) workspace_symbols: Option<Arc<WorkspaceSymbolProjection>>,
     pub(super) source_digest: OnceLock<[u8; 32]>,
-    pub(super) initializers: Vec<InitStub>,
+    pub(super) initializers: Box<[InitStub]>,
     pub(super) cache_weight: usize,
 }
+
+pub(in crate::semantic) type SharedDeclarations = DeclarationCore;
 
 pub(in crate::semantic) struct InitStub {
     pub(in crate::semantic) expression: Bytes<usize>,
@@ -39,7 +37,7 @@ pub(in crate::semantic) struct InitStub {
 
 pub(super) const ARC_HEADER: usize = 2 * size_of::<usize>();
 
-impl SharedDeclarations {
+impl DeclarationCore {
     pub(in crate::semantic) fn collect(
         source: &IndexedSource,
         cancelled: &AtomicBool,
@@ -60,7 +58,6 @@ impl SharedDeclarations {
         let reliable_declarations = has_reliable_declarations(root, Some(cancelled))?;
         let reliable_package_scope =
             reliable_declarations && has_reliable_package_scope(root, Some(cancelled))?;
-        let outline = collect_diagnostic_outline(&source.tree, &source.text, Some(cancelled))?;
         let mut initializers = Vec::new();
         collect_initializers(root, cancelled, &mut initializers)?;
         let summary = source.declaration_summary().cloned();
@@ -73,10 +70,9 @@ impl SharedDeclarations {
             reliable_package_scope,
             editor_names: source.editor_names.clone(),
             diagnostic_imports: source.diagnostic_imports.clone(),
-            outline,
             workspace_symbols,
             source_digest: OnceLock::new(),
-            initializers,
+            initializers: initializers.into_boxed_slice(),
             cache_weight: 0,
         };
         declarations.cache_weight = declarations.measure();
@@ -106,13 +102,17 @@ impl SharedDeclarations {
 
     pub(super) fn measure(&self) -> usize {
         let weights = self.weights();
-        weights.index + weights.outline + weights.remaining
+        weights.index + weights.remaining
     }
 
     pub(super) fn weights(&self) -> DeclarationWeights {
         let index = size_of::<FileIndex>()
             + ARC_HEADER
             + self.index.symbols.heap_weight()
+            + self.index.completion.heap_weight()
+            + self.index.export_names.as_ref().map_or(0, |names| {
+                ARC_HEADER + size_of_val(names.as_ref()) + names.heap_weight()
+            })
             + self.index.package_name.as_ref().map_or(0, String::capacity)
             + self
                 .index
@@ -120,7 +120,6 @@ impl SharedDeclarations {
                 .as_ref()
                 .map_or(0, |selection| selection.heap_weight())
             + import_weight(&self.index.imports);
-        let outline = self.outline.heap_weight();
         let remaining = size_of::<Self>()
             + ARC_HEADER
             + self.summary.as_ref().map_or(0, |summary| {
@@ -131,18 +130,13 @@ impl SharedDeclarations {
             + self.workspace_symbols.as_ref().map_or(0, |projection| {
                 ARC_HEADER + size_of::<WorkspaceSymbolProjection>() + projection.heap_weight()
             })
-            + self.initializers.capacity() * size_of::<InitStub>();
-        DeclarationWeights {
-            index,
-            outline,
-            remaining,
-        }
+            + size_of_val(self.initializers.as_ref());
+        DeclarationWeights { index, remaining }
     }
 }
 
 pub(super) struct DeclarationWeights {
     pub(super) index: usize,
-    pub(super) outline: usize,
     pub(super) remaining: usize,
 }
 
@@ -207,15 +201,14 @@ fn diagnostic_import_weight(imports: &[DiagnosticImport]) -> usize {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use lsp_types::Position;
+    use lsp_types::{CompletionItemKind, Position, Range};
     use tree_sitter::Parser;
 
     use super::super::presentation::SharedPresentation;
     use super::*;
-    use crate::semantic::completion::sdk_names::scan_function_bodies;
+    use crate::semantic::completion::{render::describe, sdk_names::scan_function_bodies};
     use crate::semantic::source::Source;
     use crate::symbols::SymbolKind;
-    use lsp_types::CompletionItemKind;
 
     #[test]
     fn elided_projection_preserves_docs_signature_and_initializer_ranges() {
@@ -234,6 +227,7 @@ mod tests {
             ")\n",
             "type Envelope struct { Left, Right struct { Nested string } }\n",
             "type Filter interface { io.Reader; Keep() bool }\n",
+            "var Inline interface { InlineMethod(left, right int) (result string) }\n",
             "var Repeat, Repeat int\n",
             "var First, Second = (\"🙂\"), -2; var Tail int\n",
         );
@@ -280,16 +274,20 @@ mod tests {
                 .map(|owner| elided_display.workspace_symbols.name(owner)),
             Some("Envelope")
         );
-        let envelope = elided
-            .outline
+        let outline = crate::symbols::collect_diagnostic_outline(
+            &elided_source.tree,
+            &elided_source.text,
+            Some(&cancelled),
+        )
+        .unwrap();
+        let envelope = outline
             .declarations
             .iter()
             .find(|entry| entry.name == "Envelope")
             .unwrap();
         assert_eq!(&*envelope.direct_fields, &["Left", "Right"]);
         assert_eq!(&text[envelope.selection_range.clone()], "Envelope");
-        let repeated: Vec<_> = elided
-            .outline
+        let repeated: Vec<_> = outline
             .declarations
             .iter()
             .filter(|entry| entry.name == "Repeat")
@@ -309,16 +307,19 @@ mod tests {
             );
             assert_eq!(elided_symbol.range, full_symbol.range);
             let stored = &elided_display.presentation[&elided_symbol.range];
-            let full = &full_display.presentation[&full_symbol.range];
-            let actual = stored.description(default_kind, true);
-            let expected = full.description(default_kind, true);
+            let full_entry = &full_display.presentation[&full_symbol.range];
+            let actual = elided
+                .index
+                .completion_description(elided_symbol.range, name, default_kind, true)
+                .unwrap();
+            let expected = describe(&full_source, full_symbol.range, name, default_kind, true);
             assert_eq!(actual.kind, expected.kind);
             assert_eq!(actual.detail, expected.detail);
             assert_eq!(actual.label_suffix, expected.label_suffix);
             assert_eq!(actual.deprecated, expected.deprecated);
             assert_eq!(actual.has_parameters, expected.has_parameters);
-            assert_eq!(stored.documentation, full.documentation);
-            assert_eq!(stored.hover(), full.hover());
+            assert_eq!(stored.documentation, full_entry.documentation);
+            assert_eq!(stored.hover(), full_entry.hover());
             (stored, actual)
         };
         let (_, description) = projected("Transform", CompletionItemKind::FUNCTION);
@@ -343,6 +344,29 @@ mod tests {
             constant.documentation.as_deref(),
             Some("Count is a documented constant.\n\ninline documentation")
         );
+        for (name, kind, expected_detail) in [
+            ("Nested", CompletionItemKind::FIELD, "field Nested string"),
+            (
+                "InlineMethod",
+                CompletionItemKind::METHOD,
+                "func InlineMethod(left int, right int) (result string)",
+            ),
+        ] {
+            let start = text.find(name).unwrap();
+            let range = Range::new(
+                full_source.lines.position(text, start),
+                full_source.lines.position(text, start + name.len()),
+            );
+            let actual = elided
+                .index
+                .completion_description(range, name, kind, true)
+                .unwrap();
+            let expected = describe(&full_source, range, name, kind, true);
+            assert_eq!(actual.detail, expected.detail);
+            assert_eq!(actual.detail.as_deref(), Some(expected_detail));
+            assert_eq!(actual.label_suffix, expected.label_suffix);
+            assert_eq!(actual.has_parameters, expected.has_parameters);
+        }
 
         for (expression, default_type) in [("(\"🙂\")", "string"), ("-2", "int"), ("5", "int")] {
             let start = text.find(expression).unwrap();

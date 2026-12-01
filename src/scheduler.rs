@@ -806,8 +806,8 @@ impl Scheduler {
         Ok(())
     }
 
-    pub(super) fn interrupt_completion(&mut self) {
-        self.completion.interrupt();
+    pub(super) fn interrupt_completion_for_path(&mut self, path: &Path) {
+        self.completion.interrupt_path(path);
     }
 
     pub(super) fn revalidate_completion(

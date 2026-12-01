@@ -34,7 +34,7 @@ pub(super) mod stats;
 mod worker;
 
 use candidates::{CandidatePackages, CandidateTypes, PackageProbeKey};
-pub(super) use candidates::{InterfaceSources, TypePostings};
+pub(super) use candidates::{InterfaceSources, OverlayPostingsRevision, TypePostings};
 use interface_index::{InterfaceCandidates, InterfaceIndex, InterfaceIndexBuilder};
 use lexical_scope::ImplementationScope;
 pub(in crate::semantic) use method_sets::RenameMethod;
@@ -364,6 +364,22 @@ fn method_receiver_name(source: &Source, method: Node<'_>) -> Option<String> {
 
 impl Engine {
     pub(crate) fn implementation_index_ready(&self) -> bool {
+        self.implementation_index_ready_at(Instant::now())
+    }
+
+    fn implementation_index_ready_at(&self, now: Instant) -> bool {
+        self.has_idle_implementation_work()
+            && !self.implementation_sources.idle_deferred(now)
+            && self.implementation_sources.idle_ready()
+    }
+
+    pub(crate) fn implementation_index_deadline(&self, now: Instant) -> Option<Instant> {
+        self.has_idle_implementation_work()
+            .then(|| self.implementation_sources.idle_edit_deadline(now))
+            .flatten()
+    }
+
+    fn has_idle_implementation_work(&self) -> bool {
         self.state
             .workspace
             .as_ref()
@@ -371,7 +387,6 @@ impl Engine {
             && matches!(self.state.graph_changes, super::GraphChanges::Clean)
             && self.implementation_sources.pending()
             && self.implementation_sources.idle_failure.is_none()
-            && self.implementation_sources.idle_ready()
     }
 
     pub(crate) fn implementation_wake(&self) -> &crossbeam_channel::Receiver<()> {
@@ -399,6 +414,13 @@ impl Engine {
     }
 
     pub(crate) fn advance_idle_implementation_index(&mut self) {
+        self.advance_idle_implementation_index_at(Instant::now());
+    }
+
+    fn advance_idle_implementation_index_at(&mut self, now: Instant) {
+        if !self.implementation_index_ready_at(now) {
+            return;
+        }
         if let Err(error) = self.advance_implementation_index() {
             // Pause background indexing and let the next waiting search
             // receive this failure through its own error response.

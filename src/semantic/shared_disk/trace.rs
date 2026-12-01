@@ -1,7 +1,8 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::telemetry;
+use crate::{telemetry, workspace::path_key};
 
 static NEXT_FLIGHT: AtomicU64 = AtomicU64::new(1);
 
@@ -14,6 +15,7 @@ pub(super) struct FlightTrace {
     artifact: Artifact,
     operation: Operation,
     started: Option<Instant>,
+    object: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -38,7 +40,13 @@ impl FlightTrace {
             artifact,
             operation,
             started: telemetry::cache_summary().map(|_| Instant::now()),
+            object: None,
         })
+    }
+
+    pub(super) fn with_object(mut self, path: &Path) -> Self {
+        self.object = Some(telemetry::object_key(&path_key(path)));
+        self
     }
 
     pub(super) fn id(self) -> u64 {
@@ -52,7 +60,19 @@ impl FlightTrace {
                 self.artifact,
                 self.operation.name(),
                 started.elapsed(),
+                self.object,
             );
+        }
+    }
+
+    pub(super) fn presentation_admission(self, outcome: telemetry::PresentationAdmission) {
+        if let Some(summary) = telemetry::cache_summary() {
+            summary.presentation_admission(outcome);
+        } else if telemetry::verbose() {
+            telemetry::event!("presentation_admission", {
+                "flight_id": self.id, "outcome": outcome.name(),
+                "object": self.object.map(telemetry::object_hash),
+            });
         }
     }
 

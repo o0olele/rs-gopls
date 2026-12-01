@@ -225,6 +225,13 @@ impl Candidate {
             u8::from(other_package)
         )
     }
+
+    pub(super) fn delivery_key(&self) -> (&str, Option<&str>) {
+        (
+            &self.label,
+            self.import_path.as_deref().filter(|_| self.qualified),
+        )
+    }
 }
 
 pub(super) fn rank(
@@ -238,11 +245,8 @@ pub(super) fn rank(
         if let Err(error) = check_optional_cancelled(cancelled) {
             return Some(Err(error));
         }
-        let path = candidate
-            .qualified
-            .then(|| candidate.import_path.clone())
-            .flatten();
-        if !seen.insert((candidate.label.clone(), path)) {
+        let (label, path) = candidate.delivery_key();
+        if !seen.insert((label.to_owned(), path.map(str::to_owned))) {
             return None;
         }
         let sort = candidate.sort_text(index);
@@ -251,7 +255,7 @@ pub(super) fn rank(
     }))
 }
 
-fn compare_candidates(left: &Candidate, right: &Candidate) -> Ordering {
+pub(super) fn compare_candidates(left: &Candidate, right: &Candidate) -> Ordering {
     left.score()
         .cmp(&right.score())
         .then_with(|| compare_labels(&left.label, &right.label))

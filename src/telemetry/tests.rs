@@ -192,6 +192,7 @@ fn configured_sessions_emit_private_jsonl() {
                 "shared_disk_lookup",
                 "shared_disk_wait",
                 "shared_disk_lru",
+                "presentation_admission",
                 "stub_cache",
                 "stub_cache_package_verify",
                 "stub_cache_package_ready",
@@ -435,6 +436,26 @@ fn full_queue_reports_drops_on_shutdown() {
 }
 
 #[test]
+fn request_presentation_memo_counts_merge_without_altering_disk_lookups() {
+    let stats = |outcome: PresentationMemo, count| {
+        let mut stats = SharedDiskStats::default();
+        stats.presentation_memo[outcome as usize] = count;
+        stats
+    };
+    let mut request = stats(PresentationMemo::Hit, 2);
+    request.merge(stats(PresentationMemo::Hit, 1));
+    request.merge(stats(PresentationMemo::Miss, 1));
+    let mut fields = json!({});
+    request.add_fields(&mut fields);
+    assert_eq!(
+        fields["shared_disk"]["presentation_memo"],
+        json!({"hit": 3, "miss": 1})
+    );
+    assert_eq!(fields["shared_disk"]["cache_hits"], 0);
+    assert!(fields["shared_disk"].get("artifacts").is_none());
+}
+
+#[test]
 fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
     let project = TestProject::new();
     let log = project.root.join("cache.jsonl");
@@ -455,15 +476,26 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
     });
     summary.wait(DiskArtifact::Text, WaitOutcome::Ready);
     summary.phase(DiskArtifact::Declarations, FlightPhase::Parse);
+    summary.large_core_hit();
     summary.stub(StubKind::File, StubOutcome::PersistentHit);
     summary.package(PackageOutcome::VerifyMiss);
     summary.package(PackageOutcome::Ready);
+    summary.presentation_admission(PresentationAdmission::Admitted);
+    summary.presentation_admission(PresentationAdmission::MissingProof);
+    summary.presentation_memo(PresentationMemo::Hit);
+    summary.presentation_memo(PresentationMemo::Miss);
     for (id, micros) in [(1, 19_999), (2, 20_000), (3, 100_000)] {
+        let (artifact, object) = if id == 3 {
+            (DiskArtifact::Presentation, Some(object))
+        } else {
+            (DiskArtifact::Declarations, None)
+        };
         summary.completed(
             id,
-            DiskArtifact::Declarations,
+            artifact,
             "source",
             Duration::from_micros(micros),
+            object,
         );
     }
     summary.reject(source_rejection(object, 65));
@@ -499,6 +531,7 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
                 DiskArtifact::FullAst,
                 "source",
                 Duration::from_millis(id + 10),
+                None,
             );
         }
         summary.reject(source_rejection(object, 70));
@@ -529,11 +562,15 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
             "lookup": {"text": {"cache_hit": 1, "producer_requested": 1}},
             "wait": {"text": {"ready": 1}},
             "flight": {"declarations": {"parse": 1}},
-            "lru": {"large_declarations": {"oversized_reject": 2}},
+            "lru": {"large_declarations": {"core_hit": 1, "oversized_reject": 2}},
             "stub": {"file": {"persistent_hit": 1}},
             "package_verify": {"hit": 0, "miss": 1},
             "package_ready": 1,
             "package_consumed": 0,
+            "presentation": {
+                "admission": {"admitted": 1, "missing_proof": 1},
+                "memo": {"hit": 1, "miss": 1},
+            },
         })
     );
     let ids = |flights: &Value| {
@@ -545,6 +582,12 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
             .collect::<Vec<_>>()
     };
     assert_eq!(ids(&first["slow_flights"]), [3, 2]);
+    assert_eq!(first["slow_flights"][0]["artifact"], "presentation");
+    assert_eq!(
+        first["slow_flights"][0]["object"],
+        first["rejections"][0]["object"]
+    );
+    assert!(first["slow_flights"][1].get("object").is_none());
     assert_eq!(first["slow_flights"][1]["duration_ms"], 20.0);
     assert!(first.get("session_slow_flights").is_none());
     assert_eq!(first["rejections"][0]["count"], 2);
@@ -565,6 +608,14 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
     assert_eq!(shutdown["phase"], "shutdown");
     let expected: Vec<_> = std::iter::once(3).chain((13..=27).rev()).collect();
     assert_eq!(ids(&shutdown["session_slow_flights"]), expected);
+    assert_eq!(
+        shutdown["session_slow_flights"][0]["object"],
+        first["slow_flights"][0]["object"]
+    );
+    assert_eq!(
+        shutdown["counts"]["presentation"],
+        json!({"admission": {}, "memo": {}})
+    );
     let rejections = shutdown["session_rejections"].as_array().unwrap();
     assert_eq!(rejections.len(), 16);
     assert_eq!(rejections[0]["cache"], "package_indexes");

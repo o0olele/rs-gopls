@@ -18,8 +18,8 @@ use crate::semantic::diagnostics::{DiagnosticItem, DiagnosticProvenance, Diagnos
 
 mod cache;
 pub(crate) use cache::{
-    CacheKind, FlightPhase, PackageOutcome, Rejection, RejectionSize, Removal, StubKind,
-    StubOutcome, WaitOutcome,
+    CacheKind, FlightPhase, PackageOutcome, PresentationAdmission, PresentationMemo, Rejection,
+    RejectionSize, Removal, StubKind, StubOutcome, WaitOutcome,
 };
 use cache::{CacheSummary, CacheWindows};
 
@@ -80,6 +80,7 @@ impl DiskLookup {
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct SharedDiskStats {
     lookups: [[u64; 3]; 4],
+    presentation_memo: [u64; PresentationMemo::LABELS.len()],
     mutex_acquired: u64,
     mutex_wait: Duration,
     try_lock_busy: u64,
@@ -91,6 +92,13 @@ impl SharedDiskStats {
             for (count, increment) in counts.iter_mut().zip(other) {
                 *count += increment;
             }
+        }
+        for (count, increment) in self
+            .presentation_memo
+            .iter_mut()
+            .zip(other.presentation_memo)
+        {
+            *count += increment;
         }
         self.mutex_acquired += other.mutex_acquired;
         self.mutex_wait += other.mutex_wait;
@@ -122,6 +130,17 @@ impl SharedDiskStats {
             }
             summary[kind.name()] = json!(total);
         }
+        for outcome in [
+            PresentationMemo::Hit,
+            PresentationMemo::Miss,
+            PresentationMemo::Eviction,
+            PresentationMemo::Bypass,
+        ] {
+            let count = self.presentation_memo[outcome as usize];
+            if count != 0 {
+                summary["presentation_memo"][outcome.name()] = json!(count);
+            }
+        }
         fields["shared_disk"] = summary;
     }
 }
@@ -140,6 +159,15 @@ pub(crate) fn disk_lookup(artifact: DiskArtifact, outcome: DiskLookup) {
         update_shared_disk_stats(|stats| stats.lookups[artifact as usize][outcome as usize] += 1);
         if let Some(summary) = cache_summary() {
             summary.lookup(artifact, outcome);
+        }
+    }
+}
+
+pub(crate) fn presentation_memo(outcome: PresentationMemo) {
+    if enabled() {
+        update_shared_disk_stats(|stats| stats.presentation_memo[outcome as usize] += 1);
+        if let Some(summary) = cache_summary() {
+            summary.presentation_memo(outcome);
         }
     }
 }
@@ -542,7 +570,11 @@ pub(super) fn hash(value: &str) -> String {
 }
 
 fn digest(value: impl Hash) -> String {
-    format!("h:{:016x}", HASH_KEY.hash_one(value))
+    object_hash(HASH_KEY.hash_one(value))
+}
+
+pub(crate) fn object_hash(object: u64) -> String {
+    format!("h:{object:016x}")
 }
 
 pub(crate) fn diagnostic_codes(items: &[DiagnosticItem]) -> Value {

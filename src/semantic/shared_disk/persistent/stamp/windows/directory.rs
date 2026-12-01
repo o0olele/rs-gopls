@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 use super::*;
 use crate::semantic::shared_disk::FileObservation;
 use crate::semantic::shared_disk::persistent::package::{PackageJournal, count_syscall};
 use crate::semantic::shared_disk::persistent::stamp::{SourceRevision, finish_stamp, stamp_hasher};
+use crate::semantic::source::check_optional_cancelled;
 
 const FILE_LIST_DIRECTORY: u32 = 0x1;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -100,6 +101,7 @@ impl DirectoryBatch {
             journal.next,
             previous.cursor.cursor,
             SCAN_CHANGES,
+            None,
         )?;
         Some((batch, previous.verified_since))
     }
@@ -108,8 +110,9 @@ impl DirectoryBatch {
         &self,
         directory: &Path,
         verified_since: PackageJournal,
+        cancelled: Option<&AtomicBool>,
     ) -> Option<ScanDirectory> {
-        let cursor = self.verify_window(directory, self.cursor(), SCAN_CHANGES)?;
+        let cursor = self.verify_window(directory, self.cursor(), SCAN_CHANGES, cancelled)?;
         Some(ScanDirectory {
             identity: self.identity,
             entries: self.entries.clone(),
@@ -227,6 +230,7 @@ impl DirectoryBatch {
                 self.journal.next,
                 self.journal.next,
                 SCAN_CHANGES,
+                None,
             )
             .is_none()
         {
@@ -252,7 +256,7 @@ impl DirectoryBatch {
     }
 
     pub fn unchanged(&self, path: &Path, saved: PackageJournal) -> Option<()> {
-        self.verify_window(path, saved, DIRECTORY_CHANGES)
+        self.verify_window(path, saved, DIRECTORY_CHANGES, None)
             .map(|_| ())
     }
 
@@ -261,16 +265,26 @@ impl DirectoryBatch {
         path: &Path,
         saved: PackageJournal,
         reasons: u32,
+        cancelled: Option<&AtomicBool>,
     ) -> Option<PackageJournal> {
+        check_optional_cancelled(cancelled).ok()?;
         let current = open_directory(path)?;
         if file_identity(&current)? != self.identity {
             return None;
         }
+        check_optional_cancelled(cancelled).ok()?;
         let journal = query_journal(&current)?;
         if !contains_cursor(journal, saved) || !contains_cursor(journal, self.cursor()) {
             return None;
         }
-        self.scan_journal(&current, saved, journal.next, self.journal.next, reasons)?;
+        self.scan_journal(
+            &current,
+            saved,
+            journal.next,
+            self.journal.next,
+            reasons,
+            cancelled,
+        )?;
         Some(PackageJournal {
             id: journal.id,
             cursor: journal.next,
@@ -284,7 +298,9 @@ impl DirectoryBatch {
         end: u64,
         naming_since: u64,
         reasons: u32,
+        cancelled: Option<&AtomicBool>,
     ) -> Option<()> {
+        check_optional_cancelled(cancelled).ok()?;
         let mut cursor = saved.cursor;
         if cursor == end {
             return Some(());
@@ -303,6 +319,7 @@ impl DirectoryBatch {
         input.0[40..44].copy_from_slice(&[3, 0, 3, 0]);
         let mut output = ControlOutput([0; 64 * 1024]);
         for _ in 0..MAX_JOURNAL_PAGES {
+            check_optional_cancelled(cancelled).ok()?;
             count_syscall(|counts| counts.journal_reads += 1);
             input.0[..8].copy_from_slice(&cursor.to_le_bytes());
             let bytes = control(
@@ -508,7 +525,7 @@ mod tests {
         ));
         let reused = verified.unwrap();
         assert_eq!((reused.id, reused.cursor), (cursor.id, cursor.cursor));
-        let snapshot = batch.finish_scan(&project.root, reused).unwrap();
+        let snapshot = batch.finish_scan(&project.root, reused, None).unwrap();
         let (_, since) = DirectoryBatch::reopen_scan(&project.root, &snapshot).unwrap();
         assert_eq!((since.id, since.cursor), (cursor.id, cursor.cursor));
 

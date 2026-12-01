@@ -1,20 +1,23 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::Result;
-use lsp_types::{CompletionItemKind as Kind, Range};
+use lsp_types::CompletionItemKind as Kind;
 
 use crate::go_environment::GoEnvironment;
 use crate::semantic::{
     SharedLoadPending,
-    index::{CachedNavigationText, CompletionRead, FileIndex, IndexReader},
+    index::{
+        CachedNavigationText, CompletionRead, ExportNames, ExportNamesRead, FileIndex, IndexReader,
+    },
     resolver::{ResolvedSymbol, Resolver, is_exported},
+    shared_disk::Lru,
     snapshot::{DocumentSnapshot, EngineSnapshot},
     source::{check_optional_cancelled, is_test_source},
 };
@@ -22,21 +25,26 @@ use crate::symbols::{Container, Symbol, SymbolKind, TypeRef, TypeRefKind};
 use crate::workspace::{Package, Workspace, path_key};
 
 use super::candidates::resolved_candidate;
-use super::cursor::{identifier_char, identifier_start};
+use super::cursor::{Edit, identifier_char, identifier_start};
 use super::expected::{Expected, named_key};
-use super::prefilter::{Batch, Decision, Input, SOURCE_LIMIT, Scanner};
+use super::prefilter::{Batch, Decision, FileNames, Input, SOURCE_LIMIT, Scanner};
 use super::profile::Phase;
 use super::ranking::{
     AUTO_IMPORT, Candidate, Insert, Match, SYMBOL, Weight, match_member_hump, match_name,
     match_start, package_priority,
 };
-use super::render::{Description, PendingImport, SourceRev, Target, describe, package_name};
+use super::render::{
+    CompletionEdits, Description, PendingImport, SourceRev, Target, describe, package_name,
+};
 use super::sdk::{Catalog, Inventory};
-use super::{CompletionClientCapabilities, Trace};
+use super::{CompletionClientCapabilities, StaleCompletion, Trace, stale_presentation};
 
 mod capacity;
 
 const BATCH_SIZE: usize = SOURCE_LIMIT;
+const COMPLETION_LIMIT: usize = 1000;
+const MATCH_PACKAGE_LIMIT: usize = 2048;
+const MATCH_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct FileImport {
     pub(super) path: String,
@@ -70,8 +78,11 @@ pub(in crate::semantic) struct ImportCache {
     graph: Vec<Arc<Importable>>,
     prewarm: ImportPrewarm,
     sdk: Option<Arc<Catalog>>,
-    sdk_exports: HashMap<Arc<Path>, CachedSdkExports>,
+    sdk_indexes: HashMap<Arc<Path>, CachedSdkIndex>,
     sdk_matches: HashMap<Arc<str>, SdkMatches>,
+    package_matches: Lru<Arc<str>, PackageMatches>,
+    #[cfg(test)]
+    summary_refinements: usize,
     scanner: Scanner,
 }
 
@@ -104,6 +115,7 @@ pub(super) struct ImportFile {
 
 struct SdkMatches {
     matcher: SymbolMatcher<'static>,
+    binding: Binding,
     generation: u64,
     parent: Arc<Importable>,
     files: SelectedFiles,
@@ -133,11 +145,186 @@ impl SelectedFiles {
             Self::WithDrafts(files) => &files[index],
         }
     }
+
+    fn ordinal(&self, index: usize) -> usize {
+        match self {
+            Self::Subset(indices) => indices[index] as usize,
+            Self::All | Self::WithDrafts(_) => index,
+        }
+    }
+
+    fn draft_view(&self) -> Option<&Arc<[ImportFile]>> {
+        match self {
+            Self::WithDrafts(files) => Some(files),
+            Self::All | Self::Subset(_) => None,
+        }
+    }
 }
 
-struct CachedSdkExports {
+struct PackageMatches {
+    parent: Arc<Importable>,
+    drafts: Option<Arc<[ImportFile]>>,
+    binding: Binding,
+    matcher: SymbolMatcher<'static>,
+    sdk_generation: Option<u64>,
+    files: HashMap<Arc<Path>, CachedFileMatches>,
+    bytes: usize,
+}
+
+struct CachedFileMatches {
+    names: Weak<ExportNames>,
+    hits: Arc<[ExportHit]>,
+}
+
+impl CachedFileMatches {
+    fn for_summary(&self, names: &Arc<ExportNames>) -> Option<&Arc<[ExportHit]>> {
+        let old_names = self.names.upgrade()?;
+        (Arc::ptr_eq(&old_names, names) || old_names == *names).then_some(&self.hits)
+    }
+}
+
+struct PackageMatchBuild {
+    previous: Option<PackageMatches>,
+    current: PackageMatches,
+}
+
+impl PackageMatchBuild {
+    fn new(
+        cache: &mut ImportCache,
+        parent: &Arc<Importable>,
+        files: &SelectedFiles,
+        binding: &Binding,
+        matcher: &SymbolMatcher<'_>,
+        sdk_generation: Option<u64>,
+    ) -> Self {
+        let drafts = files.draft_view();
+        let previous = cache
+            .package_matches
+            .remove(parent.path.as_ref())
+            .filter(|cached| {
+                Arc::ptr_eq(&cached.parent, parent)
+                    && cached.drafts.as_ref() == drafts
+                    && &cached.binding == binding
+                    && cached.sdk_generation == sdk_generation
+                    && matcher.can_refine(&cached.matcher)
+            });
+        Self {
+            previous,
+            current: PackageMatches {
+                parent: parent.clone(),
+                drafts: drafts.cloned(),
+                binding: binding.clone(),
+                matcher: matcher.owned(),
+                sdk_generation,
+                files: HashMap::new(),
+                bytes: size_of::<PackageMatches>()
+                    + parent.path.len()
+                    + binding.heap_weight()
+                    + matcher.heap_weight()
+                    + drafts.map_or(0, |files| {
+                        std::mem::size_of_val(&**files)
+                            + files
+                                .iter()
+                                .map(|file| {
+                                    file.path.as_os_str().len() + file.key.as_os_str().len()
+                                })
+                                .sum::<usize>()
+                    }),
+            },
+        }
+    }
+
+    fn match_file(
+        &mut self,
+        file: &ImportFile,
+        names: Arc<ExportNames>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(MatchedExports, bool)> {
+        let matcher = &self.current.matcher;
+        let previous = self.previous.as_ref().and_then(|cached| {
+            // Lookups revalidate all source proofs. A replaced summary must
+            // start from its full name set even when the prefix narrowed.
+            Some((
+                &cached.matcher,
+                cached.files.get(&file.key)?.for_summary(&names)?,
+            ))
+        });
+        let reused = previous.is_some();
+        let hits = match previous {
+            Some((old, hits)) if old == matcher => hits.clone(),
+            Some((_, hits)) => collect_export_hits(
+                &names,
+                matcher,
+                hits.iter().map(|hit| hit.ordinal as usize),
+                cancelled,
+            )?,
+            None => collect_export_hits(&names, matcher, 0..names.len(), cancelled)?,
+        };
+        let bytes = 2 * size_of::<(Arc<Path>, CachedFileMatches)>()
+            + size_of::<[usize; 2]>()
+            + std::mem::size_of_val(&*hits);
+        if self.current.bytes + bytes <= MATCH_BYTES {
+            self.current.bytes += bytes;
+            self.current.files.insert(
+                file.key.clone(),
+                CachedFileMatches {
+                    names: Arc::downgrade(&names),
+                    hits: hits.clone(),
+                },
+            );
+        }
+        Ok((MatchedExports { names, hits }, reused))
+    }
+
+    fn publish(self, cache: &mut ImportCache) {
+        // Reuse only complete per-file name matches. Candidate admission
+        // uses a separate budget and can stop before reaching these hits.
+        let current = self.current;
+        if !current.files.is_empty() {
+            let bytes = current.bytes;
+            cache
+                .package_matches
+                .insert_untracked(current.parent.path.clone(), current, bytes);
+        }
+    }
+}
+
+fn collect_export_hits(
+    names: &ExportNames,
+    matcher: &SymbolMatcher<'_>,
+    ordinals: impl Iterator<Item = usize>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Arc<[ExportHit]>> {
+    let mut matched_names = Vec::new();
+    for ordinal in ordinals {
+        check_optional_cancelled(cancelled)?;
+        let (name, is_type) = names.entry(ordinal);
+        if (!matcher.types_only || is_type)
+            && let Some(matched) = matcher.match_symbol(name)
+        {
+            matched_names.push(ExportHit {
+                ordinal: u32::try_from(ordinal).expect("export name ordinal"),
+                matched,
+            });
+        }
+    }
+    Ok(matched_names.into())
+}
+
+struct MatchedExports {
+    names: Arc<ExportNames>,
+    hits: Arc<[ExportHit]>,
+}
+
+#[derive(Clone, Copy)]
+struct ExportHit {
+    ordinal: u32,
+    matched: Match,
+}
+
+struct CachedSdkIndex {
     text: CachedNavigationText,
-    exports: Rc<[Export]>,
+    index: Weak<FileIndex>,
     sdk_generation: Option<u64>,
 }
 
@@ -176,8 +363,11 @@ impl ImportPrewarm {
             scanner: Scanner::new(self.signal.clone()),
             prewarm: self,
             sdk: None,
-            sdk_exports: HashMap::new(),
+            sdk_indexes: HashMap::new(),
             sdk_matches: HashMap::new(),
+            package_matches: Lru::new(MATCH_PACKAGE_LIMIT, MATCH_BYTES),
+            #[cfg(test)]
+            summary_refinements: 0,
         }
     }
 }
@@ -199,8 +389,9 @@ impl ImportCache {
 
     pub(super) fn clear_sdk_sources(&mut self) {
         self.sdk = None;
-        self.sdk_exports.clear();
+        self.sdk_indexes.clear();
         self.sdk_matches.clear();
+        self.package_matches = Lru::new(MATCH_PACKAGE_LIMIT, MATCH_BYTES);
     }
 
     pub(in crate::semantic) fn prewarm(
@@ -256,6 +447,8 @@ impl ImportCache {
         }
         self.graph = graph;
         self.generation = Some(generation);
+        self.package_matches
+            .retain(|_, cached| cached.parent.package_id.is_none());
         Ok(())
     }
 
@@ -298,7 +491,19 @@ impl ImportCache {
         }
         let cached = self.sdk.as_ref().filter(|old| Arc::ptr_eq(old, &catalog));
         if let Some(request) = &mut indexes.completion {
-            request.observe_completion_sdk(catalog.watch.as_ref());
+            let generation = request.observe_completion_sdk(catalog.watch.as_ref());
+            if crate::telemetry::verbose() {
+                crate::telemetry::event!("completion_sdk_watch", {
+                    "present": catalog.watch.is_some(),
+                    "generation": generation,
+                    "catalog_reused": cached.is_some(),
+                });
+            }
+            if catalog.watch.is_some() && generation != Some(0) {
+                // Only the inventory can prove newly observed names. Keep
+                // the fallback for this request while it rebuilds the snapshot.
+                self.prewarm.inventory.start(root, environment, true);
+            }
         }
         if let Some(trace) = trace {
             let mut stats = catalog.stats.clone();
@@ -328,95 +533,97 @@ impl ImportCache {
             indexes.disk_names.insert(Arc::clone(path), names.clone());
             Ok(())
         })?;
-        self.sdk_exports.clear();
+        if self.sdk.as_ref().is_some_and(|old| old.same_sdk(&catalog)) {
+            // A new watch starts again at zero. Cached indexes must validate
+            // their source before acquiring the new watch's proof.
+            for cached in self.sdk_indexes.values_mut() {
+                cached.sdk_generation = None;
+            }
+        } else {
+            self.sdk_indexes.clear();
+        }
         self.sdk_matches.clear();
+        self.package_matches.retain(|_, cached| {
+            cached.sdk_generation.is_none() && cached.parent.package_id.is_some()
+        });
         self.sdk = Some(catalog);
         Ok(Some(entries))
     }
 
-    fn exports(
+    fn export_index(
         &mut self,
         indexes: &mut IndexReader<'_>,
         file: &Path,
         key: &Arc<Path>,
-        entry: &Importable,
         sdk_generation: Option<u64>,
-    ) -> Result<(Option<SourceRev>, Rc<[Export]>)> {
+    ) -> Result<Option<(Option<SourceRev>, Arc<FileIndex>)>> {
         let cancelled = indexes.cancelled;
         check_optional_cancelled(cancelled)?;
+        indexes.observe_completion_path(key);
         if let Some(overlay) = indexes.documents.get(key.as_ref()) {
-            return Ok((
+            return Ok(Some((
                 SourceRev::overlay(overlay),
-                sdk_exports(
-                    overlay.declarations(),
-                    entry,
-                    cancelled,
-                    |name, symbol, kind| Ok(describe(overlay, symbol.range, name, kind, true)),
-                )?,
-            ));
+                overlay.declaration_index(cancelled.unwrap_or(&AtomicBool::new(false)))?,
+            )));
         }
         if !indexes.has_overlay(key)
-            && let Some(cached) = self.sdk_exports.get_mut(key)
+            && let Some(cached) = self.sdk_indexes.get_mut(key)
+            && let Some(index) = cached.index.upgrade()
         {
             let observed = watched_sdk_export(indexes, key, &cached.text, sdk_generation);
             // A verified catalogue-origin export can reuse the same watched
             // contents as the name prefilter. The request polls the watch
             // again before handing any candidate back.
             let trusted = observed.is_some() && observed == cached.sdk_generation;
-            if trusted || indexes.completion_cached_text_is_current(file, key, &cached.text) {
+            let proved = cached
+                .text
+                .read_ticket()
+                .is_some_and(|ticket| ticket.source_sha256().is_some());
+            if trusted
+                || (cached.sdk_generation == sdk_generation || proved)
+                    && indexes.completion_cached_text_is_current(file, key, &cached.text)
+            {
                 cached.sdk_generation = observed;
                 let revision = cached
                     .text
                     .read_ticket()
                     .map(|ticket| SourceRev::Disk(ticket.source_revision()));
-                return Ok((revision, Rc::clone(&cached.exports)));
+                return Ok(Some((revision, index)));
             }
         }
+        self.sdk_indexes.remove(key);
         let source = match indexes.declaration_source(file) {
             Ok(Some(source)) => source,
-            Err(error) if error.is::<SharedLoadPending>() => return Err(error),
+            Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => {
+                return Err(error);
+            }
             _ => {
                 check_optional_cancelled(cancelled)?;
-                return Ok((None, Rc::from([])));
+                return Ok(None);
             }
         };
-        let display = match indexes.presentation_source(file) {
-            Ok(Some(display)) => display,
-            Err(error) if error.is::<SharedLoadPending>() => return Err(error),
-            _ => {
-                check_optional_cancelled(cancelled)?;
-                return Ok((None, Rc::from([])));
-            }
-        };
-        let exports = sdk_exports(&source.index, entry, cancelled, |name, symbol, kind| {
-            if let Some(presentation) = display.presentation.get(&symbol.range) {
-                return Ok(presentation.description(kind, true));
-            }
-            if let Some(syntax) = indexes.declaration_syntax(file)? {
-                return Ok(describe(syntax.as_ref(), symbol.range, name, kind, true));
-            }
-            let mut description = Description::without_detail(kind);
-            if let SymbolKind::Function(signature) = &symbol.kind {
-                description.has_parameters = !signature.parameters.is_empty();
-            }
-            Ok(description)
-        })?;
+        indexes.validate_completion_declaration(file)?;
         if let Some(text) = indexes.verified_declaration_text(key) {
             let sdk_generation = watched_sdk_export(indexes, key, &text, sdk_generation);
-            self.sdk_exports.insert(
+            self.sdk_indexes.insert(
                 Arc::clone(key),
-                CachedSdkExports {
+                CachedSdkIndex {
                     text,
-                    exports: Rc::clone(&exports),
+                    index: Arc::downgrade(&source.index),
                     sdk_generation,
                 },
             );
         }
-        Ok((indexes.completion_revision(file), exports))
+        Ok(Some((
+            indexes.completion_revision(file),
+            Arc::clone(&source.index),
+        )))
     }
 
     pub(in crate::semantic) fn source_changed(&mut self, key: &Path) {
-        self.sdk_exports.remove(key);
+        self.sdk_indexes.remove(key);
+        self.package_matches
+            .retain(|_, cached| !cached.files.contains_key(key));
         if self
             .sdk
             .as_ref()
@@ -431,47 +638,59 @@ impl ImportCache {
         &mut self,
         entry: &Arc<Importable>,
         indexes: &IndexReader<'_>,
+        binding: &Binding,
         matcher: &SymbolMatcher<'_>,
         generation: u64,
     ) -> Result<(SelectedFiles, bool)> {
-        if let Some(cached) = self.sdk_matches.get(&entry.path)
-            && cached.generation == generation
-            && Arc::ptr_eq(&cached.parent, entry)
-            && &cached.matcher == matcher
-        {
+        let previous = self.sdk_matches.get(&entry.path).filter(|cached| {
+            cached.generation == generation
+                && Arc::ptr_eq(&cached.parent, entry)
+                && &cached.binding == binding
+        });
+        if let Some(cached) = previous.filter(|cached| &cached.matcher == matcher) {
             return Ok((cached.files.clone(), cached.names_validated));
         }
-        let mut matching = None::<Vec<u32>>;
+        // Each file omitted by the old matcher was rejected by a watched
+        // summary. Unknown files stayed in the subset and still need checking.
+        let input = previous
+            .filter(|cached| matcher.can_refine(&cached.matcher))
+            .map_or(&SelectedFiles::All, |cached| &cached.files);
+        let mut matching = Vec::new();
         let mut names_validated = true;
-        for (index, file) in entry.files.iter().enumerate() {
-            check_optional_cancelled(indexes.cancelled)?;
-            let keep = match indexes
-                .disk_names
-                .get(&file.key)
-                .filter(|names| names.sdk_generation == Some(generation))
-            {
-                Some(names) => names.matches(matcher, indexes.cancelled),
-                None => {
+        let mut select = |catalog_names: &HashMap<Arc<Path>, FileNames>| -> Result<()> {
+            for index in 0..input.len(entry) {
+                check_optional_cancelled(indexes.cancelled)?;
+                let ordinal = input.ordinal(index);
+                let file = &entry.files[ordinal];
+                // A demand scan can replace a generic FileNames entry. The
+                // inventory still owns the watched snapshot it observed.
+                let matches = catalog_names.get(&file.key).and_then(|names| {
+                    names.matches_watched(generation, matcher, indexes.cancelled)
+                });
+                if matches.is_none() {
                     names_validated = false;
-                    true
                 }
-            };
-            if keep {
-                if let Some(matching) = &mut matching {
-                    matching.push(u32::try_from(index).expect("SDK package file index"));
+                if matches != Some(false) {
+                    matching.push(u32::try_from(ordinal).expect("SDK package file index"));
                 }
-            } else if matching.is_none() {
-                let index = u32::try_from(index).expect("SDK package file index");
-                matching = Some((0..index).collect());
             }
+            Ok(())
+        };
+        if let Some(catalog) = &self.sdk {
+            catalog.with_data(|_, names| select(names))?;
+        } else {
+            select(indexes.disk_names)?;
         }
-        let files = matching.map_or(SelectedFiles::All, |indices| {
-            SelectedFiles::Subset(indices.into())
-        });
+        let files = if matching.len() == entry.files.len() {
+            SelectedFiles::All
+        } else {
+            SelectedFiles::Subset(matching.into())
+        };
         self.sdk_matches.insert(
             Arc::clone(&entry.path),
             SdkMatches {
                 matcher: matcher.owned(),
+                binding: binding.clone(),
                 generation,
                 parent: Arc::clone(entry),
                 files: files.clone(),
@@ -489,7 +708,12 @@ impl ImportCache {
 
     #[cfg(test)]
     pub(super) fn sdk_files(&self) -> impl Iterator<Item = &Path> {
-        self.sdk_exports.keys().map(AsRef::as_ref)
+        self.sdk_indexes.keys().map(AsRef::as_ref)
+    }
+
+    #[cfg(test)]
+    pub(super) fn summary_refinements(&self) -> usize {
+        self.summary_refinements
     }
 }
 
@@ -502,7 +726,7 @@ fn watched_sdk_export(
     let generation = sdk_generation?;
     let names = indexes.disk_names.get(key)?;
     let ticket = text.read_ticket()?;
-    (names.sdk_generation == Some(generation)
+    (names.watched_exports(generation).is_some()
         && names.fingerprint() == ticket.fingerprint()
         && names.matches_observation(Some(ticket.observation())))
     .then_some(generation)
@@ -756,7 +980,10 @@ pub(super) struct Search {
     sdk_prepared: bool,
     sdk_match_generation: Option<u64>,
     seen_paths: HashSet<Arc<str>>,
+    protected_queue: VecDeque<Arc<Importable>>,
     queue: VecDeque<Arc<Importable>>,
+    auto_imports: Option<AutoImports>,
+    auto_import_omission: Option<bool>,
     jobs: Vec<Job>,
     files: VecDeque<FileWork>,
     scans: Vec<Input>,
@@ -767,10 +994,31 @@ pub(super) struct Search {
     checked_shadows: HashMap<String, bool>,
 }
 
+pub(super) enum SearchProgress {
+    Pending,
+    Finished { omitted: bool },
+}
+
+struct AutoImports {
+    remaining: usize,
+    protected: HashSet<(String, Option<String>)>,
+    // Keep names and their match grades until packages can be ordered.
+    // A planned file does not pin its declaration index.
+    files: Vec<PlannedImportFile>,
+}
+
+struct PlannedImportFile {
+    job: usize,
+    index: usize,
+    matched: MatchedExports,
+}
+
 struct FileWork {
     job: usize,
     index: usize,
     skip: bool,
+    scan_may_skip: bool,
+    matched: Option<MatchedExports>,
 }
 
 struct Job {
@@ -778,9 +1026,12 @@ struct Job {
     files: SelectedFiles,
     next_file: usize,
     names_validated: bool,
+    sdk: bool,
     names: HashSet<String>,
     binding: Binding,
     weight: Weight,
+    edits_valid: Option<bool>,
+    matches: Option<Box<PackageMatchBuild>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -849,8 +1100,37 @@ impl SymbolMatcher<'_> {
             types_only: self.types_only,
         }
     }
+
+    fn heap_weight(&self) -> usize {
+        self.prefix.len()
+            + self
+                .qualified_prefix
+                .as_ref()
+                .map_or(0, |qualifier| qualifier.len())
+    }
+
+    pub(super) fn can_refine(&self, previous: &Self) -> bool {
+        if self == previous {
+            return true;
+        }
+        self.qualified_prefix == previous.qualified_prefix
+            && self.types_only == previous.types_only
+            && self.allow_substring == previous.allow_substring
+            && self.qualified_member == previous.qualified_member
+            // Unicode folding can depend on characters beyond the prefix.
+            // Restrict reuse to ASCII, where matching a longer hump sequence
+            // implies the shorter sequence matched too. Adding lowercase
+            // can only tighten how earlier uppercase letters are matched.
+            && previous.prefix.is_ascii()
+            && self.prefix.is_ascii()
+            && self.prefix.starts_with(previous.prefix.as_ref())
+            // The empty prefix already matches all names. A single letter
+            // does not have the substring alternatives enabled at length two.
+            && !(self.allow_substring && previous.prefix.len() == 1 && self.prefix.len() > 1)
+    }
 }
 
+#[derive(Clone, Eq, PartialEq)]
 enum Binding {
     Dot,
     Existing(String),
@@ -861,6 +1141,16 @@ enum Binding {
 }
 
 impl Binding {
+    fn heap_weight(&self) -> usize {
+        self.qualifier().map_or(0, str::len)
+            + match self {
+                Self::New { import, .. } => {
+                    import.path.capacity() + import.alias.as_ref().map_or(0, String::capacity)
+                }
+                _ => 0,
+            }
+    }
+
     fn qualifier(&self) -> Option<&str> {
         match self {
             Self::Dot => None,
@@ -878,7 +1168,10 @@ impl Search {
             sdk_prepared: false,
             sdk_match_generation: None,
             seen_paths: HashSet::new(),
+            protected_queue: VecDeque::new(),
             queue: VecDeque::new(),
+            auto_imports: None,
+            auto_import_omission: None,
             jobs: Vec::new(),
             files: VecDeque::new(),
             scans: Vec::new(),
@@ -903,10 +1196,12 @@ impl Search {
         document: &DocumentSnapshot<'_>,
         generation: u64,
         prefix: &str,
+        edit: &Edit,
         candidates: &mut Vec<Candidate>,
         caps: &CompletionClientCapabilities,
         request: &mut CompletionRead,
-    ) -> Result<bool> {
+        edits: &mut CompletionEdits,
+    ) -> Result<SearchProgress> {
         let cancelled = snapshot.completion_cancelled();
         check_optional_cancelled(cancelled)?;
         let workspace = snapshot
@@ -921,7 +1216,7 @@ impl Search {
             let _phase = trace.as_ref().map(|trace| trace.phase("import_catalog"));
             cache.prepare(generation, workspace, cancelled)?;
             if !self.graph_prepared {
-                self.enqueue(&cache.graph, workspace, caller, document, cancelled)?;
+                self.enqueue(&cache.graph, &resolver.indexes, caller, document, cancelled)?;
                 self.graph_prepared = true;
             }
             if !self.sdk_prepared
@@ -933,7 +1228,14 @@ impl Search {
                     &mut resolver.indexes,
                 )?
             {
-                self.enqueue(&sdk, workspace, caller, document, cancelled)?;
+                self.enqueue(&sdk, &resolver.indexes, caller, document, cancelled)?;
+                if matches!(self.kind, SearchKind::Symbols(_))
+                    && let Some(root) = cache.sdk.as_ref().and_then(|catalog| catalog.root_key())
+                {
+                    // Shared SDK name filtering can skip a file because no
+                    // overlay was captured anywhere in the SDK root.
+                    resolver.indexes.observe_completion_tree(root);
+                }
                 if matches!(self.kind, SearchKind::Symbols(_))
                     && let Some(root) = cache.sdk.as_ref().and_then(|catalog| catalog.root_key())
                     && !resolver
@@ -973,9 +1275,17 @@ impl Search {
             if complete {
                 cache.report_storage_capacity(workspace, resolver.indexes.disk_names);
             }
-            return Ok(complete);
+            return Ok(if complete {
+                SearchProgress::Finished { omitted: false }
+            } else {
+                SearchProgress::Pending
+            });
         }
-        if self.files.is_empty() {
+        if let Some(omitted) = self.auto_import_omission {
+            cache.report_storage_capacity(workspace, resolver.indexes.disk_names);
+            return Ok(SearchProgress::Finished { omitted });
+        }
+        while self.files.is_empty() {
             debug_assert!(self.pending.is_none());
             let _phase = resolver
                 .indexes
@@ -991,17 +1301,45 @@ impl Search {
             drop(_phase);
             if self.files.is_empty() {
                 self.waiting_sdk = !self.sdk_prepared;
-                if self.sdk_prepared {
-                    cache.report_storage_capacity(workspace, resolver.indexes.disk_names);
+                if !self.sdk_prepared {
+                    return Ok(SearchProgress::Pending);
                 }
-                return Ok(self.sdk_prepared);
+                if self.auto_imports.is_none() && !self.queue.is_empty() {
+                    let protected = edits.protected_keys(document, edit, candidates, cancelled)?;
+                    self.auto_imports = Some(AutoImports {
+                        remaining: COMPLETION_LIMIT.saturating_sub(protected.len()),
+                        protected,
+                        files: Vec::new(),
+                    });
+                    continue;
+                }
+                if self
+                    .auto_imports
+                    .as_ref()
+                    .is_some_and(|auto| !auto.files.is_empty())
+                {
+                    self.auto_import_omission = Some(self.expand_auto_imports(
+                        cache,
+                        &mut resolver,
+                        document,
+                        caller,
+                        prefix,
+                        edit,
+                        candidates,
+                        caps,
+                        edits,
+                    )?);
+                    return Ok(SearchProgress::Pending);
+                }
+                cache.report_storage_capacity(workspace, resolver.indexes.disk_names);
+                return Ok(SearchProgress::Finished { omitted: false });
             }
         }
         self.waiting_sdk = false;
         if !self.scans.is_empty() {
             self.waiting_scanner = cache.scanner.busy();
             if self.waiting_scanner {
-                return Ok(false);
+                return Ok(SearchProgress::Pending);
             }
             self.prefilter_time = resolver
                 .indexes
@@ -1014,7 +1352,7 @@ impl Search {
         }
         if let Some(batch) = &self.pending {
             if !batch.is_ready() {
-                return Ok(false);
+                return Ok(SearchProgress::Pending);
             }
             let batch = self.pending.take().unwrap();
             self.prefilter_time.take();
@@ -1044,7 +1382,8 @@ impl Search {
                     Decision::Skip => {
                         for file in &mut self.files {
                             let job = &self.jobs[file.job];
-                            file.skip |= job.files.get(&job.entry, file.index).key == result.key;
+                            file.skip |= file.scan_may_skip
+                                && job.files.get(&job.entry, file.index).key == result.key;
                         }
                     }
                     Decision::Deferred => {}
@@ -1053,7 +1392,32 @@ impl Search {
         }
         while let Some(file) = self.files.pop_front() {
             check_optional_cancelled(cancelled)?;
-            if !file.skip {
+            if file.skip {
+                continue;
+            }
+            if self.auto_imports.is_some() {
+                self.plan_auto_import_file(cache, &mut resolver, prefix, file)?;
+                if self
+                    .auto_imports
+                    .as_ref()
+                    .is_some_and(|auto| auto.remaining == 0 && !auto.files.is_empty())
+                    && self.expand_auto_imports(
+                        cache,
+                        &mut resolver,
+                        document,
+                        caller,
+                        prefix,
+                        edit,
+                        candidates,
+                        caps,
+                        edits,
+                    )?
+                {
+                    // With no quota, a single positive file is sufficient.
+                    self.auto_import_omission = Some(true);
+                    break;
+                }
+            } else {
                 self.consume_file(
                     cache,
                     &mut resolver,
@@ -1066,17 +1430,14 @@ impl Search {
                 )?;
             }
         }
-        if self.files.is_empty() {
-            resolver
-                .indexes
-                .completion
-                .as_mut()
-                .unwrap()
-                .prefetched
-                .clear();
-            self.pending.take();
-        }
-        Ok(false)
+        resolver
+            .indexes
+            .completion
+            .as_mut()
+            .unwrap()
+            .prefetched
+            .clear();
+        Ok(SearchProgress::Pending)
     }
 
     fn plan_batch<'w>(
@@ -1091,15 +1452,27 @@ impl Search {
             unreachable!();
         };
         let cancelled = resolver.indexes.cancelled;
+        let only_names = self.auto_imports.is_some();
         let mut scanning = HashSet::new();
         while self.files.len() < BATCH_SIZE {
             resolver.check_cancelled()?;
+            if let Some(job) = self.jobs.last_mut()
+                && job.next_file == job.files.len(&job.entry)
+                && let Some(matches) = job.matches.take()
+            {
+                matches.publish(cache);
+            }
             let Some(job) = self
                 .jobs
                 .last_mut()
                 .filter(|job| job.next_file < job.files.len(&job.entry))
             else {
-                let Some(entry) = self.queue.pop_front() else {
+                let queue = if self.auto_imports.is_some() {
+                    &mut self.queue
+                } else {
+                    &mut self.protected_queue
+                };
+                let Some(entry) = queue.pop_front() else {
                     break;
                 };
                 let binding = query.binding(&entry, |name| {
@@ -1134,22 +1507,29 @@ impl Search {
                     .as_deref()
                     .and_then(|id| resolver.workspace.package(id))
                     .and_then(|package| resolver.indexes.drafts.get(&package.directory_and_name()));
-                let (files, names_validated) = if let Some(generation) = self.sdk_match_generation
+                let sdk = entry.package_id.is_none()
+                    || cache
+                        .sdk
+                        .as_ref()
+                        .and_then(|catalog| catalog.root_key())
+                        .is_some_and(|root| entry.directory.starts_with(root));
+                let sdk_generation = self.sdk_match_generation.filter(|_| sdk);
+                let matcher = query.matcher(&binding, prefix);
+                let (files, names_validated) = if let Some(generation) = sdk_generation
                     && entry.prefilter_disk
                     && drafts.is_none()
-                    && (entry.package_id.is_none()
-                        || cache
-                            .sdk
-                            .as_ref()
-                            .and_then(|catalog| catalog.root_key())
-                            .is_some_and(|root| entry.directory.starts_with(root)))
                 {
-                    let matcher = query.matcher(&binding, prefix);
                     let _phase = resolver
                         .indexes
                         .trace()
                         .map(|trace| trace.phase("matching_sdk_files"));
-                    cache.matching_sdk_files(&entry, &resolver.indexes, &matcher, generation)?
+                    cache.matching_sdk_files(
+                        &entry,
+                        &resolver.indexes,
+                        &binding,
+                        &matcher,
+                        generation,
+                    )?
                 } else {
                     (
                         drafts.map_or_else(
@@ -1176,6 +1556,16 @@ impl Search {
                 if files.len(&entry) == 0 {
                     continue;
                 }
+                let matches = entry.prefilter_disk.then(|| {
+                    Box::new(PackageMatchBuild::new(
+                        cache,
+                        &entry,
+                        &files,
+                        &binding,
+                        &matcher,
+                        sdk_generation,
+                    ))
+                });
                 let mut weight = Weight::default();
                 entry.weight(resolver.workspace, caller, &mut weight);
                 self.jobs.push(Job {
@@ -1185,31 +1575,87 @@ impl Search {
                     files,
                     next_file: 0,
                     names_validated,
+                    sdk,
                     names: HashSet::new(),
+                    edits_valid: None,
+                    matches,
                 });
                 continue;
             };
             let index = job.next_file;
             job.next_file += 1;
-            let ImportFile { path, key } = job.files.get(&job.entry, index);
-            if job.entry.prefilter_disk && !resolver.indexes.has_overlay(key) {
-                let matcher = if job.names_validated {
+            let file = job.files.get(&job.entry, index);
+            let ImportFile { path, key } = file;
+            let mut sdk_names =
+                self.sdk_match_generation
+                    .filter(|_| job.sdk)
+                    .and_then(|generation| {
+                        cache
+                            .sdk
+                            .as_ref()?
+                            .with_data(|_, names| names.get(key)?.watched_exports(generation))
+                    });
+            if sdk_names.is_none()
+                && job.sdk
+                && !job.names_validated
+                && job.entry.prefilter_disk
+                && !resolver.indexes.has_overlay(key)
+                && let Some(names) = resolver.indexes.cached_completion_names(path, key)
+            {
+                // Keep common negative SDK lookups out of the package match
+                // cache and away from the persistent reader.
+                let matched = names.matches(&query.matcher(&job.binding, prefix), cancelled);
+                sdk_names = matched.then(|| names.complete_exports()).flatten();
+                if !matched || sdk_names.is_some() {
+                    resolver.indexes.track_sdk_name_prune(path, key);
+                }
+                if !matched {
+                    continue;
+                }
+            }
+            let matched = if let Some(matches) = &mut job.matches
+                && let ExportNamesRead::Verified(names) = match sdk_names {
+                    Some(names) => ExportNamesRead::Verified(names),
+                    None => resolver.indexes.completion_export_names(path, key)?,
+                } {
+                let (matched, _reused) = matches.match_file(file, names, cancelled)?;
+                #[cfg(test)]
+                {
+                    cache.summary_refinements += usize::from(_reused);
+                }
+                if matched.hits.is_empty() {
+                    continue;
+                }
+                Some(matched)
+            } else {
+                None
+            };
+            let mut scan_may_skip = false;
+            if matched.is_none() && job.entry.prefilter_disk && !resolver.indexes.has_overlay(key) {
+                let matcher = if job.names_validated && !only_names {
                     None
                 } else {
                     let matcher = query.matcher(&job.binding, prefix);
                     if let Some(names) = resolver.indexes.cached_completion_names(path, key) {
                         if !names.matches(&matcher, cancelled) {
+                            if job.sdk {
+                                resolver.indexes.track_sdk_name_prune(path, key);
+                            }
                             continue;
                         }
-                        None
+                        only_names.then_some(matcher)
                     } else {
                         Some(matcher)
                     }
                 };
                 if !resolver.indexes.disk_index.contains_key(key.as_ref())
-                    && !cache.sdk_exports.contains_key(key)
+                    && !cache
+                        .sdk_indexes
+                        .get(key)
+                        .is_some_and(|cached| cached.index.strong_count() != 0)
                     && scanning.insert(key.clone())
                 {
+                    scan_may_skip = matcher.is_some();
                     let observation =
                         if matcher.is_some() && job.files.len(&job.entry) >= BATCH_SIZE {
                             resolver.indexes.listed_completion_observation(path)
@@ -1229,9 +1675,262 @@ impl Search {
                 job: self.jobs.len() - 1,
                 index,
                 skip: false,
+                scan_may_skip,
+                matched,
             });
         }
         Ok(())
+    }
+
+    fn plan_auto_import_file(
+        &mut self,
+        cache: &mut ImportCache,
+        resolver: &mut Resolver<'_, '_>,
+        prefix: &str,
+        work: FileWork,
+    ) -> Result<()> {
+        let cancelled = resolver.indexes.cancelled;
+        let job = &self.jobs[work.job];
+        let file = job.files.get(&job.entry, work.index);
+        let matched = if let Some(matched) = work.matched {
+            matched
+        } else {
+            let SearchKind::Symbols(query) = &self.kind else {
+                unreachable!();
+            };
+            // The prefilter may have obtained a complete, verified summary
+            // during this batch. Only unknown files need the declaration fallback.
+            let names = match resolver
+                .indexes
+                .completion_export_names(&file.path, &file.key)?
+            {
+                ExportNamesRead::Verified(names) => names,
+                ExportNamesRead::Unknown => {
+                    let Some((_, index)) = candidate_index(
+                        cache,
+                        &mut resolver.indexes,
+                        job,
+                        file,
+                        self.sdk_match_generation,
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    let names = match &index.export_names {
+                        Some(names) => Some(names.clone()),
+                        // A recovered declaration can be used for delivery, but
+                        // must never be published as a complete summary.
+                        None => ExportNames::from_symbols(&index.symbols, cancelled)?.map(Arc::new),
+                    };
+                    let Some(names) = names else {
+                        return Ok(());
+                    };
+                    names
+                }
+            };
+            let matcher = query.matcher(&job.binding, prefix);
+            let hits = collect_export_hits(&names, &matcher, 0..names.len(), cancelled)?;
+            MatchedExports { names, hits }
+        };
+        if !matched.hits.is_empty() {
+            resolver
+                .indexes
+                .completion
+                .as_mut()
+                .unwrap()
+                .retain_scanned_text(&file.key);
+            self.auto_imports
+                .as_mut()
+                .unwrap()
+                .files
+                .push(PlannedImportFile {
+                    job: work.job,
+                    index: work.index,
+                    matched,
+                });
+        }
+        Ok(())
+    }
+
+    fn expand_auto_imports<'w>(
+        &mut self,
+        cache: &mut ImportCache,
+        resolver: &mut Resolver<'w, '_>,
+        document: &DocumentSnapshot<'_>,
+        caller: Option<&'w Package>,
+        prefix: &str,
+        edit: &Edit,
+        candidates: &mut Vec<Candidate>,
+        caps: &CompletionClientCapabilities,
+        edits: &mut CompletionEdits,
+    ) -> Result<bool> {
+        let Some(auto) = &mut self.auto_imports else {
+            return Ok(false);
+        };
+        let SearchKind::Symbols(query) = &self.kind else {
+            unreachable!();
+        };
+        let cancelled = resolver.indexes.cancelled;
+        let trace = resolver.indexes.trace().cloned();
+        let _phase = trace
+            .as_ref()
+            .map(|trace| trace.phase("candidate_expansion"));
+        let replace_start = match query.selection {
+            Selection::Qualifier { start, .. } => Some(start),
+            Selection::Name { .. } => None,
+        };
+        let mut files = std::mem::take(&mut auto.files);
+        files.sort_unstable_by(|left, right| {
+            let a = &self.jobs[left.job];
+            let b = &self.jobs[right.job];
+            (
+                Reverse(a.weight.usage),
+                Reverse(a.weight.vgo),
+                &a.entry.path,
+                left.index,
+            )
+                .cmp(&(
+                    Reverse(b.weight.usage),
+                    Reverse(b.weight.vgo),
+                    &b.entry.path,
+                    right.index,
+                ))
+        });
+        for grade in [
+            Match::Exact,
+            Match::Prefix,
+            Match::FoldedPrefix,
+            Match::CamelHump,
+            Match::Substring,
+        ] {
+            for work in &files {
+                check_optional_cancelled(cancelled)?;
+                let mut hits = work
+                    .matched
+                    .hits
+                    .iter()
+                    .filter(|hit| hit.matched == grade)
+                    .peekable();
+                if hits.peek().is_none() {
+                    continue;
+                }
+                let job = &mut self.jobs[work.job];
+                let Binding::New { import, .. } = &job.binding else {
+                    unreachable!();
+                };
+                if job.edits_valid.is_none() {
+                    #[cfg(test)]
+                    if let Some(trace) = &trace {
+                        trace.checkpoint("import_edit", cancelled);
+                    }
+                    job.edits_valid = Some(edits.allows(
+                        document,
+                        edit,
+                        replace_start,
+                        Some(import),
+                        cancelled,
+                    )?);
+                }
+                if job.edits_valid == Some(false) {
+                    continue;
+                }
+                let package = if let Some(id) = &job.entry.package_id {
+                    let Some(packages) = caller.zip(resolver.workspace.package(id)) else {
+                        continue;
+                    };
+                    Some(packages)
+                } else {
+                    None
+                };
+                let file = job.files.get(&job.entry, work.index);
+                #[cfg(test)]
+                if let Some(trace) = &trace {
+                    trace.checkpoint("expand_file", cancelled);
+                    trace.checkpoint("expand_auto_import_file", cancelled);
+                }
+                check_optional_cancelled(cancelled)?;
+                let Some((revision, index)) = candidate_index(
+                    cache,
+                    &mut resolver.indexes,
+                    job,
+                    file,
+                    self.sdk_match_generation,
+                )?
+                else {
+                    continue;
+                };
+                for hit in hits {
+                    check_optional_cancelled(cancelled)?;
+                    let (name, _) = work.matched.names.entry(hit.ordinal as usize);
+                    let Some(symbol) = index.symbols.declaration(name).filter(|symbol| {
+                        !(query.types_only || query.address_of)
+                            || matches!(symbol.kind, SymbolKind::Type)
+                    }) else {
+                        continue;
+                    };
+                    if !job.names.insert(name.to_owned())
+                        || auto
+                            .protected
+                            .contains(&(name.to_owned(), Some(import.path.clone())))
+                    {
+                        continue;
+                    }
+                    if auto.remaining == 0 {
+                        return Ok(true);
+                    }
+                    #[cfg(test)]
+                    if let Some(trace) = &trace {
+                        trace.checkpoint("materialize_auto_import", cancelled);
+                    }
+                    check_optional_cancelled(cancelled)?;
+                    let candidate = if let Some((caller, target)) = package {
+                        let resolved = ResolvedSymbol {
+                            package: target,
+                            file: file.path.to_path_buf(),
+                            symbol: symbol.clone(),
+                            receiver: None,
+                            method_receiver: None,
+                            completion_revision: revision.clone(),
+                        };
+                        resolved_candidate(
+                            resolver,
+                            caller,
+                            document,
+                            name,
+                            &resolved,
+                            grade,
+                            query.expected.as_ref(),
+                            query.literal,
+                            caps,
+                        )?
+                    } else {
+                        sdk_export_candidate(
+                            &mut resolver.indexes,
+                            &index,
+                            &job.entry.path,
+                            name,
+                            symbol,
+                            Target {
+                                file: file.path.to_path_buf(),
+                                range: symbol.range,
+                                revision: revision.clone(),
+                            },
+                            query,
+                            grade,
+                        )?
+                    };
+                    candidates.push(job.binding.decorate(
+                        &job.entry,
+                        &job.weight,
+                        query,
+                        prefix,
+                        candidate,
+                    ));
+                    auto.remaining -= 1;
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn consume_file<'w>(
@@ -1243,7 +1942,7 @@ impl Search {
         prefix: &str,
         candidates: &mut Vec<Candidate>,
         caps: &CompletionClientCapabilities,
-        file: &FileWork,
+        work: &FileWork,
     ) -> Result<()> {
         let cancelled = resolver.indexes.cancelled;
         let _phase = resolver
@@ -1258,8 +1957,8 @@ impl Search {
         let SearchKind::Symbols(query) = &self.kind else {
             unreachable!();
         };
-        let job = &mut self.jobs[file.job];
-        let file = job.files.get(&job.entry, file.index);
+        let job = &mut self.jobs[work.job];
+        let file = job.files.get(&job.entry, work.index);
         let matcher = query.matcher(&job.binding, prefix);
         match &job.entry.package_id {
             Some(id) => {
@@ -1269,19 +1968,22 @@ impl Search {
                 let mut symbols = Vec::new();
                 let index = match resolver.indexes.file_index(&file.path) {
                     Ok(index) => Some(index),
-                    Err(error) if error.is::<SharedLoadPending>() => return Err(error),
+                    Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => {
+                        return Err(error);
+                    }
                     Err(_) => None,
                 };
                 if let Some(index) = index {
-                    for (name, symbol) in index.symbols.declarations() {
-                        check_optional_cancelled(cancelled)?;
-                        if is_exported(name)
-                            && allows_symbol(query, &symbol.kind)
-                            && let Some(matched) = matcher.match_symbol(name)
-                        {
+                    for_each_export_hit(
+                        index,
+                        work.matched.as_ref(),
+                        &matcher,
+                        cancelled,
+                        |name, symbol, matched| {
                             symbols.push((name.to_owned(), symbol.clone(), matched));
-                        }
-                    }
+                            Ok(())
+                        },
+                    )?;
                 }
                 check_optional_cancelled(cancelled)?;
                 let completion_revision = resolver.indexes.completion_revision(&file.path);
@@ -1311,36 +2013,64 @@ impl Search {
                         query.literal,
                         caps,
                     )?;
-                    candidates.push(job.decorate(query, prefix, candidate));
+                    candidates.push(job.binding.decorate(
+                        &job.entry,
+                        &job.weight,
+                        query,
+                        prefix,
+                        candidate,
+                    ));
                 }
             }
             None => {
-                let (revision, exports) = cache.exports(
+                let Some((revision, index)) = cache.export_index(
                     &mut resolver.indexes,
                     &file.path,
                     &file.key,
-                    &job.entry,
                     self.sdk_match_generation,
-                )?;
-                for export in exports.iter() {
-                    check_optional_cancelled(cancelled)?;
-                    if !export.allowed(query)
-                        || matches!(job.binding, Binding::Dot)
-                            && query.shadows_dot_name(&export.name)
-                    {
-                        continue;
-                    }
-                    let Some(matched) = matcher.match_symbol(&export.name) else {
-                        continue;
-                    };
-                    if job.names.insert(export.name.clone()) {
-                        candidates.push(job.decorate(
+                )?
+                else {
+                    return Ok(());
+                };
+                if index.package_name.as_deref() != Some(job.entry.name.as_ref()) {
+                    return Ok(());
+                }
+                for_each_export_hit(
+                    &index,
+                    work.matched.as_ref(),
+                    &matcher,
+                    cancelled,
+                    |name, symbol, matched| {
+                        if matches!(job.binding, Binding::Dot) && query.shadows_dot_name(name) {
+                            return Ok(());
+                        }
+                        if !job.names.insert(name.to_owned()) {
+                            return Ok(());
+                        }
+                        let candidate = sdk_export_candidate(
+                            &mut resolver.indexes,
+                            &index,
+                            &job.entry.path,
+                            name,
+                            symbol,
+                            Target {
+                                file: file.path.to_path_buf(),
+                                range: symbol.range,
+                                revision: revision.clone(),
+                            },
+                            query,
+                            matched,
+                        )?;
+                        candidates.push(job.binding.decorate(
+                            &job.entry,
+                            &job.weight,
                             query,
                             prefix,
-                            export.candidate(&file.path, revision.clone(), query, matched),
+                            candidate,
                         ));
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())
@@ -1349,11 +2079,12 @@ impl Search {
     fn enqueue(
         &mut self,
         entries: &[Arc<Importable>],
-        workspace: &Workspace,
+        indexes: &IndexReader<'_>,
         caller: Option<&Package>,
         document: &DocumentSnapshot<'_>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<()> {
+        let workspace = indexes.workspace;
         let mut visible = BTreeMap::<&str, &Arc<Importable>>::new();
         let directory = path_key(document.path().parent().unwrap_or_else(|| Path::new("")));
         let test = is_test_source(document.path())
@@ -1392,10 +2123,51 @@ impl Search {
         for entry in visible.into_values() {
             check_optional_cancelled(cancelled)?;
             if self.seen_paths.insert(entry.path.clone()) {
-                self.queue.push_back(entry.clone());
+                if matches!(self.kind, SearchKind::Symbols(_)) {
+                    // Include draft membership and files filtered out by a
+                    // name summary or matched-prefix cache.
+                    let directory = path_key(&entry.directory);
+                    indexes.observe_completion_directory(&directory);
+                    for file in &*entry.files {
+                        check_optional_cancelled(cancelled)?;
+                        if file.key.parent() != Some(directory.as_path()) {
+                            indexes.observe_completion_path(&file.key);
+                        }
+                    }
+                }
+                let queue = if matches!(&self.kind, SearchKind::Symbols(query) if
+                    query.imports.iter().any(|import| import.path == entry.path.as_ref() && import.qualifier != "_"))
+                {
+                    &mut self.protected_queue
+                } else {
+                    &mut self.queue
+                };
+                queue.push_back(entry.clone());
             }
         }
         Ok(())
+    }
+}
+
+fn candidate_index(
+    cache: &mut ImportCache,
+    indexes: &mut IndexReader<'_>,
+    job: &Job,
+    file: &ImportFile,
+    sdk_generation: Option<u64>,
+) -> Result<Option<(Option<SourceRev>, Arc<FileIndex>)>> {
+    if job.entry.package_id.is_none() {
+        return Ok(cache
+            .export_index(indexes, &file.path, &file.key, sdk_generation)?
+            .filter(|(_, index)| index.package_name.as_deref() == Some(job.entry.name.as_ref())));
+    }
+    match indexes.completion_file_index(&file.path, &file.key) {
+        Ok(index) => Ok(Some((indexes.completion_revision(&file.path), index))),
+        Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => Err(error),
+        Err(_) => {
+            check_optional_cancelled(indexes.cancelled)?;
+            Ok(None)
+        }
     }
 }
 
@@ -1501,15 +2273,22 @@ impl SymbolSearch {
     }
 }
 
-impl Job {
-    fn decorate(&self, query: &SymbolSearch, prefix: &str, mut candidate: Candidate) -> Candidate {
-        candidate.import_path = Some(self.entry.path.to_string());
-        candidate.weight.usage = self.weight.usage;
-        candidate.weight.vgo = self.weight.vgo;
-        let qualifier = match &self.binding {
-            Binding::Dot => return candidate,
-            Binding::Existing(qualifier) => qualifier,
-            Binding::New { qualifier, import } => {
+impl Binding {
+    fn decorate(
+        &self,
+        entry: &Importable,
+        weight: &Weight,
+        query: &SymbolSearch,
+        prefix: &str,
+        mut candidate: Candidate,
+    ) -> Candidate {
+        candidate.import_path = Some(entry.path.to_string());
+        candidate.weight.usage = weight.usage;
+        candidate.weight.vgo = weight.vgo;
+        let qualifier = match self {
+            Self::Dot => return candidate,
+            Self::Existing(qualifier) => qualifier,
+            Self::New { qualifier, import } => {
                 candidate.weight.priority += AUTO_IMPORT - SYMBOL;
                 candidate.pending_import = Some(import.clone());
                 qualifier
@@ -1524,7 +2303,7 @@ impl Job {
                 }
             }
             Selection::Qualifier { name, start }
-                if matches!(self.binding, Binding::New { .. }) || name != qualifier =>
+                if matches!(self, Self::New { .. }) || name != qualifier =>
             {
                 // The typed qualifier is part of the edit and therefore
                 // also part of the prefix the LSP client filters on.
@@ -1538,8 +2317,38 @@ impl Job {
     }
 }
 
-fn allows_symbol(query: &SymbolSearch, kind: &SymbolKind) -> bool {
-    !(query.types_only || query.address_of) || matches!(kind, SymbolKind::Type)
+fn for_each_export_hit(
+    index: &FileIndex,
+    known: Option<&MatchedExports>,
+    matcher: &SymbolMatcher<'_>,
+    cancelled: Option<&AtomicBool>,
+    mut visit: impl FnMut(&str, &Symbol, Match) -> Result<()>,
+) -> Result<()> {
+    let allows = |symbol: &Symbol| !matcher.types_only || matches!(symbol.kind, SymbolKind::Type);
+    if let Some(known) = known {
+        for hit in &*known.hits {
+            check_optional_cancelled(cancelled)?;
+            let (name, _) = known.names.entry(hit.ordinal as usize);
+            if let Some(symbol) = index
+                .symbols
+                .declaration(name)
+                .filter(|symbol| allows(symbol))
+            {
+                visit(name, symbol, hit.matched)?;
+            }
+        }
+    } else {
+        for (name, symbol) in index.symbols.declarations() {
+            check_optional_cancelled(cancelled)?;
+            if is_exported(name)
+                && allows(symbol)
+                && let Some(matched) = matcher.match_symbol(name)
+            {
+                visit(name, symbol, matched)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn path_candidate(
@@ -1582,115 +2391,90 @@ fn path_candidate(
     Some(candidate)
 }
 
-struct Export {
-    name: String,
-    range: Range,
-    description: Description,
-    is_type: bool,
-    braces: bool,
-    parameters: Option<bool>,
-    value: Option<String>,
-}
-
-impl Export {
-    fn allowed(&self, query: &SymbolSearch) -> bool {
-        !(query.types_only || query.address_of) || self.is_type
-    }
-
-    fn candidate(
-        &self,
-        file: &Path,
-        revision: Option<SourceRev>,
-        query: &SymbolSearch,
-        matched: Match,
-    ) -> Candidate {
-        let mut candidate = Candidate::new(&self.name, self.description.kind, matched, SYMBOL);
-        candidate.detail = self.description.detail.clone();
-        candidate.label_suffix = self.description.label_suffix.clone();
-        candidate.deprecated = self.description.deprecated;
-        candidate.target = Some(Target {
-            file: file.to_owned(),
-            range: self.range,
-            revision,
-        });
-        if let Some(has_parameters) = self.parameters {
-            candidate.insert = Insert::Call { has_parameters };
-        } else if self.braces && query.literal {
-            candidate.insert = Insert::Braces;
-        }
-        if let Some((expected, value)) = query.expected.as_ref().zip(self.value.as_deref()) {
-            candidate.weight.priority += expected.keys_weight(value, Some(value));
-        }
-        candidate
-    }
-}
-
-fn sdk_exports(
+fn sdk_export_candidate(
+    indexes: &mut IndexReader<'_>,
     index: &FileIndex,
-    entry: &Importable,
-    cancelled: Option<&AtomicBool>,
-    mut describe: impl FnMut(&str, &Symbol, Kind) -> Result<Description>,
-) -> Result<Rc<[Export]>> {
-    if index.package_name.as_deref() != Some(entry.name.as_ref()) {
-        return Ok(Rc::from([]));
-    }
-    let declarations = &index.symbols;
-    let mut exports = Vec::new();
-    for (name, symbol) in declarations.declarations() {
-        check_optional_cancelled(cancelled)?;
-        if !is_exported(name) {
-            continue;
-        }
-        let mut braces = false;
-        let mut value = None;
-        let kind = match &symbol.kind {
-            SymbolKind::Type => {
-                value = Some(named_key(&entry.path, name));
-                if let Some(details) = declarations.type_details(name) {
-                    let base = details.alias.as_ref().or(details.underlying.as_ref());
-                    braces = !details.interface && details.parameters.is_empty()
-                        && base.is_none_or(|ty| ty.pointers == 0 && matches!(&ty.kind,
-                            TypeRefKind::Container(container, _) if !matches!(container.as_ref(), Container::Channel { .. })
-                        ));
-                    if details.interface {
-                        Kind::INTERFACE
-                    } else if base.is_none() {
-                        Kind::STRUCT
-                    } else {
-                        Kind::CLASS
-                    }
+    package: &str,
+    name: &str,
+    symbol: &Symbol,
+    target: Target,
+    query: &SymbolSearch,
+    matched: Match,
+) -> Result<Candidate> {
+    let mut braces = false;
+    let kind = match &symbol.kind {
+        SymbolKind::Type => {
+            if let Some(details) = index.symbols.type_details(name) {
+                let base = details.alias.as_ref().or(details.underlying.as_ref());
+                braces = !details.interface && details.parameters.is_empty()
+                    && base.is_none_or(|ty| ty.pointers == 0 && matches!(&ty.kind,
+                        TypeRefKind::Container(container, _) if !matches!(container.as_ref(), Container::Channel { .. })
+                    ));
+                if details.interface {
+                    Kind::INTERFACE
+                } else if base.is_none() {
+                    Kind::STRUCT
                 } else {
                     Kind::CLASS
                 }
+            } else {
+                Kind::CLASS
             }
+        }
+        SymbolKind::Function(_) => Kind::FUNCTION,
+        _ => Kind::VARIABLE,
+    };
+    let description = match index.completion_description(symbol.range, name, kind, true) {
+        Some(description) => description,
+        None => {
+            let syntax = indexes.declaration_syntax(&target.file)?;
+            if indexes.completion_revision(&target.file) != target.revision {
+                return Err(StaleCompletion.into());
+            }
+            match syntax {
+                Some(syntax) => describe(syntax.as_ref(), symbol.range, name, kind, true),
+                None => {
+                    let mut description = Description::without_detail(kind);
+                    if let SymbolKind::Function(signature) = &symbol.kind {
+                        description.has_parameters = !signature.parameters.is_empty();
+                    }
+                    description
+                }
+            }
+        }
+    };
+    let mut candidate = Candidate::new(name, description.kind, matched, SYMBOL);
+    candidate.detail = description.detail;
+    candidate.label_suffix = description.label_suffix;
+    candidate.deprecated = description.deprecated;
+    candidate.target = Some(target);
+    if matches!(symbol.kind, SymbolKind::Function(_)) {
+        candidate.insert = Insert::Call {
+            has_parameters: description.has_parameters,
+        };
+    } else if braces && query.literal {
+        candidate.insert = Insert::Braces;
+    }
+    let cancelled = indexes.cancelled;
+    if let Some(expected) = &query.expected {
+        let value = match &symbol.kind {
+            SymbolKind::Type => Some(named_key(package, name)),
             SymbolKind::Function(signature) => {
                 if let [Some(ty)] = signature.results.as_ref() {
-                    value = sdk_type_key(index, &entry.path, ty, cancelled);
+                    sdk_type_key(index, package, ty, cancelled)
+                } else {
+                    None
                 }
-                Kind::FUNCTION
             }
-            SymbolKind::Value(Some(ty)) => {
-                value = sdk_type_key(index, &entry.path, ty, cancelled);
-                Kind::VARIABLE
-            }
-            _ => Kind::VARIABLE,
+            SymbolKind::Value(Some(ty)) => sdk_type_key(index, package, ty, cancelled),
+            _ => None,
         };
-        check_optional_cancelled(cancelled)?;
-        let description = describe(name, symbol, kind)?;
-        let parameters =
-            matches!(symbol.kind, SymbolKind::Function(_)).then_some(description.has_parameters);
-        exports.push(Export {
-            name: name.to_owned(),
-            range: symbol.range,
-            is_type: matches!(symbol.kind, SymbolKind::Type),
-            description,
-            parameters,
-            braces,
-            value,
-        });
+        if let Some(value) = value.as_deref() {
+            candidate.weight.priority += expected.keys_weight(value, Some(value));
+        }
     }
     check_optional_cancelled(cancelled)?;
-    Ok(exports.into())
+    Ok(candidate)
 }
 
 fn sdk_type_key(
@@ -1762,6 +2546,120 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefix_refinement_respects_substring_activation_and_matching_modes() {
+        let make = |prefix: &'static str| SymbolMatcher {
+            allow_substring: true,
+            ..SymbolMatcher::for_test(prefix)
+        };
+        let single = make("e");
+        let two = make("et");
+        assert!(single.match_symbol("Beta").is_none());
+        assert!(two.match_symbol("Beta").is_some());
+        assert!(!two.can_refine(&single));
+        assert!(make("eta").can_refine(&two));
+        assert!(!two.can_refine(&make("eta")));
+        assert!(two.can_refine(&make("")));
+        assert!(!make("Σx").can_refine(&make("Σ")));
+        assert!(make("Σ").can_refine(&make("Σ")));
+        assert!(
+            !SymbolMatcher {
+                types_only: true,
+                ..make("eta")
+            }
+            .can_refine(&two)
+        );
+        assert!(
+            !SymbolMatcher {
+                qualified_member: true,
+                ..make("eta")
+            }
+            .can_refine(&two)
+        );
+        assert!(!SymbolMatcher::for_test("eta").can_refine(&two));
+
+        for (old, new) in [("F", "Fo"), ("BR", "BRu"), ("Foo", "FooB"), ("foo", "fooB")] {
+            let old = SymbolMatcher::for_test(old);
+            let new = SymbolMatcher::for_test(new);
+            assert!(new.can_refine(&old));
+            for name in [
+                "Foo",
+                "FooBar",
+                "FOOBAR",
+                "FooBarBaz",
+                "fooBarBaz",
+                "BigRun",
+                "Bigrun",
+                "FooΒar",
+            ] {
+                assert!(new.match_symbol(name).is_none() || old.match_symbol(name).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn package_refinement_reuses_complete_hits_for_the_same_summary() {
+        let project = TestProject::new();
+        let file = ImportFile::new(&project.root.join("file.go"));
+        let entry = Arc::new(Importable::catalog(
+            "p".into(),
+            "p".into(),
+            project.root.as_path().into(),
+            vec![file.clone()],
+        ));
+        let mut cache = ImportCache::default();
+        let original = Arc::new(
+            ExportNames::from_sorted([("Fifty", false), ("First", false), ("Other", true)])
+                .unwrap(),
+        );
+        let start = SymbolMatcher::for_test("Fi");
+        let mut build = PackageMatchBuild::new(
+            &mut cache,
+            &entry,
+            &SelectedFiles::All,
+            &Binding::Dot,
+            &start,
+            None,
+        );
+        let (first, reused) = build.match_file(&file, original.clone(), None).unwrap();
+        assert_eq!(first.hits.len(), 2);
+        assert!(!reused);
+        build.publish(&mut cache);
+
+        let refine = SymbolMatcher::for_test("Fir");
+        let mut build = PackageMatchBuild::new(
+            &mut cache,
+            &entry,
+            &SelectedFiles::All,
+            &Binding::Dot,
+            &refine,
+            None,
+        );
+        let (second, reused) = build.match_file(&file, original, None).unwrap();
+        assert!(reused);
+        assert_eq!(second.hits.len(), 1);
+        assert_eq!(
+            second.names.entry(second.hits[0].ordinal as usize).0,
+            "First"
+        );
+        build.publish(&mut cache);
+
+        let narrowed = SymbolMatcher::for_test("First");
+        let mut build = PackageMatchBuild::new(
+            &mut cache,
+            &entry,
+            &SelectedFiles::All,
+            &Binding::Dot,
+            &narrowed,
+            None,
+        );
+        let changed =
+            Arc::new(ExportNames::from_sorted([("First", false), ("FirstAdded", true)]).unwrap());
+        let (third, reused) = build.match_file(&file, changed, None).unwrap();
+        assert!(!reused);
+        assert_eq!(third.hits.len(), 2);
+    }
+
+    #[test]
     fn sdk_subset_uses_ordered_parent_indices_and_requires_watched_names() {
         let project = TestProject::new();
         let mut engine = Engine::new(project.root.clone());
@@ -1795,8 +2693,15 @@ mod tests {
             named_files.iter().map(|(file, _)| file.clone()).collect(),
         ));
         let prefix = SymbolMatcher::for_test("First");
+        let binding = Binding::New {
+            qualifier: "p".into(),
+            import: PendingImport {
+                path: "p".into(),
+                alias: None,
+            },
+        };
         let (selected, trusted) = cache
-            .matching_sdk_files(&entry, &resolver.indexes, &prefix, 0)
+            .matching_sdk_files(&entry, &resolver.indexes, &binding, &prefix, 0)
             .unwrap();
         assert!(!trusted);
         let SelectedFiles::Subset(indices) = &selected else {
@@ -1805,14 +2710,28 @@ mod tests {
         assert_eq!(&**indices, &[0, 2, 3]);
         assert!(std::ptr::eq(selected.get(&entry, 1), &entry.files[2]));
         let (again, _) = cache
-            .matching_sdk_files(&entry, &resolver.indexes, &prefix, 0)
+            .matching_sdk_files(&entry, &resolver.indexes, &binding, &prefix, 0)
             .unwrap();
         assert!(matches!(again, SelectedFiles::Subset(ref cached) if Arc::ptr_eq(indices, cached)));
+
+        // An old negative remains valid for the same watch and a monotone
+        // extension, even when its once-verified name entry was evicted.
+        resolver.indexes.disk_names.remove(&named_files[1].0.key);
+        let narrowed = SymbolMatcher::for_test("FirstL");
+        let (selected, trusted) = cache
+            .matching_sdk_files(&entry, &resolver.indexes, &binding, &narrowed, 0)
+            .unwrap();
+        assert!(!trusted);
+        assert!(matches!(selected, SelectedFiles::Subset(ref members) if &**members == [2, 3]));
+        resolver
+            .indexes
+            .disk_names
+            .insert(named_files[1].0.key.clone(), named_files[1].1.clone());
 
         // A changed watch generation must consider all candidates until their
         // observations have been validated again.
         let (all, trusted) = cache
-            .matching_sdk_files(&entry, &resolver.indexes, &prefix, 1)
+            .matching_sdk_files(&entry, &resolver.indexes, &binding, &prefix, 1)
             .unwrap();
         assert!(!trusted);
         assert!(matches!(all, SelectedFiles::All));
@@ -1827,7 +2746,7 @@ mod tests {
             vec![entry.files[1].clone(), entry.files[0].clone()],
         ));
         let (selected, trusted) = cache
-            .matching_sdk_files(&replacement, &resolver.indexes, &prefix, 0)
+            .matching_sdk_files(&replacement, &resolver.indexes, &binding, &prefix, 0)
             .unwrap();
         assert!(trusted);
         assert!(matches!(selected, SelectedFiles::Subset(ref members) if &**members == [1]));
@@ -1839,6 +2758,7 @@ mod tests {
             .matching_sdk_files(
                 &replacement,
                 &resolver.indexes,
+                &binding,
                 &SymbolMatcher::for_test(""),
                 0,
             )

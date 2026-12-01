@@ -151,7 +151,80 @@ fn scalar_projection_never_offers_a_saved_overlay_stub() {
             return;
         }
     }
-    panic!("an unelided overlay should publish a v3 file Stub");
+    panic!("an unelided overlay should publish a file Stub");
+}
+
+#[test]
+fn v4_file_stub_is_a_miss_and_rebuilds_export_names() {
+    use lsp_types::CompletionItemKind;
+    use sha2::{Digest, Sha256};
+
+    let project = TestProject::new();
+    let path = project.write(
+        "data.go",
+        "package p\n// Deprecated: use New.\nconst Old = 1\n",
+    );
+    let root = project.root.join("stubs");
+    let make_cache = || {
+        let mut cache = SharedDiskCache::default();
+        cache.file_store = persistent::PersistentStore::open(root.clone());
+        cache.set_stub_toolchain(Some([19; 32]));
+        cache
+    };
+    let writer = make_cache();
+    writer
+        .load_declarations(&mut parser(), &path, None, None, None)
+        .unwrap();
+    assert!(writer.file_store.as_ref().unwrap().flush(LIMIT));
+    drop(writer);
+
+    let current = root.join("v5");
+    let shard = std::fs::read_dir(current.join("file"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record = std::fs::read_dir(shard)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let legacy = root.join("v4").join(record.strip_prefix(&current).unwrap());
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let mut bytes = std::fs::read(&record).unwrap();
+    bytes[8..10].copy_from_slice(&4_u16.to_le_bytes());
+    let mut checksum = Sha256::new();
+    checksum.update(&bytes[..16]);
+    checksum.update(&bytes[48..]);
+    bytes[16..48].copy_from_slice(&checksum.finalize());
+    std::fs::write(legacy, bytes).unwrap();
+    std::fs::remove_file(record).unwrap();
+
+    let restarted = make_cache();
+    assert!(restarted.load_file_stub(&path, None).unwrap().is_none());
+    let rebuilt = restarted
+        .load_declarations(&mut parser(), &path, None, None, None)
+        .unwrap();
+    let index = &rebuilt.declarations.index;
+    let range = index.symbols.declaration("Old").unwrap().range;
+    let item = index
+        .completion_description(range, "Old", CompletionItemKind::VARIABLE, true)
+        .unwrap();
+    assert_eq!(item.kind, CompletionItemKind::CONSTANT);
+    assert!(item.deprecated);
+    assert_eq!(
+        index
+            .export_names
+            .as_ref()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        [("Old", false)]
+    );
+    assert!(restarted.file_store.as_ref().unwrap().flush(LIMIT));
+    assert!(make_cache().load_file_stub(&path, None).unwrap().is_some());
 }
 
 #[test]
@@ -258,7 +331,7 @@ fn malformed_stub_hands_off_to_running_full_parse() {
 }
 
 #[test]
-fn projection_eviction_and_oversized_delivery_release_unpinned_entries() {
+fn ordinary_eviction_and_oversized_text_leave_the_large_core_resident() {
     let project = TestProject::new();
     let first = project.write("one.go", "package p\nvar One int\n");
     let second = project.write("two.go", "package p\nvar Two int\n");
@@ -296,6 +369,14 @@ fn projection_eviction_and_oversized_delivery_release_unpinned_entries() {
     assert!(
         cache
             .cached_declarations(large.text.as_ref().unwrap())
+            .is_some()
+    );
+    assert!(
+        cache
+            .load_cached_core(&large.path, &path_key(&large.path), None, None)
+            .unwrap()
+            .unwrap()
+            .text
             .is_none()
     );
     assert!(
@@ -379,9 +460,9 @@ fn large_declaration_pool_keeps_nine_cold_flights_and_reuses_warm_text_after_res
     }
     cold.set_hook(None);
     let (min_weight, max_weight, sum_weight) = {
-        let parsed = cold.parsed.lock().unwrap();
-        assert_eq!(parsed.declarations.ordinary.len(), 0);
-        let large = &parsed.declarations.large;
+        assert_eq!(cold.parsed.lock().unwrap().declarations.ordinary.len(), 0);
+        let files = cold.files.lock().unwrap();
+        let large = &files.large_core;
         assert_eq!(large.len(), 9);
         let weights = large.iter().map(|(_, weight, _)| weight);
         (
@@ -390,8 +471,8 @@ fn large_declaration_pool_keeps_nine_cold_flights_and_reuses_warm_text_after_res
             large.bytes,
         )
     };
-    assert!(min_weight > DECLARATION_ITEM_BYTES);
-    assert!(max_weight <= LARGE_DECLARATION_ITEM_BYTES && sum_weight <= LARGE_DECLARATION_BYTES);
+    assert!(0 < min_weight && min_weight < DECLARATION_ITEM_BYTES);
+    assert!(max_weight <= LARGE_CORE_ITEM_BYTES && sum_weight <= LARGE_DECLARATION_BYTES);
     println!("nine fixture declarations: min={min_weight} max={max_weight} total={sum_weight}");
     for path in &paths {
         let text = cold.cached_read(path, &path_key(path)).unwrap();
@@ -462,8 +543,12 @@ fn large_declaration_pool_keeps_nine_cold_flights_and_reuses_warm_text_after_res
             .symbols
             .declaration(&name)
             .unwrap();
+        let text = product
+            .text
+            .clone()
+            .unwrap_or_else(|| restart.read(path, None, None).unwrap());
         let display = restart
-            .presentation_snapshot(&mut parser(), path, product.text.as_ref().unwrap(), None)
+            .presentation_snapshot(&mut parser(), path, &text, None)
             .unwrap();
         let (_, doc) = display.presentation[&symbol.range].hover().unwrap();
         assert_eq!(doc, format!("{name} is the original."));
@@ -596,9 +681,9 @@ fn large_declaration_pool_evicts_its_oldest_entry_independently() {
             .cached_declarations(ordinary.text.as_ref().unwrap())
             .is_some()
     );
-    let parsed = cache.parsed.lock().unwrap();
-    assert_eq!(parsed.declarations.large.len(), LARGE_DECLARATION_ENTRIES);
-    assert!(parsed.declarations.large.bytes <= LARGE_DECLARATION_BYTES);
+    let files = cache.files.lock().unwrap();
+    assert_eq!(files.large_core.len(), LARGE_DECLARATION_ENTRIES);
+    assert!(files.large_core.bytes <= LARGE_DECLARATION_BYTES);
 }
 
 #[test]

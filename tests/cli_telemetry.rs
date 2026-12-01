@@ -98,7 +98,7 @@ impl Drop for Project {
 #[test]
 fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     const NAME: &str = "private-stdio-document.go";
-    const OVERSIZED: &str = "private-oversized-telemetry.go";
+    const LARGE: &str = "private-large-telemetry.go";
     const REQUEST: &str = "private-completion-id";
     const CANARY: &str = "private_stdio_source";
     let nonce = SystemTime::now()
@@ -113,14 +113,14 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     )
     .unwrap();
     let content = format!(
-        "package sample\n// Candidate is documented.\nvar Candidate = 1\nfunc use() {{ _ = Candidate }}\n// {CANARY}\n"
+        "package sample\n// Candidate is documented.\nvar Candidate = 1\nfunc use() {{ _ = Candidate }}\nvar _ = CoreTelemetryCandidate\n// {CANARY}\n"
     );
     let path = project.0.join(NAME);
     fs::write(&path, &content).unwrap();
     fs::write(
-        project.0.join(OVERSIZED),
+        project.0.join(LARGE),
         format!(
-            "package sample\nfunc OversizedTelemetryCandidate() {{/*{}*/}}\n",
+            "package sample\nfunc CoreTelemetryCandidate() {{/*{}*/}}\n",
             " ".repeat(4 * 1024 * 1024)
         ),
     )
@@ -162,9 +162,17 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     let symbols = client.request(
         5,
         "workspace/symbol",
-        json!({"query": "OversizedTelemetryCandidate"}),
+        json!({"query": "CoreTelemetryCandidate"}),
     );
-    assert_eq!(symbols[0]["name"], "OversizedTelemetryCandidate");
+    assert_eq!(symbols[0]["name"], "CoreTelemetryCandidate");
+    for id in [6, 7] {
+        let definition = client.request(
+            id,
+            "textDocument/definition",
+            json!({"textDocument": {"uri": uri}, "position": {"line": 4, "character": 12}}),
+        );
+        assert!(!definition.is_null());
+    }
     let completion = client.request(
         REQUEST.to_owned(),
         "textDocument/completion",
@@ -201,7 +209,7 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     let raw = fs::read_to_string(log).unwrap();
     for secret in [
         NAME,
-        OVERSIZED,
+        LARGE,
         REQUEST,
         CANARY,
         project.0.file_name().unwrap().to_str().unwrap(),
@@ -330,31 +338,19 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
         assert!(durations.iter().all(|duration| *duration >= 20.0));
         assert!(durations.windows(2).all(|pair| pair[0] >= pair[1]));
     }
-    let rejection = shutdown["session_rejections"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|sample| {
-            sample["source_capacity"]
-                .as_u64()
-                .is_some_and(|n| n > 4 << 20)
-        })
-        .expect("large declarations were rejected");
-    let object = rejection["object"].as_str().unwrap();
-    assert_eq!(object.len(), 18);
+    let large_counter = |counter: &str| -> u64 {
+        summaries
+            .iter()
+            .map(|summary| {
+                summary["counts"]["lru"]["large_declarations"][counter]
+                    .as_u64()
+                    .unwrap_or(0)
+            })
+            .sum()
+    };
     assert!(
-        object
-            .strip_prefix("h:")
-            .unwrap()
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
+        large_counter("core_hit") > 0,
+        "large declaration core did not hit"
     );
-    assert!(
-        rejection["weight_bytes"].as_u64().unwrap() > rejection["limit_bytes"].as_u64().unwrap()
-    );
-    assert_eq!(rejection["largest_component"], "source_capacity");
-    assert_eq!(
-        rejection["largest_component_bytes"],
-        rejection["source_capacity"]
-    );
+    assert_eq!(large_counter("oversized_reject"), 0);
 }
