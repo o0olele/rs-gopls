@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -7,9 +8,12 @@ use lsp_types::{FileChangeType, Position, Range, TextDocumentContentChangeEvent}
 use serde_json::json;
 
 use super::{LARGE_FILE_BYTES, PREFILTER_CHUNK_BYTES, ReferenceSearch};
+use crate::protocol::path_uri;
+use crate::semantic::diagnostics::{DiagnosticCode, DiagnosticStage};
 use crate::semantic::navigation_trace::{NavigationProbe, record};
 use crate::semantic::shared_disk::CacheEvent;
-use crate::semantic::{Engine, QueryProgress, SemanticTask};
+use crate::semantic::source::{LARGE_OPEN_BYTES, LineIndex};
+use crate::semantic::{DefinitionKind, Engine, QueryProgress, SemanticTask};
 use crate::test_support::TestProject;
 use crate::workspace::{Workspace, path_key};
 
@@ -154,6 +158,472 @@ fn assert_locations(actual: Vec<(PathBuf, Range)>, mut expected: Vec<(PathBuf, R
     actual.sort_by_cached_key(key);
     expected.sort_by_cached_key(key);
     assert_eq!(actual, expected);
+}
+
+const SCALAR_PEER: &str = concat!(
+    "package sample\n",
+    "func Peer(m *MyMsg) int { return m.GetField() + m.Field + int(rawDesc[0]) }\n",
+);
+const SCALAR_CONSUMER: &str = concat!(
+    "package consumer\n",
+    "import \"example.test/sample\"\n",
+    "func Use(m *sample.MyMsg) int { _ = \"😀\"; return m.GetField() + m.Field }\n",
+);
+
+fn scalar_fixture() -> String {
+    format!(
+        concat!(
+            "package sample\r\n",
+            "type byte = uint8\n",
+            "type MyMsg struct {{ Field int }}\r\n",
+            "func (m *MyMsg) GetField() int {{ return m.Field }}\n",
+            "const K = 27\n",
+            "const Sequence = iota\n",
+            "var _ = \"😀\"; var rawDesc = []byte{{0x01, 0x02, {}}}\r\n",
+            "var file_xxx_goTypes = []any{{(*MyMsg)(nil), {}}}\n",
+            "var flags = []bool{{true, {}}}\n",
+            "var countTable = []int{{K, Sequence}}\n",
+            "/* {} */\n",
+        ),
+        "0x03, ".repeat(24),
+        "nil, ".repeat(24),
+        "false, ".repeat(24),
+        " ".repeat(LARGE_FILE_BYTES),
+    )
+}
+
+fn scalar_engines(project: &TestProject, consumer: &Path) -> [Engine; 2] {
+    let listing = [
+        json!({"Dir": project.root, "ImportPath": "example.test/sample", "Name": "sample", "GoFiles": ["descriptor.pb.go", "peer.go"]}),
+        json!({"Dir": consumer.parent().unwrap(), "ImportPath": "example.test/sample/consumer", "Name": "consumer", "GoFiles": ["use.go"], "Imports": ["example.test/sample"]}),
+    ]
+    .map(|package| package.to_string())
+    .join("\n");
+    [false, true].map(|enabled| {
+        let mut engine =
+            Engine::with_large_file_memory_for_test(project.root.clone(), enabled, 512, 64);
+        let workspace =
+            Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, true);
+        assert!(engine.install_workspace(engine.workspace_load(), workspace));
+        engine
+    })
+}
+
+fn reference_records(
+    engine: &mut Engine,
+    anchor: &(PathBuf, Range),
+    include_declaration: bool,
+    texts: &[(&Path, &str)],
+) -> Vec<(lsp_types::Uri, Range, String)> {
+    let mut seen = HashSet::new();
+    references(engine, &anchor.0, anchor.1.start, include_declaration)
+        .into_iter()
+        .map(|(path, range)| {
+            let uri = path_uri(&path).unwrap();
+            assert!(
+                seen.insert((uri.clone(), range)),
+                "duplicate {path:?} {range:?}"
+            );
+            let (_, text) = texts
+                .iter()
+                .find(|(file, _)| path_key(file) == path_key(&path))
+                .unwrap();
+            let lines = LineIndex::new(text);
+            let start = lines.offset(text, range.start).unwrap();
+            let end = lines.offset(text, range.end).unwrap();
+            (uri, range, text[start..end].to_owned())
+        })
+        .collect()
+}
+
+fn assert_scalar_references(
+    engines: &mut [Engine; 2],
+    anchor: &(PathBuf, Range),
+    declaration: &(PathBuf, Range),
+    expected_uses: &[(PathBuf, Range)],
+    texts: &[(&Path, &str)],
+    spelling: &str,
+) {
+    for include_declaration in [false, true] {
+        let [off, on] = &mut *engines;
+        let baseline = reference_records(off, anchor, include_declaration, texts);
+        assert_eq!(
+            reference_records(on, anchor, include_declaration, texts),
+            baseline,
+            "references for {spelling} at {anchor:?} (include declaration = {include_declaration})"
+        );
+        assert!(baseline.iter().all(|(_, _, text)| text == spelling));
+        let (file, range) = declaration;
+        let uri = path_uri(file).unwrap();
+        assert_eq!(
+            baseline
+                .iter()
+                .any(|entry| entry.0 == uri && entry.1 == *range),
+            include_declaration,
+            "declaration for {spelling} at {anchor:?} in {baseline:?}"
+        );
+        for (file, range) in expected_uses {
+            let uri = path_uri(file).unwrap();
+            assert!(
+                baseline
+                    .iter()
+                    .any(|entry| entry.0 == uri && entry.1 == *range),
+                "missing {spelling} use at {file:?} {range:?} in {baseline:?}"
+            );
+        }
+    }
+}
+
+fn assert_scalar_bindings(engines: &mut [Engine; 2], texts: [(&Path, &str); 3]) {
+    let [
+        (generated, source),
+        (peer, peer_text),
+        (consumer, consumer_text),
+    ] = texts;
+    for (spelling, declaration_text, generated_text, peer_text_at, consumer_text_at) in [
+        (
+            "MyMsg",
+            "type MyMsg struct",
+            "(*MyMsg)(nil)",
+            "m *MyMsg",
+            "sample.MyMsg",
+        ),
+        (
+            "GetField",
+            ") GetField() int",
+            ") GetField() int",
+            "m.GetField()",
+            "m.GetField()",
+        ),
+        (
+            "Field",
+            "{ Field int",
+            "return m.Field",
+            "m.Field",
+            "m.Field",
+        ),
+    ] {
+        let declaration = occurrence(generated, source, declaration_text, spelling);
+        let generated_use = occurrence(generated, source, generated_text, spelling);
+        let peer_use = occurrence(peer, peer_text, peer_text_at, spelling);
+        let cross_use = occurrence(consumer, consumer_text, consumer_text_at, spelling);
+        let mut usages = vec![peer_use, cross_use.clone()];
+        if generated_use != declaration {
+            usages.push(generated_use.clone());
+        }
+        for anchor in [&generated_use, &cross_use] {
+            assert_scalar_references(engines, anchor, &declaration, &usages, &texts, spelling);
+        }
+    }
+    for (spelling, declaration_text, usage_path, usage_text, usage_at) in [
+        ("byte", "type byte =", generated, source, "[]byte{"),
+        ("rawDesc", "var rawDesc =", peer, peer_text, "rawDesc[0]"),
+        ("K", "const K =", generated, source, "[]int{K,"),
+    ] {
+        let declaration = occurrence(generated, source, declaration_text, spelling);
+        let usage = occurrence(usage_path, usage_text, usage_at, spelling);
+        assert_scalar_references(
+            engines,
+            &usage,
+            &declaration,
+            &[usage.clone()],
+            &texts,
+            spelling,
+        );
+    }
+    for (around, spelling) in [
+        ("(nil)", "nil"),
+        ("{true, false", "true"),
+        ("true, false", "false"),
+        ("= iota", "iota"),
+    ] {
+        let anchor = occurrence(generated, source, around, spelling);
+        for include_declaration in [false, true] {
+            let [off, on] = &mut *engines;
+            assert_eq!(
+                reference_records(off, &anchor, include_declaration, &texts),
+                reference_records(on, &anchor, include_declaration, &texts),
+            );
+        }
+    }
+}
+
+fn ready<T>(progress: QueryProgress<T>) -> T {
+    match progress {
+        QueryProgress::Ready(value) => value,
+        QueryProgress::Pending(_) => panic!("expected an installed workspace"),
+        QueryProgress::Searching(task) => match task {},
+    }
+}
+
+fn assert_scalar_editor_queries(engines: &mut [Engine; 2], anchor: &(PathBuf, Range), bound: bool) {
+    let (path, range) = anchor;
+    let [off, on] = engines;
+    let hover = ready(off.hover(path, range.start).unwrap());
+    assert_eq!(ready(on.hover(path, range.start).unwrap()), hover);
+    for kind in [DefinitionKind::Declaration, DefinitionKind::Type] {
+        let target = ready(off.definition(path, range.start, kind).unwrap());
+        assert_eq!(
+            ready(on.definition(path, range.start, kind).unwrap()),
+            target
+        );
+        if bound && kind == DefinitionKind::Declaration {
+            assert!(target.is_some());
+            assert!(hover.is_some());
+        }
+    }
+}
+
+fn assert_scalar_diagnostics(
+    engines: &mut [Engine; 2],
+    path: &Path,
+    version: i32,
+    syntax_error: bool,
+) {
+    for stage in [DiagnosticStage::Stage1, DiagnosticStage::Stage2] {
+        let [off, on] = &mut *engines;
+        let reports = [off, on].map(|engine| {
+            let key = engine.diagnostic_key(path).unwrap();
+            let report = engine
+                .capture_diagnostics(path, key)
+                .analyze_at_stage(stage, &AtomicBool::new(false))
+                .unwrap()
+                .unwrap();
+            assert_eq!(report.snapshot.version, Some(version));
+            assert_eq!(report.diagnostic_stage, stage);
+            assert_eq!(
+                report
+                    .items
+                    .iter()
+                    .any(|item| item.code == DiagnosticCode::SyntaxError),
+                syntax_error
+            );
+            if stage == DiagnosticStage::Stage2 {
+                let direct = engine.diagnostics_report(path).unwrap().0;
+                assert_eq!(direct.items, report.items);
+            }
+            report
+        });
+        let [off, on] = reports;
+        assert_eq!(on.items, off.items);
+        assert_eq!(on.context_completeness, off.context_completeness);
+    }
+}
+
+fn scalar_edit(range: Option<Range>, text: &str) -> TextDocumentContentChangeEvent {
+    TextDocumentContentChangeEvent {
+        range,
+        range_length: None,
+        text: text.to_owned(),
+    }
+}
+
+#[test]
+fn scalar_literal_references_navigation_and_diagnostics_match_after_overlay_edits() {
+    let project = TestProject::new();
+    let clean = scalar_fixture();
+    assert!(clean.len() >= LARGE_FILE_BYTES && clean.len() < LARGE_OPEN_BYTES);
+    let generated = project.write("descriptor.pb.go", &clean);
+    let peer = project.write("peer.go", SCALAR_PEER);
+    let consumer = project.write("consumer/use.go", SCALAR_CONSUMER);
+    let mut engines = scalar_engines(&project, &consumer);
+    let texts = |source| {
+        [
+            (&*generated, source),
+            (&*peer, SCALAR_PEER),
+            (&*consumer, SCALAR_CONSUMER),
+        ]
+    };
+    let count = |engine: &Engine| {
+        engine.state.documents[&path_key(&generated)]
+            .scalar_holes()
+            .len()
+    };
+
+    assert_scalar_bindings(&mut engines, texts(&clean));
+    for engine in &mut engines {
+        engine.open(generated.clone(), clean.clone(), 1).unwrap();
+        assert!(!engine.document_parse_pending(&generated));
+    }
+    assert_eq!(count(&engines[0]), 0);
+    assert_eq!(count(&engines[1]), 1);
+    assert_scalar_bindings(&mut engines, texts(&clean));
+    let number = occurrence(&generated, &clean, "0x02,", "0x02");
+    assert_scalar_editor_queries(&mut engines, &number, false);
+    assert_scalar_diagnostics(&mut engines, &generated, 1, false);
+
+    let with_k = clean.replacen("0x02,", "K, 0x02,", 1);
+    for engine in &mut engines {
+        engine
+            .edit(
+                &generated,
+                &[scalar_edit(
+                    Some(Range::new(number.1.start, number.1.start)),
+                    "K, ",
+                )],
+                2,
+            )
+            .unwrap();
+        assert_eq!(count(engine), 0);
+    }
+    let inside_k = occurrence(&generated, &with_k, "K, 0x02", "K");
+    let declaration = occurrence(&generated, &with_k, "const K =", "K");
+    let other_k = occurrence(&generated, &with_k, "[]int{K,", "K");
+    assert_scalar_references(
+        &mut engines,
+        &inside_k,
+        &declaration,
+        &[inside_k.clone(), other_k],
+        &texts(&with_k),
+        "K",
+    );
+    assert_scalar_editor_queries(&mut engines, &inside_k, true);
+    assert_scalar_diagnostics(&mut engines, &generated, 2, false);
+
+    let broken = with_k.replacen("K, 0x02", "K 0x02", 1);
+    let comma = occurrence(&generated, &with_k, "K, 0x02", ",");
+    for engine in &mut engines {
+        engine
+            .edit(&generated, &[scalar_edit(Some(comma.1), "")], 3)
+            .unwrap();
+        assert_eq!(count(engine), 0);
+    }
+    let broken_k = occurrence(&generated, &broken, "K 0x02", "K");
+    for include_declaration in [false, true] {
+        let [off, on] = &mut engines;
+        assert_eq!(
+            reference_records(on, &broken_k, include_declaration, &texts(&broken)),
+            reference_records(off, &broken_k, include_declaration, &texts(&broken))
+        );
+    }
+    assert_scalar_editor_queries(&mut engines, &broken_k, false);
+    assert_scalar_diagnostics(&mut engines, &generated, 3, true);
+
+    let remove_k = occurrence(&generated, &with_k, "K, 0x02", "K, ");
+    for engine in &mut engines {
+        engine
+            .edit(
+                &generated,
+                &[
+                    scalar_edit(Some(Range::new(comma.1.start, comma.1.start)), ","),
+                    scalar_edit(Some(remove_k.1), ""),
+                ],
+                4,
+            )
+            .unwrap();
+    }
+    assert_eq!(count(&engines[0]), 0);
+    assert_eq!(count(&engines[1]), 1);
+    assert_scalar_bindings(&mut engines, texts(&clean));
+    assert_scalar_editor_queries(&mut engines, &number, false);
+    assert_scalar_diagnostics(&mut engines, &generated, 4, false);
+
+    let number_comma = occurrence(&generated, &clean, "0x01, 0x02", ",");
+    for engine in &mut engines {
+        engine
+            .edit(&generated, &[scalar_edit(Some(number_comma.1), "")], 5)
+            .unwrap();
+        assert_eq!(count(engine), 0);
+    }
+    assert_scalar_diagnostics(&mut engines, &generated, 5, true);
+
+    for engine in &mut engines {
+        engine
+            .edit(
+                &generated,
+                &[scalar_edit(
+                    None,
+                    "package sample\nvar rawDesc = []byte{0}\n",
+                )],
+                6,
+            )
+            .unwrap();
+        assert_eq!(count(engine), 0);
+        engine.close(&generated);
+    }
+    assert_scalar_bindings(&mut engines, texts(&clean));
+    for engine in &mut engines {
+        engine.open(generated.clone(), clean.clone(), 7).unwrap();
+    }
+    assert_eq!(count(&engines[0]), 0);
+    assert_eq!(count(&engines[1]), 1);
+}
+
+#[test]
+fn scalar_literal_pending_open_discards_stale_parse_and_recrops_a_repaired_revision() {
+    let project = TestProject::new();
+    let text = format!(
+        "package sample\r\nconst K = 1\nvar rawDesc = []byte{{0x01, 0x02, {}}}\r\n/* {} */\n",
+        " ".repeat(262_144),
+        " ".repeat(262_144),
+    );
+    let path = project.root.join("pending.pb.go");
+    let number = occurrence(&path, &text, "0x02,", "0x02");
+    let with_k = text.replacen("0x02,", "K, 0x02,", 1);
+    let remove_k = occurrence(&path, &with_k, "K, 0x02", "K, ");
+    for enabled in [false, true] {
+        let mut engine = Engine::with_large_file_memory_for_test(
+            project.root.clone(),
+            enabled,
+            524_288,
+            262_144,
+        );
+        engine.open(path.clone(), text.clone(), 1).unwrap();
+        assert!(engine.document_parse_pending(&path));
+        let queued = engine
+            .open_parse_wake()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let (open_generation, _) = engine.open_document_identity(&path).unwrap();
+        engine
+            .edit(
+                &path,
+                &[scalar_edit(
+                    Some(Range::new(number.1.start, number.1.start)),
+                    "K, ",
+                )],
+                2,
+            )
+            .unwrap();
+        assert_eq!(engine.complete_open_parse(queued).unwrap(), None);
+        let current = engine
+            .open_parse_wake()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            engine.complete_open_parse(current).unwrap(),
+            Some(path.clone())
+        );
+        let opened = &engine.state.documents[&path_key(&path)];
+        assert_eq!(opened.document_version, Some(2));
+        assert_eq!(opened.text.as_str(), with_k);
+        assert!(opened.scalar_holes().is_empty());
+        engine
+            .edit(&path, &[scalar_edit(Some(remove_k.1), "")], 3)
+            .unwrap();
+        let repaired = &engine.state.documents[&path_key(&path)];
+        assert_eq!(
+            engine.open_document_identity(&path),
+            Some((open_generation, 3))
+        );
+        assert_eq!(repaired.text.as_str(), text);
+        assert_eq!(repaired.scalar_holes().len(), usize::from(enabled));
+
+        engine.close(&path);
+        engine.open(path.clone(), text.clone(), 4).unwrap();
+        let reopened = engine
+            .open_parse_wake()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            engine.complete_open_parse(reopened).unwrap(),
+            Some(path.clone())
+        );
+        let reopened = &engine.state.documents[&path_key(&path)];
+        assert_eq!(reopened.document_version, Some(4));
+        assert_eq!(reopened.text.as_str(), text);
+        assert_eq!(reopened.scalar_holes().len(), usize::from(enabled));
+    }
 }
 
 #[test]

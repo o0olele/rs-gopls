@@ -9,11 +9,12 @@ use lsp_types::{
     CodeActionProviderCapability, CompletionItem, CompletionOptions,
     CompletionOptionsCompletionItem, CompletionParams, DiagnosticOptions,
     DiagnosticServerCapabilities, DocumentDiagnosticParams, DocumentFormattingParams,
-    DocumentSymbolParams, FoldingRangeParams, FoldingRangeProviderCapability,
-    HoverProviderCapability, InitializeParams, InlayHintParams, OneOf, Position, ReferenceParams,
-    RenameOptions, RenameParams, SemanticTokensFullOptions, SemanticTokensOptions,
-    SemanticTokensParams, ServerCapabilities, SignatureHelpOptions, TextDocumentPositionParams,
-    TypeHierarchySubtypesParams, TypeHierarchySupertypesParams, Uri, WorkspaceSymbolParams,
+    DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams,
+    FoldingRangeProviderCapability, HoverProviderCapability, InitializeParams, InlayHintParams,
+    OneOf, Position, ReferenceParams, RenameOptions, RenameParams, SemanticTokensFullOptions,
+    SemanticTokensOptions, SemanticTokensParams, ServerCapabilities, SignatureHelpOptions,
+    TextDocumentPositionParams, TypeHierarchySubtypesParams, TypeHierarchySupertypesParams, Uri,
+    WorkspaceSymbolParams,
     request::{
         CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
         CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
@@ -28,8 +29,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::protocol::{
-    RequestResult, file_path, internal_error, invalid_params, send_response, serialize_location,
-    serialize_locations, serialize_query,
+    RequestResult, file_path, internal_error, invalid_params, send_response, send_typed_response,
+    serialize_location, serialize_locations, serialize_query,
 };
 use crate::scheduler::{DeferredQuery, DiagnosticConsumer, RequestProgress, Scheduler, SearchTask};
 use crate::semantic::actions::supports_code_actions;
@@ -41,6 +42,7 @@ use crate::semantic::{
     DefinitionKind, EditorFoldingOptions, Engine, QueryProgress, QueryReadMemo, SemanticTask,
     semantic_tokens_legend,
 };
+use crate::transport::TypedResponses;
 use crate::{rpc_telemetry, telemetry};
 
 type Handler = fn(&mut RequestContext<'_>, RequestId, Value) -> Result<()>;
@@ -269,6 +271,7 @@ pub(super) fn capabilities(standard: ServerCapabilities, client: ClientFeatures)
 
 pub(super) fn handle(
     connection: &Connection,
+    typed_responses: Option<&TypedResponses>,
     engine: &mut Engine,
     scheduler: &mut Scheduler,
     client: ClientFeatures,
@@ -304,6 +307,7 @@ pub(super) fn handle(
     let Request { id, method, params } = request;
     let mut context = RequestContext {
         connection,
+        typed_responses,
         engine,
         scheduler,
         hierarchical_document_symbols: client.hierarchical_document_symbols,
@@ -393,6 +397,7 @@ pub(super) fn telemetry_method(method: &str) -> Option<&'static str> {
 
 struct RequestContext<'a> {
     connection: &'a Connection,
+    typed_responses: Option<&'a TypedResponses>,
     engine: &'a mut Engine,
     scheduler: &'a mut Scheduler,
     hierarchical_document_symbols: bool,
@@ -403,6 +408,25 @@ struct RequestContext<'a> {
 impl RequestContext<'_> {
     fn respond(&self, id: RequestId, result: RequestResult) -> Result<()> {
         send_response(self.connection, id, result)
+    }
+
+    fn respond_document<T: Serialize>(
+        &self,
+        id: RequestId,
+        result: std::result::Result<(T, bool), (ErrorCode, String)>,
+        result_count: impl FnOnce(&T) -> usize,
+    ) -> Result<()> {
+        match result {
+            Ok((result, true)) => send_typed_response(
+                self.connection,
+                self.typed_responses,
+                id,
+                result,
+                result_count,
+            ),
+            Ok((result, false)) => self.respond(id, serialize_query(result)),
+            Err(error) => self.respond(id, Err(error)),
+        }
     }
 
     fn document_query<P: 'static>(
@@ -812,12 +836,14 @@ fn document_symbols(context: &mut RequestContext<'_>, id: RequestId, params: Val
     let result = match document {
         Ok((path, uri)) => context
             .engine
-            .document_symbols(&path, &uri, context.hierarchical_document_symbols)
-            .map_err(internal_error)
-            .and_then(serialize_query),
+            .document_symbols_for_response(&path, &uri, context.hierarchical_document_symbols)
+            .map_err(internal_error),
         Err(error) => Err(invalid_params(error)),
     };
-    context.respond(id, result)
+    context.respond_document(id, result, |symbols| match symbols {
+        DocumentSymbolResponse::Flat(symbols) => symbols.len(),
+        DocumentSymbolResponse::Nested(symbols) => symbols.len(),
+    })
 }
 
 fn semantic_tokens_full(
@@ -825,13 +851,17 @@ fn semantic_tokens_full(
     id: RequestId,
     params: Value,
 ) -> Result<()> {
-    let params = (|| {
-        let params: SemanticTokensParams = serde_json::from_value(params)?;
-        Ok((file_path(&params.text_document.uri)?, ()))
-    })();
-    context.immediate_document_query(id, params, |engine, path, ()| {
-        engine.semantic_tokens_full(path)
-    })
+    let document = document_params(params, |params: &SemanticTokensParams| {
+        &params.text_document.uri
+    });
+    let result = document.map_err(invalid_params).and_then(|(path, _)| {
+        context
+            .engine
+            .semantic_tokens_for_response(&path)
+            .map_err(internal_error)
+    });
+    // Semantic tokens are a single result object in both response paths.
+    context.respond_document(id, result, |_| 1)
 }
 
 fn document_highlight(
@@ -863,12 +893,16 @@ fn inlay_hints(context: &mut RequestContext<'_>, id: RequestId, params: Value) -
 }
 
 fn folding_ranges(context: &mut RequestContext<'_>, id: RequestId, params: Value) -> Result<()> {
-    let options = context.folding_options;
-    let params = (|| {
-        let params: FoldingRangeParams = serde_json::from_value(params)?;
-        Ok((file_path(&params.text_document.uri)?, options))
-    })();
-    context.immediate_document_query(id, params, Engine::folding_ranges)
+    let document = document_params(params, |params: &FoldingRangeParams| {
+        &params.text_document.uri
+    });
+    let result = document.map_err(invalid_params).and_then(|(path, _)| {
+        context
+            .engine
+            .folding_ranges_for_response(&path, context.folding_options)
+            .map_err(internal_error)
+    });
+    context.respond_document(id, result, Vec::len)
 }
 
 fn workspace_symbols(context: &mut RequestContext<'_>, id: RequestId, params: Value) -> Result<()> {

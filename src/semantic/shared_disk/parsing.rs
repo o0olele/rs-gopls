@@ -63,12 +63,8 @@ impl SharedDiskCache {
                 let ticket = text.read_ticket.as_ref().filter(|ticket| {
                     !stub_checked || self.has_pending_or_ready_file_stub(&ticket.key)
                 });
-                let produce = self.declaration_job(
-                    path.to_owned(),
-                    key.clone(),
-                    ticket.cloned(),
-                    trace,
-                );
+                let produce =
+                    self.declaration_job(path.to_owned(), key.clone(), ticket.cloned(), trace);
                 Self::dispatch_parse(parser, slot, trace, produce)
             })?;
         let mut prepared =
@@ -342,6 +338,7 @@ impl SharedDiskCache {
                         key.disk_text().clone(),
                         &bodies,
                         &SHARED_LOAD,
+                        self.large_file_memory(),
                     )
                 })
             })
@@ -447,7 +444,8 @@ impl SharedDiskCache {
         let result = trace::measure(trace, FlightPhase::Parse, Some(parse_mode), || {
             Source::parse_cancellable(parser, path, key.disk_text().clone(), &SHARED_LOAD)
         })
-        .and_then(|source| {
+        .and_then(|mut source| {
+            source.set_large_file_memory(self.large_file_memory());
             trace::measure(trace, FlightPhase::Index, None, || {
                 IndexedSourceRevision::from_disk_source(source, &SHARED_LOAD)
             })

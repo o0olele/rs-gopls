@@ -344,6 +344,7 @@ impl SharedDiskCache {
                             key.disk_text().clone(),
                             &bodies,
                             &SHARED_LOAD,
+                            self.large_file_memory(),
                         )?
                         && has_reliable_package_scope(source.tree.root_node(), Some(&SHARED_LOAD))?
                     {

@@ -10,18 +10,23 @@ use crate::semantic::diagnostics::{has_reliable_declarations, has_reliable_packa
 use crate::semantic::index::{DeclarationSummary, FileIndex, IndexedSource};
 use crate::semantic::resolver::untyped_default;
 use crate::semantic::source::{DiagnosticImport, EditorNames, Import, check_cancelled};
-use crate::symbols::{DiagnosticOutline, collect_diagnostic_outline};
+use crate::symbols::{
+    DiagnosticOutline, WorkspaceSymbolProjection, collect_diagnostic_outline,
+    collect_workspace_symbol_projection,
+};
 
 /// File declarations for the exact disk content or overlay syntax revision.
 /// Offsets refer to that input, including when function interiors were elided.
 pub(in crate::semantic) struct SharedDeclarations {
     pub(in crate::semantic) index: Arc<FileIndex>,
     pub(in crate::semantic) summary: Option<Arc<DeclarationSummary>>,
+    pub(in crate::semantic) scalar_elided: bool,
     pub(in crate::semantic) reliable_declarations: bool,
     pub(in crate::semantic) reliable_package_scope: bool,
     pub(in crate::semantic) editor_names: Arc<EditorNames>,
     pub(in crate::semantic) diagnostic_imports: Arc<[DiagnosticImport]>,
     pub(in crate::semantic) outline: DiagnosticOutline,
+    pub(in crate::semantic) workspace_symbols: Option<Arc<WorkspaceSymbolProjection>>,
     pub(super) source_digest: OnceLock<[u8; 32]>,
     pub(super) initializers: Vec<InitStub>,
     pub(super) cache_weight: usize,
@@ -39,6 +44,17 @@ impl SharedDeclarations {
         source: &IndexedSource,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
+        let scalar_elided = !source.scalar_holes().is_empty();
+        // The declaration flight already has the same elided tree that a cold
+        // workspace symbol search would parse again for shared presentation.
+        let workspace_symbols = (scalar_elided && source.document_version.is_none())
+            .then(|| {
+                collect_workspace_symbol_projection(&source.tree, &source.text, cancelled, |at| {
+                    source.lines.position(&source.text, at)
+                })
+                .map(Arc::new)
+            })
+            .transpose()?;
         let index = source.declaration_index(cancelled)?;
         let root = source.tree.root_node();
         let reliable_declarations = has_reliable_declarations(root, Some(cancelled))?;
@@ -52,11 +68,13 @@ impl SharedDeclarations {
         let mut declarations = Self {
             index,
             summary,
+            scalar_elided,
             reliable_declarations,
             reliable_package_scope,
             editor_names: source.editor_names.clone(),
             diagnostic_imports: source.diagnostic_imports.clone(),
             outline,
+            workspace_symbols,
             source_digest: OnceLock::new(),
             initializers,
             cache_weight: 0,
@@ -110,6 +128,9 @@ impl SharedDeclarations {
             })
             + self.editor_names.cache_weight()
             + diagnostic_import_weight(&self.diagnostic_imports)
+            + self.workspace_symbols.as_ref().map_or(0, |projection| {
+                ARC_HEADER + size_of::<WorkspaceSymbolProjection>() + projection.heap_weight()
+            })
             + self.initializers.capacity() * size_of::<InitStub>();
         DeclarationWeights {
             index,
@@ -234,6 +255,7 @@ mod tests {
             Arc::new(text.to_owned()),
             &bodies,
             &cancelled,
+            Default::default(),
         )
         .unwrap()
         .unwrap();

@@ -10,10 +10,10 @@ use anyhow::{Result, ensure};
 use lsp_types::{SymbolInformation, Uri};
 
 use super::document_symbols::symbol_information;
-use super::index::IndexedSource;
+use super::index::{IndexedSource, NavigationText};
 use super::open_overlay::PendingOpen;
 use super::query::{QueryProgress, SemanticTask};
-use super::shared_disk::{QueryReadMemo, SharedLoadPending};
+use super::shared_disk::{PreparedDeclarations, QueryReadMemo, SharedLoadPending};
 use super::snapshot::EngineSnapshot;
 use super::{Engine, EngineState};
 use crate::protocol::path_uri;
@@ -576,6 +576,22 @@ impl CachedFile {
             ));
         }
 
+        let project = |prepared: &PreparedDeclarations,
+                       text: &NavigationText|
+         -> Result<Arc<WorkspaceSymbolProjection>> {
+            if let Some(symbols) = &prepared.declarations.workspace_symbols
+                && prepared
+                    .text
+                    .as_ref()
+                    .is_some_and(|source| Arc::ptr_eq(&source.text, &text.text))
+            {
+                return Ok(symbols.clone());
+            }
+            Ok(cache
+                .presentation_foreground(&self.path, text, memo)?
+                .workspace_symbols
+                .clone())
+        };
         let load = || {
             if !self.verify_disk {
                 let prepared = cache.load_declarations_batch_item(&self.path, memo, None)?;
@@ -589,24 +605,23 @@ impl CachedFile {
                 {
                     let text = prepared
                         .text
+                        .clone()
                         .map_or_else(|| cache.read_foreground(&self.path, memo, None), Ok)?;
                     if text
                         .read_ticket
                         .as_ref()
                         .is_some_and(|read| read.source_revision() == ticket.source_revision())
                     {
-                        return cache.presentation_foreground(&self.path, &text, memo);
+                        return project(&prepared, &text);
                     }
                 }
             }
             let text = cache.read_foreground_verified(&self.path, memo, None)?;
-            cache.load_declarations_batch_item(&self.path, memo, None)?;
-            cache.presentation_foreground(&self.path, &text, memo)
+            let prepared = cache.load_declarations_batch_item(&self.path, memo, None)?;
+            project(&prepared, &text)
         };
         match load() {
-            Ok(display) => Ok(LoadedProjection::Disk(Some(
-                display.workspace_symbols.clone(),
-            ))),
+            Ok(projection) => Ok(LoadedProjection::Disk(Some(projection))),
             Err(error)
                 if error.downcast_ref::<io::Error>().is_some_and(|error| {
                     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData)

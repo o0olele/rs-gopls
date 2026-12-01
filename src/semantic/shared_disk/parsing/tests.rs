@@ -5,6 +5,156 @@ use crate::test_support::TestProject;
 const LIMIT: Duration = Duration::from_secs(5);
 
 #[test]
+fn scalar_projection_keeps_original_summary_digest_and_full_ast_separate() {
+    use sha2::{Digest, Sha256};
+
+    let project = TestProject::new();
+    let interior = "\r\n\t0x2A, 0x00,\r\n";
+    let text = format!(
+        "package p\r\nvar (\r\n Payload = []byte{{{interior}}}\r\n)\r\n\
+         func F() {{ _ = []byte{{{interior}}} }}\r\n"
+    );
+    let path = project.write("data.go", &text);
+    let enabled = LargeFileMemoryOpt::with_thresholds(1, 8);
+    let make_cache = |config| {
+        let mut cache = SharedDiskCache::with_large_file_memory(config);
+        cache.file_store = persistent::PersistentStore::open(project.root.join("stubs"));
+        assert!(cache.file_store.is_some());
+        cache.set_stub_toolchain(Some([17; 32]));
+        cache
+    };
+    let cache = make_cache(enabled);
+    let mut parser = parser();
+    let projection = cache
+        .load_declarations(&mut parser, &path, None, None, None)
+        .unwrap();
+    assert!(projection.declarations.scalar_elided);
+    assert!(projection.declarations.reliable_package_scope);
+    let digest: [u8; 32] = Sha256::digest(interior.as_bytes()).into();
+    let summary = projection.declarations.summary.as_ref().unwrap();
+    assert_eq!(
+        summary
+            .records()
+            .windows(digest.len())
+            .filter(|bytes| *bytes == digest)
+            .count(),
+        1,
+        "only the package initializer is represented in the summary",
+    );
+    assert!(
+        cache
+            .cached_parse(&path, projection.text.as_ref().unwrap())
+            .is_none()
+    );
+
+    // A second engine can persist the full summary while the first engine
+    // still has its independent scalar projection for exactly these bytes.
+    let writer = make_cache(LargeFileMemoryOpt::default());
+    let unelided = writer
+        .load_declarations(&mut parser, &path, None, None, None)
+        .unwrap();
+    assert!(!unelided.declarations.scalar_elided);
+    writer.enqueue_prepared_stub(&unelided, true);
+    assert!(writer.file_store.as_ref().unwrap().flush(LIMIT));
+    let hydrated = make_cache(enabled)
+        .load_file_stub(&path, None)
+        .unwrap()
+        .unwrap();
+    assert!(!hydrated.declarations.scalar_elided);
+    assert_eq!(hydrated.declarations.summary, unelided.declarations.summary);
+
+    let full = cache
+        .load(&mut parser, &path, None, None)
+        .unwrap()
+        .into_indexed();
+    assert!(full.scalar_holes().is_empty());
+    assert!(full.tree.root_node().to_sexp().contains("int_literal"));
+    assert_ne!(full.declaration_summary().unwrap(), summary);
+    assert!(
+        cache
+            .cached_declarations(projection.text.as_ref().unwrap())
+            .unwrap()
+            .scalar_elided
+    );
+    assert!(cache.file_store.as_ref().unwrap().flush(LIMIT));
+    let restarted = make_cache(LargeFileMemoryOpt::default());
+    let hydrated = restarted.load_file_stub(&path, None).unwrap().unwrap();
+    assert_eq!(hydrated.declarations.summary, unelided.declarations.summary);
+
+    let shifted = format!("\r\n{text}");
+    let edited = text.replacen("0x2A", "0x2B", 1);
+    for (name, content, unchanged) in [
+        ("shifted.go", &shifted, true),
+        ("edited.go", &edited, false),
+    ] {
+        let other = project.write(name, content);
+        let other = cache
+            .load_declarations(&mut parser, &other, None, None, None)
+            .unwrap();
+        assert!(other.declarations.scalar_elided);
+        assert_eq!(
+            other.declarations.summary.as_ref().unwrap() == summary,
+            unchanged
+        );
+    }
+
+    project.write("data.go", &edited);
+    cache.invalidate(&path_key(&path));
+    let replacement = cache
+        .load_declarations(&mut parser, &path, None, None, None)
+        .unwrap();
+    assert!(replacement.declarations.scalar_elided);
+    assert_ne!(replacement.declarations.summary.as_ref().unwrap(), summary);
+    assert!(cache.file_store.as_ref().unwrap().flush(LIMIT));
+    assert!(
+        make_cache(LargeFileMemoryOpt::default())
+            .load_file_stub(&path, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn scalar_projection_never_offers_a_saved_overlay_stub() {
+    let project = TestProject::new();
+    let text = "package p\nvar Data = []byte{0x00, 0xff,}\n";
+    let path = project.write("data.go", text);
+    let config = LargeFileMemoryOpt::with_thresholds(1, 1);
+    let mut cache = SharedDiskCache::with_large_file_memory(config);
+    cache.file_store = persistent::PersistentStore::open(project.root.join("stubs"));
+    cache.set_stub_toolchain(Some([11; 32]));
+    let mut parser = parser();
+    let source = Source::parse_open(&mut parser, path.clone(), text.into(), config).unwrap();
+    let source = IndexedSource::new(source, Some(1));
+    assert!(
+        source
+            .shared_declarations(&SHARED_LOAD)
+            .unwrap()
+            .scalar_elided
+    );
+    cache.enqueue_saved_stub(&path, &source);
+    assert!(cache.file_store.as_ref().unwrap().flush(LIMIT));
+    assert!(cache.load_file_stub(&path, None).unwrap().is_none());
+
+    let full = Source::parse(&mut parser, path.clone(), text.into(), None).unwrap();
+    let full = IndexedSource::new(full, Some(2));
+    assert!(
+        !full
+            .shared_declarations(&SHARED_LOAD)
+            .unwrap()
+            .scalar_elided
+    );
+    for _ in 0..3 {
+        cache.enqueue_saved_stub(&path, &full);
+        assert!(cache.file_store.as_ref().unwrap().flush(LIMIT));
+        if cache.load_file_stub(&path, None).unwrap().is_some() {
+            return;
+        }
+    }
+    panic!("an unelided overlay should publish a v3 file Stub");
+}
+
+#[test]
 fn full_first_supplies_concurrent_declarations() {
     let project = TestProject::new();
     let path = project.write("p.go", "package p\nfunc F() { println(1) }\n");

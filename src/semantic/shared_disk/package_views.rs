@@ -520,6 +520,7 @@ mod tests {
                                 key,
                                 PackageFileRevision {
                                     overlay,
+                                    scalar_elided: false,
                                     reliable_declarations: true,
                                     reliable_package_scope: true,
                                     content: DeclarationIdentity::Source([1; 32]),

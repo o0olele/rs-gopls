@@ -130,6 +130,9 @@ impl SharedDiskCache {
         index: &Arc<PackageDeclIndex>,
         files: &Arc<[PackageViewFile]>,
     ) {
+        if !index.persistent_eligible {
+            return;
+        }
         let Some(store) = store() else {
             return;
         };

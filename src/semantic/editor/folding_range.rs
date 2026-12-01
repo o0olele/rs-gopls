@@ -4,6 +4,7 @@ use lsp_types::{FoldingRange, FoldingRangeKind, Position};
 use tree_sitter::Node;
 
 use super::{EditorFoldingOptions, named_children};
+use crate::semantic::large_file::LiteralHole;
 use crate::semantic::snapshot::DocumentSnapshot;
 
 struct Fold<T> {
@@ -53,21 +54,34 @@ impl Fold<usize> {
 pub(in crate::semantic) fn folding_ranges(
     document: &DocumentSnapshot<'_>,
     options: EditorFoldingOptions,
+    optimized: bool,
 ) -> Vec<FoldingRange> {
     let root = document.root_node();
     let text = document.text();
     let mut folds = Vec::new();
     let mut region_groups = Vec::new();
     folds.extend(imports(root, text));
-    let mut nodes = vec![root];
-    while let Some(node) = nodes.pop() {
-        folds.extend(structure(node, document));
+    let holes = if optimized {
+        document.indexed().scalar_holes()
+    } else {
+        &[]
+    };
+    let mut visit = |node| {
+        folds.extend(structure(node, document, holes));
         let markers = comment_folds(node, text, &mut folds);
         if !markers.is_empty() {
             region_groups.push(markers);
         }
-        let mut cursor = node.walk();
-        nodes.extend(node.named_children(&mut cursor));
+    };
+    if optimized {
+        walk_folding_nodes(root, visit);
+    } else {
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            visit(node);
+            let mut cursor = node.walk();
+            nodes.extend(node.named_children(&mut cursor));
+        }
     }
     region_folds(region_groups, &mut folds);
 
@@ -86,6 +100,54 @@ pub(in crate::semantic) fn folding_ranges(
             collapsed_text: None,
         })
         .collect()
+}
+
+fn walk_folding_nodes<'tree>(root: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_named() && !scalar_element(node) {
+            visit(node);
+            if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
+}
+
+fn scalar_element(node: Node<'_>) -> bool {
+    if node.kind() != "literal_element" || node.named_child_count() != 1 || node.has_error() {
+        return false;
+    }
+    let Some(mut value) = node.named_child(0) else {
+        return false;
+    };
+    if value.kind() == "unary_expression" && value.named_child_count() == 1 {
+        let Some(operand) = value.child_by_field_name("operand") else {
+            return false;
+        };
+        value = operand;
+    }
+    match value.kind() {
+        "int_literal" | "float_literal" | "imaginary_literal" | "rune_literal" => true,
+        "raw_string_literal" | "interpreted_string_literal" if !crosses_lines(value) => {
+            let mut cursor = value.walk();
+            value.named_children(&mut cursor).all(|child| {
+                matches!(
+                    child.kind(),
+                    "raw_string_literal_content"
+                        | "interpreted_string_literal_content"
+                        | "escape_sequence"
+                )
+            })
+        }
+        _ => false,
+    }
 }
 
 fn imports(root: Node<'_>, text: &str) -> Option<Fold<usize>> {
@@ -111,7 +173,11 @@ fn imports(root: Node<'_>, text: &str) -> Option<Fold<usize>> {
         .then(|| Fold::new(start, end).with_kind(FoldingRangeKind::Imports))
 }
 
-fn structure(node: Node<'_>, document: &DocumentSnapshot<'_>) -> Option<Fold<usize>> {
+fn structure(
+    node: Node<'_>,
+    document: &DocumentSnapshot<'_>,
+    holes: &[LiteralHole],
+) -> Option<Fold<usize>> {
     let text = document.text();
     match node.kind() {
         "block" if crosses_lines(node) => delimited(node, "{", "}"),
@@ -135,11 +201,7 @@ fn structure(node: Node<'_>, document: &DocumentSnapshot<'_>) -> Option<Fold<usi
                 .nth(1)?;
             delimited(node, "(", ")")
         }
-        "literal_value"
-            if crosses_lines(node)
-                && (child(node, "literal_element").is_some()
-                    || child(node, "keyed_element").is_some()) =>
-        {
+        "literal_value" if crosses_lines(node) && has_literal_elements(node, holes) => {
             delimited(node, "{", "}")
         }
         "raw_string_literal" if crosses_lines(node) => delimited(node, "`", "`"),
@@ -151,6 +213,18 @@ fn structure(node: Node<'_>, document: &DocumentSnapshot<'_>) -> Option<Fold<usi
         }
         _ => None,
     }
+}
+
+fn has_literal_elements(node: Node<'_>, holes: &[LiteralHole]) -> bool {
+    // A validated hole covers the original interior, excluding both braces.
+    if let Ok(index) = holes.binary_search_by_key(&(node.start_byte() + 1), |hole| hole.range.start)
+    {
+        let hole = &holes[index];
+        if hole.nonempty && hole.range.end + 1 == node.end_byte() {
+            return true;
+        }
+    }
+    child(node, "literal_element").is_some() || child(node, "keyed_element").is_some()
 }
 
 fn case_fold(node: Node<'_>, document: &DocumentSnapshot<'_>) -> Option<Fold<usize>> {
@@ -374,4 +448,132 @@ fn nested_folds<T: Copy + Ord>(mut folds: Vec<Fold<T>>) -> Vec<Fold<T>> {
         accepted.push(Some(fold));
     }
     accepted.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::semantic::Engine;
+    use crate::semantic::large_file::FILE_BYTES;
+    use crate::test_support::TestProject;
+
+    #[test]
+    fn cursor_and_scalar_holes_preserve_folds_and_region_parents() {
+        let mut text = concat!(
+            "package p\n",
+            "func first() {\n",
+            " //#endregion selects the region provider\n",
+            "}\n",
+            "// <editor-fold>\nvar hidden = 0\n// </editor-fold>\n",
+            "var wide = []int{\n",
+            " // first line\n // second line\n",
+        )
+        .to_owned();
+        let row = "0x10,".repeat(420);
+        for _ in 0..250 {
+            text.push_str(&row);
+            text.push('\n');
+        }
+        text.push_str(concat!(
+            "}\n",
+            "//#region outer\n",
+            "var mixed = []any{\n",
+            " //#endregion cannot close the outer region\n",
+            " //#region inner\n",
+            " ^ /* observed\n comment */ 1,\n",
+            " \"quoted 😀\", `one line`, '\u{96ea}',\n",
+            " `first\n😀 last`,\n",
+            " /* standalone\n block */\n",
+            " //#endregion inner\n",
+            "}\n",
+            "//#endregion outer\n",
+            "var empty = []int{\n // comment only\n}\n",
+        ));
+        let text = text.replace('\n', "\r\n");
+        assert!(text.len() >= FILE_BYTES);
+
+        let project = TestProject::new();
+        let path = project.root.join("sample.go");
+        let mut off = Engine::new(project.root.clone());
+        let mut on = Engine::with_large_file_memory_for_test(
+            project.root.clone(),
+            true,
+            FILE_BYTES,
+            262_144,
+        );
+        off.open(path.clone(), text.clone(), 1).unwrap();
+        on.open(path.clone(), text, 1).unwrap();
+        for engine in [&mut off, &mut on] {
+            let ready = engine
+                .open_parse_wake()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(
+                engine.complete_open_parse(ready).unwrap().as_deref(),
+                Some(path.as_path())
+            );
+        }
+
+        let mut full = off.snapshot();
+        let full = full.document(&path).unwrap().unwrap();
+        let mut cropped = on.snapshot();
+        let cropped = cropped.document(&path).unwrap().unwrap();
+        assert!(full.indexed().scalar_holes().is_empty());
+        assert_eq!(cropped.indexed().scalar_holes().len(), 1);
+        assert!(!full.root_node().has_error());
+
+        for line_folding_only in [false, true] {
+            let options = EditorFoldingOptions { line_folding_only };
+            let expected = folding_ranges(&full, options, false);
+            assert_eq!(folding_ranges(&full, options, true), expected);
+            assert_eq!(folding_ranges(&cropped, options, true), expected);
+            assert!(
+                expected.iter().any(|fold| fold.start_line == 7
+                    && fold.end_line >= 259
+                    && fold.kind.is_none())
+            );
+            assert!(
+                expected.iter().any(
+                    |fold| fold.start_line == 8 && fold.kind == Some(FoldingRangeKind::Comment)
+                )
+            );
+            let regions: Vec<_> = expected
+                .iter()
+                .filter(|fold| fold.kind == Some(FoldingRangeKind::Region))
+                .map(|fold| fold.start_line)
+                .collect();
+            assert_eq!(regions, [261, 264]);
+        }
+    }
+
+    #[test]
+    fn scalar_skip_keeps_descendants_that_may_fold() {
+        let project = TestProject::new();
+        let path = project.root.join("sample.go");
+        let mut engine = Engine::new(project.root.clone());
+        engine
+            .open(
+                path.clone(),
+                concat!(
+                    "package p\nvar mixed = []any{\n",
+                    " 1, -2, `single line`, \"escaped\\t\",",
+                    " `multi\n line`, +/* block */3, [1]int{1},\n",
+                    "}\n",
+                )
+                .into(),
+                1,
+            )
+            .unwrap();
+        let mut snapshot = engine.snapshot();
+        let document = snapshot.document(&path).unwrap().unwrap();
+        let mut visited = Vec::new();
+        walk_folding_nodes(document.root_node(), |node| {
+            if node.kind() == "literal_element" {
+                visited.push(&document.text()[node.byte_range()]);
+            }
+        });
+        assert_eq!(visited, ["`multi\n line`", "+/* block */3", "[1]int{1}"]);
+    }
 }

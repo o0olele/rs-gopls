@@ -10,21 +10,31 @@ use super::{
     Editor, Parameter, SymbolId, descendants, named_children, terminal_type_name, unwrap_parens,
 };
 
-pub(super) fn hints(editor: &Editor<'_>, range: Range) -> Vec<InlayHint> {
+pub(super) fn hints<'tree>(
+    editor: &Editor<'tree>,
+    range: Range,
+    optimized: bool,
+) -> Vec<InlayHint> {
+    if optimized && range.start >= range.end {
+        return Vec::new();
+    }
     let mut hints = Hints {
         editor,
         range,
         items: Vec::new(),
     };
-    let mut constants = Constants::new(editor);
-    for node in descendants(editor.root()) {
-        match node.kind() {
-            "call_expression" => hints.call(node),
-            "literal_value" => hints.fields(node),
-            "return_statement" => hints.results(node),
-            "const_declaration" => constants.collect(node),
-            _ => {}
-        }
+    let mut constants = Constants::new(editor, optimized);
+    let visit = |node: Node<'tree>| match node.kind() {
+        "call_expression" => hints.call(node),
+        "literal_value" => hints.fields(node, optimized),
+        "return_statement" => hints.results(node),
+        "const_declaration" => constants.collect(node),
+        _ => {}
+    };
+    if optimized {
+        range_descendants(editor.root(), range).for_each(visit);
+    } else {
+        descendants(editor.root()).for_each(visit);
     }
     let mut definitions: Vec<_> = constants.definitions.values().copied().collect();
     definitions.sort_unstable_by_key(|definition| definition.name.start_byte());
@@ -45,6 +55,38 @@ pub(super) fn hints(editor: &Editor<'_>, range: Range) -> Vec<InlayHint> {
         .items
         .dedup_by(|left, right| left.position == right.position && label(left) == label(right));
     hints.items
+}
+
+fn visible_node(node: Node<'_>) -> bool {
+    node.is_named() && !node.is_extra() && !node.is_missing()
+}
+
+fn range_descendants(root: Node<'_>, range: Range) -> impl Iterator<Item = Node<'_>> {
+    let first_line = range.start.line as usize;
+    let end_line = u64::from(range.end.line) + u64::from(range.end.character != 0);
+    let intersects = move |node: Node<'_>| {
+        visible_node(node)
+            && (node.start_position().row as u64) < end_line
+            && node.end_position().row >= first_line
+    };
+    let mut cursor = root.walk();
+    let mut descend = intersects(root);
+    std::iter::from_fn(move || {
+        loop {
+            if !descend || !cursor.goto_first_child() {
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        return None;
+                    }
+                }
+            }
+            let node = cursor.node();
+            descend = intersects(node);
+            if descend {
+                return Some(node);
+            }
+        }
+    })
 }
 
 fn label(hint: &InlayHint) -> &str {
@@ -129,7 +171,29 @@ impl<'tree> Hints<'_, 'tree> {
         }
     }
 
-    fn fields(&mut self, literal: Node<'tree>) {
+    fn fields(&mut self, literal: Node<'tree>, optimized: bool) {
+        if optimized {
+            let Some(fields) = self.editor.literal_fields(literal) else {
+                return;
+            };
+            let mut cursor = literal.walk();
+            for (index, element) in literal
+                .named_children(&mut cursor)
+                .filter(|node| visible_node(*node))
+                .enumerate()
+            {
+                if index >= fields.len() || element.kind() != "literal_element" {
+                    return;
+                }
+            }
+            self.annotate_fields(
+                literal
+                    .named_children(&mut cursor)
+                    .filter(|node| visible_node(*node)),
+                fields,
+            );
+            return;
+        }
         let elements: Vec<_> = named_children(literal).collect();
         if elements.is_empty() || elements.iter().any(|node| node.kind() != "literal_element") {
             return;
@@ -140,7 +204,15 @@ impl<'tree> Hints<'_, 'tree> {
         if elements.len() > fields.len() {
             return;
         }
-        for (element, field) in elements.into_iter().zip(fields) {
+        self.annotate_fields(elements.into_iter(), fields);
+    }
+
+    fn annotate_fields(
+        &mut self,
+        elements: impl Iterator<Item = Node<'tree>>,
+        fields: Vec<Node<'tree>>,
+    ) {
+        for (element, field) in elements.zip(fields) {
             let position = self.editor.position(element.start_byte());
             if !self.contains(position) {
                 continue;
@@ -223,16 +295,18 @@ const MAX_CONCATENATED_BYTES: usize = 1 << 20;
 struct Constants<'editor, 'tree> {
     editor: &'editor Editor<'tree>,
     definitions: HashMap<usize, ConstDefinition<'tree>>,
+    loaded_declarations: Option<HashSet<usize>>,
     visiting: HashSet<usize>,
     values: HashMap<usize, Constant>,
     remaining: usize,
 }
 
 impl<'editor, 'tree> Constants<'editor, 'tree> {
-    fn new(editor: &'editor Editor<'tree>) -> Self {
+    fn new(editor: &'editor Editor<'tree>, load_dependencies: bool) -> Self {
         Self {
             editor,
             definitions: HashMap::new(),
+            loaded_declarations: load_dependencies.then(HashSet::new),
             visiting: HashSet::new(),
             values: HashMap::new(),
             remaining: 0,
@@ -240,10 +314,36 @@ impl<'editor, 'tree> Constants<'editor, 'tree> {
     }
 
     fn collect(&mut self, declaration: Node<'tree>) {
+        if let Some(loaded) = &mut self.loaded_declarations
+            && !loaded.insert(declaration.id())
+        {
+            return;
+        }
         for definition in const_definitions(declaration) {
             self.definitions
                 .insert(definition.name.start_byte(), definition);
         }
+    }
+
+    fn collect_dependency(&mut self, offset: usize) -> Option<()> {
+        let name = self.editor.node_for_bytes(offset, offset + 1)?;
+        let spec = self.editor.parent(name)?;
+        let declaration = self.editor.parent(spec)?;
+        if name.start_byte() != offset
+            || spec.kind() != "const_spec"
+            || declaration.kind() != "const_declaration"
+            || !self
+                .editor
+                .ancestors(declaration)
+                .take_while(|node| *node != self.editor.root())
+                .all(visible_node)
+        {
+            return None;
+        }
+        // Collect the group together so inherited expressions and iota use the
+        // same specification order as the regular whole-file scan.
+        self.collect(declaration);
+        Some(())
     }
 
     fn evaluate(&mut self, definition: ConstDefinition<'tree>) -> Option<String> {
@@ -262,6 +362,9 @@ impl<'editor, 'tree> Constants<'editor, 'tree> {
         }
         if let Some(value) = self.values.get(&offset) {
             return Some(value.clone());
+        }
+        if self.loaded_declarations.is_some() && !self.definitions.contains_key(&offset) {
+            self.collect_dependency(offset)?;
         }
         let definition = *self.definitions.get(&offset)?;
         if !self.visiting.insert(offset) {
@@ -725,4 +828,159 @@ fn decode_escape(text: &str, quote: u8) -> Option<(Escape, &str)> {
         Escape::Byte(u8::try_from(value).ok()?)
     };
     Some((escape, remaining))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use crate::semantic::{Engine, large_file::FILE_BYTES, source::LineIndex};
+    use crate::test_support::TestProject;
+
+    use super::*;
+
+    fn open_pair(root: &Path, path: &Path, source: &str) -> [Engine; 2] {
+        [false, true].map(|enabled| {
+            let mut engine = Engine::with_large_file_memory_for_test(
+                root.to_owned(),
+                enabled,
+                FILE_BYTES,
+                256 * 1024,
+            );
+            engine.open(path.to_owned(), source.into(), 1).unwrap();
+            let result = engine
+                .open_parse_wake()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(
+                engine.complete_open_parse(result).unwrap().as_deref(),
+                Some(path)
+            );
+            engine
+        })
+    }
+
+    fn compare_window(engines: &mut [Engine; 2], path: &Path, range: Range) -> Vec<InlayHint> {
+        let original = engines[0].inlay_hints(path, range).unwrap();
+        assert_eq!(
+            serde_json::to_value(&original).unwrap(),
+            serde_json::to_value(engines[1].inlay_hints(path, range).unwrap()).unwrap()
+        );
+        original
+    }
+
+    #[test]
+    fn large_range_pruning_preserves_cross_line_hints_and_constant_dependencies() {
+        let mut source = r#"package p
+const (
+    First = iota + 1
+    Second
+)
+const Total = Second + First + Later
+const Later = 5
+type Pair struct { Text string; Number int }
+func target(note string, amount int) {}
+func run() (status int, desc string) {
+    const base = 19
+    const Local = base + Total
+    target(
+        "😀", 17,
+    )
+    _ = Pair{
+        "x", 18,
+    }
+    _ = Pair{Number: 20}
+    _ = Pair{"extra", 21, 22}
+    return (31 +
+        1),
+        "z"
+}
+"#
+        .replace('\n', "\r\n");
+        source.push_str(&" ".repeat(FILE_BYTES - source.len()));
+        let project = TestProject::new();
+        let path = project.root.join("range.go");
+        let mut engines = open_pair(&project.root, &path, &source);
+        let lines = LineIndex::new(&source);
+        let at = |marker: &str| lines.position(&source, source.find(marker).unwrap());
+        let line = |marker: &str| {
+            let row = at(marker).line;
+            Range::new(Position::new(row, 0), Position::new(row + 1, 0))
+        };
+        let label_cases: &[(&str, &[&str])] = &[
+            ("Second\r\n", &["= 2"]),
+            ("Total =", &["= 8"]),
+            ("Local =", &["= 27"]),
+            ("\"😀\"", &["note:", "amount:"]),
+            ("\"x\", 18", &["Text:", "Number:"]),
+            ("Number: 20", &[]),
+            ("\"extra\"", &[]),
+            ("\"z\"", &["desc:"]),
+        ];
+        for &(marker, expected) in label_cases {
+            let hints = compare_window(&mut engines, &path, line(marker));
+            assert_eq!(hints.iter().map(label).collect::<Vec<_>>(), expected);
+        }
+
+        let start = at("\"😀\"");
+        let end = at("17,");
+        assert_eq!(end.character - start.character, 6);
+        let one = compare_window(&mut engines, &path, Range::new(start, end));
+        assert_eq!(one.iter().map(label).collect::<Vec<_>>(), ["note:"]);
+        let inside_emoji = Position::new(start.line, start.character + 2);
+        let one = compare_window(
+            &mut engines,
+            &path,
+            Range::new(inside_emoji, Position::new(end.line + 1, 0)),
+        );
+        assert_eq!(one.iter().map(label).collect::<Vec<_>>(), ["amount:"]);
+        assert!(compare_window(&mut engines, &path, Range::new(start, start)).is_empty());
+        assert!(compare_window(&mut engines, &path, Range::new(end, start)).is_empty());
+        assert!(
+            !compare_window(
+                &mut engines,
+                &path,
+                Range::new(Position::default(), Position::new(u32::MAX, 1))
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn optimized_inlays_match_on_full_and_cropped_wide_scalar_literals() {
+        let row = format!("    {}\r\n", "0,".repeat(128));
+        let body = row.repeat(256 * 1024 / row.len() + 1);
+        let mut source = format!(
+            "package p\r\nvar data = []byte{{\r\n{body}}}\r\n\
+             const Count = 0x10\r\nfunc run() {{ println(42) }}\r\n"
+        );
+        source.push_str(&" ".repeat(FILE_BYTES - source.len()));
+        let project = TestProject::new();
+        let path = project.root.join("wide.pb.go");
+        let mut engines = open_pair(&project.root, &path, &source);
+        {
+            let mut snapshot = engines[1].snapshot();
+            let document = snapshot.document(&path).unwrap().unwrap();
+            assert_eq!(document.indexed().scalar_holes().len(), 1);
+        }
+
+        let count = LineIndex::new(&source)
+            .position(&source, source.find("Count").unwrap())
+            .line;
+        for range in [
+            Range::new(Position::new(3, 0), Position::new(4, 0)),
+            Range::new(Position::new(count, 0), Position::new(count + 2, 0)),
+            Range::new(Position::default(), Position::new(count + 2, 0)),
+        ] {
+            let original = compare_window(&mut engines, &path, range);
+            let mut snapshot = engines[0].snapshot();
+            let document = snapshot.document(&path).unwrap().unwrap();
+            assert!(document.indexed().scalar_holes().is_empty());
+            assert_eq!(
+                serde_json::to_value(original).unwrap(),
+                serde_json::to_value(hints(&Editor::new(&document), range, true)).unwrap()
+            );
+        }
+    }
 }

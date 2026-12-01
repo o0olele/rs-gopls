@@ -34,8 +34,12 @@ pub(super) fn semantic_tokens_full(document: &DocumentSnapshot<'_>) -> SemanticT
     semantic_tokens::tokens(&Editor::new(document))
 }
 
-pub(super) fn inlay_hints(document: &DocumentSnapshot<'_>, range: Range) -> Vec<InlayHint> {
-    inlay_hint::hints(&Editor::new(document), range)
+pub(super) fn inlay_hints(
+    document: &DocumentSnapshot<'_>,
+    range: Range,
+    optimized: bool,
+) -> Vec<InlayHint> {
+    inlay_hint::hints(&Editor::new(document), range, optimized)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

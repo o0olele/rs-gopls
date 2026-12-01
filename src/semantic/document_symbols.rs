@@ -10,37 +10,51 @@ use super::snapshot::DocumentSnapshot;
 use crate::symbols::{OutlineKind, OutlineSymbol};
 
 impl Engine {
+    #[cfg(test)]
     pub fn document_symbols(
         &mut self,
         path: &Path,
         uri: &Uri,
         hierarchical: bool,
     ) -> Result<DocumentSymbolResponse> {
+        self.document_symbols_for_response(path, uri, hierarchical)
+            .map(|(symbols, _)| symbols)
+    }
+
+    pub(crate) fn document_symbols_for_response(
+        &mut self,
+        path: &Path,
+        uri: &Uri,
+        hierarchical: bool,
+    ) -> Result<(DocumentSymbolResponse, bool)> {
         let mut snapshot = self.snapshot();
         let Some(source) = snapshot.document(path)? else {
-            return Ok(if hierarchical {
+            let empty = if hierarchical {
                 DocumentSymbolResponse::Nested(Vec::new())
             } else {
                 DocumentSymbolResponse::Flat(Vec::new())
-            });
+            };
+            return Ok((empty, false));
         };
 
+        let direct_json = snapshot.uses_large_file_memory(&source);
         let outline = source.outline();
         if hierarchical {
-            return Ok(DocumentSymbolResponse::Nested(
+            let symbols = DocumentSymbolResponse::Nested(
                 outline
                     .symbols
                     .iter()
                     .map(|symbol| nested(&source, symbol))
                     .collect(),
-            ));
+            );
+            return Ok((symbols, direct_json));
         }
 
         let mut entries = Vec::new();
         flatten(&outline.symbols, outline.package.as_deref(), &mut entries);
         // Multi-name fields may share an inline type and its member ranges.
         entries.sort_by_key(|(symbol, _)| symbol.selection_range.start);
-        Ok(DocumentSymbolResponse::Flat(
+        let symbols = DocumentSymbolResponse::Flat(
             entries
                 .into_iter()
                 .map(|(symbol, container)| {
@@ -53,7 +67,8 @@ impl Engine {
                     )
                 })
                 .collect(),
-        ))
+        );
+        Ok((symbols, direct_json))
     }
 }
 
@@ -128,6 +143,7 @@ mod tests {
     use lsp_types::{Position, TextDocumentContentChangeEvent};
 
     use super::*;
+    use crate::semantic::large_file::FILE_BYTES;
     use crate::{protocol::path_uri, test_support::TestProject, workspace::path_key};
 
     #[test]
@@ -298,6 +314,89 @@ mod tests {
         assert_eq!(
             query(&mut engine, "Disk"),
             Range::new(Position::new(1, 4), Position::new(1, 8))
+        );
+    }
+
+    #[test]
+    fn outline_budget_and_direct_json_follow_disk_and_overlay_byte_lengths() {
+        let project = TestProject::new();
+        let initializer = format!("\"{}😀\"", "中".repeat(200));
+        let source = format!(
+            "package p\nvar Long string = {initializer}\n\
+                              var Short = 1\ntype T struct{{ Field int }}\n// "
+        );
+        let padded = |size| format!("{source}{}\n", "x".repeat(size - source.len() - 1));
+        let path = project.write("budget.go", &padded(FILE_BYTES));
+        let uri = path_uri(&path).unwrap();
+        let mut off = Engine::with_large_file_memory_for_test(
+            project.root.clone(),
+            false,
+            FILE_BYTES,
+            262_144,
+        );
+        let mut on = Engine::with_large_file_memory_for_test(
+            project.root.clone(),
+            true,
+            FILE_BYTES,
+            262_144,
+        );
+        let full_detail = format!("string = {initializer}");
+        let bounded_detail = format!("string = \"{}…", "中".repeat(169));
+        let nested = |engine: &mut Engine, direct_json| {
+            let (symbols, direct) = engine
+                .document_symbols_for_response(&path, &uri, true)
+                .unwrap();
+            assert_eq!(direct, direct_json);
+            let DocumentSymbolResponse::Nested(symbols) = symbols else {
+                panic!("expected hierarchical document symbols");
+            };
+            symbols
+        };
+        let mut baseline = nested(&mut off, false);
+        assert_eq!(baseline[0].detail.as_deref(), Some(full_detail.as_str()));
+        let baseline_json = serde_json::to_value(&baseline).unwrap();
+        baseline[0].detail = Some(bounded_detail);
+        let bounded_json = serde_json::to_value(&baseline).unwrap();
+        assert_eq!(
+            serde_json::to_value(nested(&mut on, true)).unwrap(),
+            bounded_json
+        );
+
+        let (flat_off, direct_off) = off
+            .document_symbols_for_response(&path, &uri, false)
+            .unwrap();
+        let (flat_on, direct_on) = on
+            .document_symbols_for_response(&path, &uri, false)
+            .unwrap();
+        assert!(!direct_off && direct_on);
+        assert_eq!(
+            serde_json::to_value(flat_on).unwrap(),
+            serde_json::to_value(flat_off).unwrap()
+        );
+
+        on.open(path.clone(), padded(FILE_BYTES - 1), 1).unwrap();
+        assert_eq!(
+            serde_json::to_value(nested(&mut on, false)).unwrap(),
+            baseline_json
+        );
+        on.edit(
+            &path,
+            &[TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: padded(FILE_BYTES + 1),
+            }],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(nested(&mut on, true)).unwrap(),
+            bounded_json
+        );
+        on.close(&path);
+        assert_eq!(
+            serde_json::to_value(nested(&mut on, true)).unwrap(),
+            bounded_json
         );
     }
 }

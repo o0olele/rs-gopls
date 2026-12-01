@@ -598,6 +598,9 @@ impl SharedDiskCache {
         declarations: Arc<SharedDeclarations>,
         background: bool,
     ) {
+        if declarations.scalar_elided {
+            return;
+        }
         let Some(store) = self.file_store() else {
             return;
         };
@@ -728,7 +731,9 @@ impl SharedDiskCache {
                 .peek(content)
                 .map(|item| item.declarations().clone())
         });
-        let Some(projected) = projected else {
+        // Elided interiors use a distinct summary representation and their
+        // projections are excluded from v3 records.
+        let Some(projected) = projected.filter(|projected| !projected.scalar_elided) else {
             return false;
         };
         match (&projected.summary, source.declaration_summary()) {
