@@ -1,5 +1,7 @@
 # GoLand 单文件编辑器基线
 
+2026-12-01 的 release 重放通过 85/85 项查询。`semanticTokens/full` 在 `workspace/symbol` 返回 `boundaryCall` 的准确位置后开始核对，共有 497 处直接匹配，比原基线增加 10 处。其余差异均符合已记录的 LSP 投影。下文保留 2026-11-27 采集的原始 GoLand 数据及当时的单文件结果。[工作区语义高亮计划与验收](plans/2026-12-01-openidea-go-highlighting.md)
+
 ## 环境和输入
 
 2026-11-27 在 Windows 11 amd64 上采集。GoLand 版本为 `2026.3.0.1`，构建为 `GO-263.7307.354`，安装于 `E:\Apps\goland-2026.3.0.1.win`。`ideScript` 启动了独立的非 headless GoLand JVM。临时项目启用了 Go modules 和 Go SDK `1.27.4`。采集在 `DumbService` 智能模式的读操作中进行，打开文件和移动光标在 EDT 上完成。80 个需要 `Editor` 的查询均通过 `FileEditorManager` 获得对应编辑器，采集时编辑器未获得焦点。基线包含 `go.mod`、查询清单和各文档原始字节的 SHA-256。

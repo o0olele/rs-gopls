@@ -16,7 +16,8 @@ import subprocess
 import sys
 import tempfile
 
-from lsp_harness import LspClient, WORKSPACE_ENVIRONMENT, executable
+from lsp_harness import LspClient, WORKSPACE_ENVIRONMENT, executable, site
+from workspace_checks._assertions import expect_workspace_symbols
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "editor"
@@ -191,6 +192,11 @@ def replay(server, corpus, timeout, methods):
                     replayed["capabilities"] = caps
                 for path in dict.fromkeys(query["path"] for query in queries):
                     client.open_document(root / path, corpus.sources[path].text)
+                if any(query["method"] == METHODS["semantic"] for query in queries):
+                    # Workspace symbol search waits for the fixture's package graph.
+                    witness = site(root / "boundary.go", "func [[boundaryCall]](")
+                    symbols = client.request("workspace/symbol", query="boundaryCall")
+                    expect_workspace_symbols(symbols, witness, kind=12, container="editor")
                 for query in queries:
                     params = {key: query[key] for key in ("position", "range") if key in query}
                     params["textDocument"] = {"uri": (root / query["path"]).as_uri()}
@@ -314,26 +320,10 @@ SEMANTIC_WRITES = {
 # tuple includes the spelling so a different token at the same position
 # does not silently inherit an exception.
 SEMANTIC_OMISSIONS = {
-    "semantic-editor": {
-        (47, 11, "Second", "GO_PACKAGE_EXPORTED_CONSTANT"): "external-package-member",
-        (48, 13, "ToUpper", "GO_EXPORTED_FUNCTION_CALL"): "external-package-member",
-        (49, 5, "Pi", "GO_PACKAGE_EXPORTED_CONSTANT"): "dot-import-member",
-        (57, 5, "boundaryValue", "GO_PACKAGE_LOCAL_CONSTANT"): "same-package-other-file",
-        (58, 5, "boundaryCall", "GO_LOCAL_FUNCTION_CALL"): "same-package-other-file",
-    },
-    "semantic-boundary": {
-        (6, 33, "PackageVariable", "GO_PACKAGE_EXPORTED_VARIABLE"): "same-package-other-file",
-        (6, 49, "F", "GO_STRUCT_EXPORTED_MEMBER"): "same-package-other-file",
-    },
     "semantic-inlay": {
         (19, 13, "_", "GO_FUNCTION_PARAMETER"): "blank-identifier",
-        (48, 1, "boundaryCall", "GO_LOCAL_FUNCTION_CALL"): "same-package-other-file",
         (60, 36, "_", "GO_FUNCTION_PARAMETER"): "blank-identifier",
         (78, 10, "0x10", "GO_NUMBER"): "non-symbol-annotation",
-    },
-    "semantic-crlf": {
-        (124, 5, "Println", "GO_EXPORTED_FUNCTION_CALL"): "external-package-member",
-        (124, 29, "Itoa", "GO_EXPORTED_FUNCTION_CALL"): "external-package-member",
     },
     "semantic-recovery": {(0, 2, "go:build", "GO_COMMENT_KEYWORD"): "non-symbol-annotation"},
 }
@@ -747,7 +737,7 @@ def print_report(reports, *, verbose):
     passed = {report.query_id for report in reports} - {report.query_id for report in reports if report.errors}
     query_count = len({report.query_id for report in reports})
     print(f"GoLand editor replay: {len(passed)}/{query_count} queries passed "
-          f"({len(reports)} LSP requests), {errors} unexpected differences")
+          f"({len(reports)} baseline requests), {errors} unexpected differences")
     for capability in ("semantic", "highlight", "inlay", "folding-column", "folding-line"):
         group = [report for report in reports if report.capability == capability]
         if not group:

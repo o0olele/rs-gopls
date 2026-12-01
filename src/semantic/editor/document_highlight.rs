@@ -285,7 +285,10 @@ fn name_occurrences<'tree>(
         if let Some(candidate) = editor.symbol(node)
             && candidate.id == target.symbol.id
         {
-            add(node, access(editor, node, &candidate));
+            add(
+                node,
+                access(editor, node, candidate.kind, candidate.declaration),
+            );
         }
     };
     let includes_special_tokens = target.symbol.kind == SymbolKind::Label
@@ -400,19 +403,20 @@ fn in_comment(node: Node<'_>) -> bool {
 pub(super) fn access<'tree>(
     editor: &Editor<'tree>,
     node: Node<'tree>,
-    symbol: &Occurrence<'_>,
+    kind: SymbolKind,
+    declaration: bool,
 ) -> DocumentHighlightKind {
     if !matches!(
-        symbol.kind,
+        kind,
         SymbolKind::Variable | SymbolKind::Parameter | SymbolKind::Property
     ) {
         return DocumentHighlightKind::TEXT;
     }
 
     let parent = editor.parent(node);
-    let variable_definition = symbol.declaration
+    let variable_definition = declaration
         && parent.is_some_and(|parent| matches!(parent.kind(), "var_spec" | "const_spec"));
-    let struct_key = symbol.kind == SymbolKind::Property
+    let struct_key = kind == SymbolKind::Property
         && parent
             .filter(|parent| parent.kind() == "literal_element")
             .is_some_and(|key| {

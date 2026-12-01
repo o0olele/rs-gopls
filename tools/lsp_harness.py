@@ -336,7 +336,7 @@ class LspClient:
             self.send(id=request_id, result=[None] * len(message.get("params", {}).get("items", ())))
         elif method in {
             "window/workDoneProgress/create", "client/registerCapability", "client/unregisterCapability",
-            "workspace/diagnostic/refresh",
+            "workspace/diagnostic/refresh", "workspace/semanticTokens/refresh",
         }:
             self.send(id=request_id, result=None)
         else:

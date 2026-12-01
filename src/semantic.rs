@@ -220,20 +220,55 @@ impl Engine {
 
     #[cfg(test)]
     pub(crate) fn semantic_tokens_full(&mut self, path: &Path) -> Result<SemanticTokens> {
-        self.semantic_tokens_for_response(path)
-            .map(|(tokens, _)| tokens)
+        Ok(self.semantic_tokens_query(path, None)?.0)
     }
 
-    pub(crate) fn semantic_tokens_for_response(
+    pub(crate) fn semantic_tokens_foreground(
         &mut self,
         path: &Path,
-    ) -> Result<(SemanticTokens, bool)> {
+        memo: &QueryReadMemo,
+    ) -> Result<(SemanticTokens, Option<WorkspaceLoad>, bool)> {
+        self.semantic_tokens_query(path, Some(memo))
+    }
+
+    pub(crate) fn semantic_tokens_revision(&self) -> (u64, u64) {
+        (
+            self.state.completion_graph_generation,
+            self.state.declaration_generation,
+        )
+    }
+
+    fn semantic_tokens_query(
+        &mut self,
+        path: &Path,
+        memo: Option<&QueryReadMemo>,
+    ) -> Result<(SemanticTokens, Option<WorkspaceLoad>, bool)> {
+        let require_tests = source::is_test_source(path);
+        self.include_tests |= require_tests;
         let mut snapshot = self.snapshot();
+        if let Some(memo) = memo {
+            snapshot = snapshot.with_foreground(memo);
+        }
         let Some(document) = snapshot.document(path)? else {
-            return Ok((SemanticTokens::default(), false));
+            return Ok((SemanticTokens::default(), None, false));
         };
         let typed = snapshot.uses_large_file_memory(&document);
-        Ok((editor::semantic_tokens_full(&document), typed))
+        let (context, load) = match snapshot.package_for(&document, require_tests) {
+            QueryProgress::Ready(Some(package)) => {
+                let workspace = snapshot
+                    .workspace()
+                    .expect("a package belongs to a workspace");
+                (Some((package, snapshot.resolver(workspace))), None)
+            }
+            QueryProgress::Ready(None) => (None, None),
+            QueryProgress::Pending(load) => (None, Some(load)),
+            QueryProgress::Searching(task) => match task {},
+        };
+        Ok((
+            editor::semantic_tokens_full(&document, context)?,
+            load,
+            typed,
+        ))
     }
 
     pub(crate) fn inlay_hints(&mut self, path: &Path, range: Range) -> Result<Vec<InlayHint>> {

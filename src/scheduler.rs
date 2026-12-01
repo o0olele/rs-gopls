@@ -1,6 +1,7 @@
 mod completion;
 mod diagnostics;
 mod highlights;
+pub(super) mod semantic_refresh;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -57,8 +58,22 @@ pub(super) trait SearchTask {
 pub(super) trait DeferredQuery {
     fn run(&self, engine: &mut Engine) -> Result<RequestProgress>;
 
+    fn respond(&self, connection: &Connection, id: RequestId, result: RequestResult) -> Result<()> {
+        send_response(connection, id, result)
+    }
+
+    fn delivered(&self, _engine: &Engine, _scheduler: &mut Scheduler) {}
+
+    fn blocks_test_prewarm(&self) -> bool {
+        false
+    }
+
     fn document_path(&self) -> Option<&Path> {
         None
+    }
+
+    fn dependency_path(&self) -> Option<&Path> {
+        self.document_path()
     }
 
     fn implementation_position(&self) -> Option<Position> {
@@ -99,6 +114,9 @@ impl Pending {
     }
 
     fn respond(self, connection: &Connection, result: RequestResult) -> Result<()> {
+        if self.followers.is_empty() {
+            return self.query.respond(connection, self.id, result);
+        }
         let mut ids = std::iter::once(self.id).chain(self.followers).peekable();
         while let Some(id) = ids.next() {
             if ids.peek().is_none() {
@@ -263,6 +281,7 @@ pub(super) struct Scheduler {
     completion: Completions,
     diagnostics: Diagnostics,
     highlights: Highlights,
+    pub(super) semantic_refresh: Option<semantic_refresh::SemanticRefresh>,
     open_requests: Vec<(Request, OpenRequestScope)>,
 }
 
@@ -552,7 +571,11 @@ impl Scheduler {
             && self.workspace_job.as_ref().is_some_and(|job| {
                 job.test_prewarm == Some(TestPrewarm::Background) && !job.cancel.is_cancelled()
             })
-            && self.completion.blocks_test_prewarm()
+            && (self.completion.blocks_test_prewarm()
+                || self
+                    .searches
+                    .iter()
+                    .any(|search| search.request.query.blocks_test_prewarm()))
     }
 
     pub(super) fn take_deferred_test_view(&mut self, engine: &Engine) -> Option<WorkspaceResult> {
@@ -930,7 +953,10 @@ impl Scheduler {
             run_query(&query, engine)
         };
         if let Ok(QueryProgress::Ready(result)) = progress {
-            return send_response(connection, id, result);
+            if result.is_ok() {
+                query.delivered(engine, self);
+            }
+            return query.respond(connection, id, result);
         }
         let request = Pending {
             id,
@@ -967,7 +993,12 @@ impl Scheduler {
                 });
                 return Ok(());
             }
-            Ok(QueryProgress::Ready(result)) => result,
+            Ok(QueryProgress::Ready(result)) => {
+                if result.is_ok() {
+                    request.query.delivered(engine, self);
+                }
+                result
+            }
             Err(error) => match error.downcast::<SharedLoadPending>() {
                 Ok(pending) => {
                     rpc_telemetry::wait_shared_source();
@@ -1297,7 +1328,7 @@ impl Scheduler {
 fn run_query(query: &dyn DeferredQuery, engine: &mut Engine) -> Result<RequestProgress> {
     run_query_step(query, engine, |query, engine| {
         if let Some(pending) = query
-            .document_path()
+            .dependency_path()
             .and_then(|path| engine.pending_open_dependency(path))
         {
             return Err(pending.into());
@@ -1349,6 +1380,7 @@ mod tests {
     mod completion_worker;
     mod diagnostic_protocol;
     mod foreground_navigation;
+    mod semantic_refresh;
     mod workspace_reload;
 
     use std::cell::Cell;
@@ -1580,23 +1612,10 @@ mod tests {
         }
 
         fn finish_searches(&mut self) {
-            for _ in 0..4096 {
-                let running = self.running();
-                if running.scheduler.searches.is_empty() {
-                    return;
-                }
-                if running.scheduler.ready_search(&running.engine).is_some() {
-                    self.step();
-                    continue;
-                }
-                crossbeam_channel::select! {
-                    recv(running.engine.reference_wake()) -> signal => signal.unwrap(),
-                    recv(running.engine.implementation_wake()) -> signal => signal.unwrap(),
-                    recv(running.engine.shared_disk_wake()) -> signal => signal.unwrap(),
-                    default(Duration::from_secs(10)) => panic!("search worker did not wake"),
-                }
-            }
-            panic!("searches did not finish");
+            let State::Running(running) = &mut self.state else {
+                unreachable!()
+            };
+            finish_searches(running, &self.server);
         }
 
         fn expect_next(&mut self, id: impl Into<RequestId>) {
@@ -2952,6 +2971,11 @@ mod tests {
                 params,
                 |connection, request| handle_request(connection, state, request),
             );
+            if method == SemanticTokensFullRequest::METHOD
+                && let State::Running(running) = state
+            {
+                finish_searches(running, session.server());
+            }
             if method == DocumentHighlightRequest::METHOD
                 && let State::Running(running) = state
                 && running.scheduler.highlights.has_active()
@@ -2975,6 +2999,25 @@ mod tests {
         });
         session.assert_no_messages();
         results
+    }
+
+    fn finish_searches(running: &mut crate::Running, connection: &Connection) {
+        for _ in 0..4096 {
+            if running.scheduler.searches.is_empty() {
+                return;
+            }
+            if running.scheduler.ready_search(&running.engine).is_some() {
+                running.advance_search(connection).unwrap();
+                continue;
+            }
+            crossbeam_channel::select! {
+                recv(running.engine.reference_wake()) -> signal => signal.unwrap(),
+                recv(running.engine.implementation_wake()) -> signal => signal.unwrap(),
+                recv(running.engine.shared_disk_wake()) -> signal => signal.unwrap(),
+                default(Duration::from_secs(10)) => panic!("search worker did not wake"),
+            }
+        }
+        panic!("searches did not finish");
     }
 
     #[test]

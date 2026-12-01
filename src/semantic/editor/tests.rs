@@ -269,6 +269,166 @@ fn folding_compacts_single_statement_clauses_within_the_right_margin() {
 }
 
 #[test]
+fn semantic_tokens_resolve_workspace_declarations_and_overlay_changes() {
+    use crate::workspace::Workspace;
+    use serde_json::json;
+
+    let source = concat!(
+        "package sample\n",
+        "import \"example.test/storage\"\n",
+        "func initRoom(room *Room) {\n",
+        "  /* 😀 */ farm.Register(RoomDBMgr_GetMe().GetFarmData)\n",
+        "  room.minStartNum = uint32(1)\n",
+        "  mod := farm.NewFarm(); mod.InitBase(); mod.Callback()\n",
+        "  _ = farm.Farm{}; _ = farm.Limit; _ = farm.Missing; _ = storage.Limit\n",
+        "}\n",
+    );
+    let project = TestProject::new();
+    let path = project.write("editor.go", source);
+    project.write(
+        "sibling.go",
+        concat!(
+            "package sample\ntype Room struct{ minStartNum uint32 }\ntype uint32 int\n",
+            "func RoomDBMgr_GetMe() *Room {return nil}\nfunc (*Room) GetFarmData() {}\n",
+        ),
+    );
+    let farm = concat!(
+        "package farm\nconst Limit = 1\n",
+        "type Farm struct { Callback func() }\nfunc (*Farm) InitBase() {}\n",
+        "func NewFarm() *Farm {return nil}\nfunc Register(cb func()) {}\n",
+    );
+    let dep = project.write("storage/farm.go", farm);
+    let listing = [
+        json!({"Dir": project.root, "Name":"sample", "ImportPath":"example.test/sample", "GoFiles":["editor.go","sibling.go"], "Imports":["example.test/storage"]}),
+        json!({"Dir":dep.parent().unwrap(), "Name":"farm", "ImportPath":"example.test/storage", "GoFiles":["farm.go"]}),
+    ].map(|p| p.to_string()).join("\n");
+    let mut engine = Engine::new(project.root.clone());
+    engine.open(path.clone(), source.to_owned(), 1).unwrap();
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, false)
+    ));
+    let legend = legend();
+    let check = |engine: &mut Engine, callback_kind: &str| {
+        let tokens = decode(source, engine.semantic_tokens_full(&path).unwrap());
+        let at = |context, name| {
+            tokens
+                .iter()
+                .find(|(range, _, _)| *range == span(source, context, name))
+                .map(|(_, kind, mods)| (legend.token_types[*kind as usize].as_str(), *mods))
+        };
+        for (context, name, kind, mods) in [
+            ("room *Room", "Room", "struct", 0),
+            ("farm.Register", "farm", "namespace", 0),
+            ("farm.Register", "Register", "function", 0),
+            ("RoomDBMgr_GetMe()", "RoomDBMgr_GetMe", "function", 0),
+            (".GetFarmData)", "GetFarmData", "method", 0),
+            (".minStartNum =", "minStartNum", "property", 8),
+            ("uint32(1)", "uint32", "type", 0),
+            ("farm.NewFarm", "NewFarm", "function", 0),
+            ("mod.InitBase", "InitBase", "method", 0),
+            ("mod.Callback", "Callback", callback_kind, 0),
+            ("farm.Farm{}", "Farm", "struct", 0),
+            ("farm.Limit", "Limit", "variable", 2),
+        ] {
+            assert_eq!(at(context, name), Some((kind, mods)), "{context}: {name}");
+        }
+        assert_eq!(at("farm.Missing", "Missing"), None);
+        assert_eq!(at("storage.Limit", "storage"), None);
+        assert_eq!(at("storage.Limit", "Limit"), None);
+    };
+    check(&mut engine, "property");
+    let updated = farm
+        .replace("Callback func()", "")
+        .replace("func NewFarm", "func (*Farm) Callback() {}\nfunc NewFarm");
+    engine.open(dep, updated, 1).unwrap();
+    check(&mut engine, "method");
+}
+
+#[test]
+fn semantic_tokens_resolve_literal_keys_according_to_the_workspace_type() {
+    let source = concat!(
+        "package sample\n",
+        "func f(key int) { _ = MapT{key: 1}; _ = Room{key: 2}; { const key = 3; _ = ArrayT{key: 3} } }\n",
+    );
+    let project = TestProject::new();
+    let path = project.write("editor.go", source);
+    project.write(
+        "sibling.go",
+        concat!(
+            "package sample\nconst key = 0\ntype MapT map[int]int\n",
+            "type Room struct { key int }\ntype ArrayT [20]int\n",
+        ),
+    );
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["editor.go", "sibling.go"], false)
+    ));
+    let tokens = decode(source, engine.semantic_tokens_full(&path).unwrap());
+    for (context, kind, mods) in [
+        ("MapT{key:", "parameter", 0),
+        ("Room{key:", "property", 8),
+        ("ArrayT{key:", "variable", 2),
+    ] {
+        let token = tokens
+            .iter()
+            .find(|(range, _, _)| *range == span(source, context, "key"));
+        assert_eq!(
+            token.map(|(_, index, flags)| (
+                legend().token_types[*index as usize].as_str().to_owned(),
+                *flags
+            )),
+            Some((kind.to_owned(), mods)),
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn semantic_tokens_prefer_direct_methods_over_file_local_promoted_fields() {
+    let source = concat!(
+        "package sample\ntype Inner struct { Run func() }\ntype Outer struct { Inner }\n",
+        "func f(x Outer) { x.Run() }\n",
+    );
+    let project = TestProject::new();
+    let path = project.write("editor.go", source);
+    project.write("sibling.go", "package sample\nfunc (Outer) Run() {}\n");
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["editor.go", "sibling.go"], false)
+    ));
+    let tokens = decode(source, engine.semantic_tokens_full(&path).unwrap());
+    let range = span(source, "x.Run()", "Run");
+    assert!(
+        tokens.contains(&(range, 9, 0)),
+        "expected a method at {range:?}"
+    );
+}
+
+#[test]
+fn semantic_tokens_keep_local_results_after_a_workspace_source_disappears() {
+    let source = "package sample\nfunc f(arg int) { _ = arg; Missing() }\n";
+    let project = TestProject::new();
+    let path = project.write("editor.go", source);
+    let dependency = project.write("sibling.go", "package sample\nfunc Missing() {}\n");
+    let mut engine = Engine::new(project.root.clone());
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["editor.go", "sibling.go"], false)
+    ));
+    std::fs::remove_file(dependency).unwrap();
+    let tokens = decode(source, engine.semantic_tokens_full(&path).unwrap());
+    assert!(tokens.contains(&(span(source, "= arg", "arg"), 5, 0)));
+    assert!(
+        !tokens
+            .iter()
+            .any(|(range, _, _)| *range == span(source, "Missing()", "Missing"))
+    );
+}
+
+#[test]
 fn semantic_tokens_use_fixed_legend_and_resolve_roles_and_shadowing() {
     let source = concat!(
         "package sample\r\n",
@@ -714,7 +874,7 @@ fn document_highlights_do_not_merge_unresolved_or_shadowed_names() {
     let (project, path, mut engine) = open_fixture(source);
     project.write("editor.go", source);
     project.write("sibling.go", "package p\nconst Unresolved = 1\n");
-    let token_result = engine.semantic_tokens_full(&path).unwrap();
+    let mut expected_tokens = decode(source, engine.semantic_tokens_full(&path).unwrap());
     let mut check = |context, selected, expected: &[(&str, &str, DocumentHighlightKind)]| {
         let actual = engine
             .document_highlight(&path, span(source, context, selected).start)
@@ -761,7 +921,19 @@ fn document_highlights_do_not_merge_unresolved_or_shadowed_names() {
         engine.workspace_load(),
         project.workspace(&["editor.go", "sibling.go"], false)
     ));
-    assert_eq!(token_result, engine.semantic_tokens_full(&path).unwrap());
+    let variable = legend()
+        .token_types
+        .iter()
+        .position(|kind| *kind == lsp_types::SemanticTokenType::VARIABLE)
+        .unwrap() as u32;
+    const READONLY: u32 = 2;
+    for context in ["discard(Unresolved", "Unresolved)"] {
+        expected_tokens.push((span(source, context, "Unresolved"), variable, READONLY));
+    }
+    assert_eq!(
+        decode(source, engine.semantic_tokens_full(&path).unwrap()),
+        expected_tokens,
+    );
     let cursor = span(source, "discard(Unresolved", "Unresolved").start;
     assert!(engine.document_highlight(&path, cursor).unwrap().is_empty());
 }

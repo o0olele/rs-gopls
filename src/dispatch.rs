@@ -11,10 +11,10 @@ use lsp_types::{
     DiagnosticServerCapabilities, DocumentDiagnosticParams, DocumentFormattingParams,
     DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams,
     FoldingRangeProviderCapability, HoverProviderCapability, InitializeParams, InlayHintParams,
-    OneOf, Position, ReferenceParams, RenameOptions, RenameParams, SemanticTokensFullOptions,
-    SemanticTokensOptions, SemanticTokensParams, ServerCapabilities, SignatureHelpOptions,
-    TextDocumentPositionParams, TypeHierarchySubtypesParams, TypeHierarchySupertypesParams, Uri,
-    WorkspaceSymbolParams,
+    OneOf, Position, ReferenceParams, RenameOptions, RenameParams, SemanticTokens,
+    SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, ServerCapabilities,
+    SignatureHelpOptions, TextDocumentPositionParams, TypeHierarchySubtypesParams,
+    TypeHierarchySupertypesParams, Uri, WorkspaceSymbolParams,
     request::{
         CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
         CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
@@ -355,7 +355,6 @@ impl OpenRequestScope {
             | TypeHierarchySubtypes::METHOD => Self::Workspace(path),
             DocumentSymbolRequest::METHOD
             | DocumentHighlightRequest::METHOD
-            | SemanticTokensFullRequest::METHOD
             | InlayHintRequest::METHOD
             | FoldingRangeRequest::METHOD
             | DocumentDiagnosticRequest::METHOD
@@ -410,25 +409,6 @@ impl RequestContext<'_> {
         send_response(self.connection, id, result)
     }
 
-    fn respond_document<T: Serialize>(
-        &self,
-        id: RequestId,
-        result: std::result::Result<(T, bool), (ErrorCode, String)>,
-        result_count: impl FnOnce(&T) -> usize,
-    ) -> Result<()> {
-        match result {
-            Ok((result, true)) => send_typed_response(
-                self.connection,
-                self.typed_responses,
-                id,
-                result,
-                result_count,
-            ),
-            Ok((result, false)) => self.respond(id, serialize_query(result)),
-            Err(error) => self.respond(id, Err(error)),
-        }
-    }
-
     fn document_query<P: 'static>(
         &mut self,
         id: RequestId,
@@ -452,17 +432,94 @@ impl RequestContext<'_> {
         }
     }
 
-    fn immediate_document_query<P, T: serde::Serialize>(
+    fn single_file_query<P: 'static, T: serde::Serialize + 'static>(
         &mut self,
         id: RequestId,
         params: Result<(PathBuf, P)>,
-        run: impl FnOnce(&mut Engine, &Path, P) -> Result<T>,
+        run: fn(&mut Engine, &Path, &P) -> Result<(T, bool)>,
+        result_count: fn(&T) -> usize,
     ) -> Result<()> {
-        let result = params
-            .map_err(invalid_params)
-            .and_then(|(path, params)| run(self.engine, &path, params).map_err(internal_error))
-            .and_then(serialize_query);
-        self.respond(id, result)
+        match params {
+            Ok((path, params)) => self.scheduler.submit(
+                self.engine,
+                self.connection,
+                id,
+                SingleFileQuery {
+                    path,
+                    params,
+                    run,
+                    response: DocumentResponse::new(self.typed_responses, result_count),
+                },
+            ),
+            Err(error) => self.respond(id, Err(invalid_params(error))),
+        }
+    }
+}
+
+struct SingleFileQuery<P, T> {
+    path: PathBuf,
+    params: P,
+    run: fn(&mut Engine, &Path, &P) -> Result<(T, bool)>,
+    response: DocumentResponse<T>,
+}
+
+// Keep large results typed until the scheduler has validated the read snapshot.
+// Ordinary results and cancellation errors keep the standard response path.
+struct DocumentResponse<T> {
+    transport: Option<TypedResponses>,
+    payload: Cell<Option<T>>,
+    result_count: fn(&T) -> usize,
+}
+
+impl<T: Serialize> DocumentResponse<T> {
+    fn new(transport: Option<&TypedResponses>, result_count: fn(&T) -> usize) -> Self {
+        Self {
+            transport: transport.cloned(),
+            payload: Cell::new(None),
+            result_count,
+        }
+    }
+
+    fn prepare(&self, value: T, typed: bool) -> RequestResult {
+        if typed {
+            self.payload.set(Some(value));
+            Ok(Value::Null)
+        } else {
+            serialize_query(value)
+        }
+    }
+
+    fn send(&self, connection: &Connection, id: RequestId, result: RequestResult) -> Result<()> {
+        if let (Ok(_), Some(payload)) = (&result, self.payload.take()) {
+            send_typed_response(
+                connection,
+                self.transport.as_ref(),
+                id,
+                payload,
+                self.result_count,
+            )
+        } else {
+            send_response(connection, id, result)
+        }
+    }
+}
+
+impl<P, T: serde::Serialize> DeferredQuery for SingleFileQuery<P, T> {
+    fn run(&self, engine: &mut Engine) -> Result<RequestProgress> {
+        let (result, typed) = (self.run)(engine, &self.path, &self.params)?;
+        Ok(QueryProgress::Ready(self.response.prepare(result, typed)))
+    }
+    fn respond(&self, connection: &Connection, id: RequestId, result: RequestResult) -> Result<()> {
+        self.response.send(connection, id, result)
+    }
+
+    fn document_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn dependency_path(&self) -> Option<&Path> {
+        // The document snapshot itself reports a pending read or parse of this file.
+        None
     }
 }
 
@@ -831,19 +888,22 @@ fn document_symbols(context: &mut RequestContext<'_>, id: RequestId, params: Val
         .map_err(anyhow::Error::from)
         .and_then(|params| {
             let uri = params.text_document.uri;
-            Ok((file_path(&uri)?, uri))
+            Ok((
+                file_path(&uri)?,
+                (uri, context.hierarchical_document_symbols),
+            ))
         });
-    let result = match document {
-        Ok((path, uri)) => context
-            .engine
-            .document_symbols_for_response(&path, &uri, context.hierarchical_document_symbols)
-            .map_err(internal_error),
-        Err(error) => Err(invalid_params(error)),
-    };
-    context.respond_document(id, result, |symbols| match symbols {
-        DocumentSymbolResponse::Flat(symbols) => symbols.len(),
-        DocumentSymbolResponse::Nested(symbols) => symbols.len(),
-    })
+    context.single_file_query(
+        id,
+        document,
+        |engine, path, (uri, hierarchical)| {
+            engine.document_symbols_for_response(path, uri, *hierarchical)
+        },
+        |symbols| match symbols {
+            DocumentSymbolResponse::Flat(symbols) => symbols.len(),
+            DocumentSymbolResponse::Nested(symbols) => symbols.len(),
+        },
+    )
 }
 
 fn semantic_tokens_full(
@@ -851,17 +911,65 @@ fn semantic_tokens_full(
     id: RequestId,
     params: Value,
 ) -> Result<()> {
-    let document = document_params(params, |params: &SemanticTokensParams| {
-        &params.text_document.uri
-    });
-    let result = document.map_err(invalid_params).and_then(|(path, _)| {
-        context
-            .engine
-            .semantic_tokens_for_response(&path)
-            .map_err(internal_error)
-    });
-    // Semantic tokens are a single result object in both response paths.
-    context.respond_document(id, result, |_| 1)
+    let path = serde_json::from_value::<SemanticTokensParams>(params)
+        .map_err(anyhow::Error::from)
+        .and_then(|params| file_path(&params.text_document.uri));
+    let path = match path {
+        Ok(path) => path,
+        Err(error) => return context.respond(id, Err(invalid_params(error))),
+    };
+    context.scheduler.submit(
+        context.engine,
+        context.connection,
+        id,
+        SemanticTokensQuery {
+            path,
+            memo: QueryReadMemo::default(),
+            missing_workspace: Cell::default(),
+            response: DocumentResponse::new(context.typed_responses, |_| 1),
+        },
+    )
+}
+
+struct SemanticTokensQuery {
+    path: PathBuf,
+    memo: QueryReadMemo,
+    missing_workspace: Cell<Option<crate::workspace::WorkspaceLoad>>,
+    response: DocumentResponse<SemanticTokens>,
+}
+
+impl DeferredQuery for SemanticTokensQuery {
+    fn blocks_test_prewarm(&self) -> bool {
+        true
+    }
+
+    fn document_path(&self) -> Option<&Path> {
+        Some(&self.path)
+    }
+
+    fn read_memo(&self) -> Option<&QueryReadMemo> {
+        Some(&self.memo)
+    }
+
+    fn run(&self, engine: &mut Engine) -> Result<RequestProgress> {
+        let (tokens, pending, typed) = engine.semantic_tokens_foreground(&self.path, &self.memo)?;
+        self.missing_workspace.set(pending);
+        Ok(QueryProgress::Ready(self.response.prepare(tokens, typed)))
+    }
+
+    fn respond(&self, connection: &Connection, id: RequestId, result: RequestResult) -> Result<()> {
+        self.response.send(connection, id, result)
+    }
+
+    fn delivered(&self, engine: &Engine, scheduler: &mut Scheduler) {
+        let pending = self.missing_workspace.get();
+        if let Some(load) = pending {
+            scheduler.request_workspace_from(load, "semantic_tokens");
+        }
+        if let Some(refresh) = &mut scheduler.semantic_refresh {
+            refresh.delivered(engine, &self.path, pending);
+        }
+    }
 }
 
 fn document_highlight(
@@ -886,23 +994,29 @@ fn inlay_hints(context: &mut RequestContext<'_>, id: RequestId, params: Value) -
         let params: InlayHintParams = serde_json::from_value(params)?;
         Ok((file_path(&params.text_document.uri)?, params.range))
     })();
-    context.immediate_document_query(id, params, |engine, path, range| {
-        let _operation = crate::telemetry::loop_start("inlay_hint", 20.0);
-        engine.inlay_hints(path, range)
-    })
+    context.single_file_query(
+        id,
+        params,
+        |engine, path, &range| {
+            let _operation = crate::telemetry::loop_start("inlay_hint", 20.0);
+            engine.inlay_hints(path, range).map(|hints| (hints, false))
+        },
+        Vec::len,
+    )
 }
 
 fn folding_ranges(context: &mut RequestContext<'_>, id: RequestId, params: Value) -> Result<()> {
-    let document = document_params(params, |params: &FoldingRangeParams| {
-        &params.text_document.uri
-    });
-    let result = document.map_err(invalid_params).and_then(|(path, _)| {
-        context
-            .engine
-            .folding_ranges_for_response(&path, context.folding_options)
-            .map_err(internal_error)
-    });
-    context.respond_document(id, result, Vec::len)
+    let options = context.folding_options;
+    let params = (|| {
+        let params: FoldingRangeParams = serde_json::from_value(params)?;
+        Ok((file_path(&params.text_document.uri)?, options))
+    })();
+    context.single_file_query(
+        id,
+        params,
+        |engine, path, &options| engine.folding_ranges_for_response(path, options),
+        Vec::len,
+    )
 }
 
 fn workspace_symbols(context: &mut RequestContext<'_>, id: RequestId, params: Value) -> Result<()> {

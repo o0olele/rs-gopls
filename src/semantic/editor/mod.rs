@@ -30,8 +30,11 @@ pub(crate) struct EditorFoldingOptions {
     pub line_folding_only: bool,
 }
 
-pub(super) fn semantic_tokens_full(document: &DocumentSnapshot<'_>) -> SemanticTokens {
-    semantic_tokens::tokens(&Editor::new(document))
+pub(super) fn semantic_tokens_full<'w>(
+    document: &DocumentSnapshot<'_>,
+    context: Option<(&'w crate::workspace::Package, super::Resolver<'w, '_>)>,
+) -> anyhow::Result<SemanticTokens> {
+    semantic_tokens::tokens(&Editor::new(document), context)
 }
 
 pub(super) fn inlay_hints(
@@ -406,14 +409,23 @@ impl<'tree> Editor<'tree> {
         if node.kind() == "field_identifier" {
             return None;
         }
+        self.unqualified_symbol(node)
+    }
+
+    fn unqualified_symbol(&self, node: Node<'tree>) -> Option<Occurrence<'tree>> {
+        use SymbolKind::*;
+
         let name = self.text(node);
         if let Some(target) = self.lexical_name(node).or_else(|| self.file_name(name)) {
-            return Some(occurrence(
-                target,
-                self.declaration_kind(target)?,
-                self.parent(target)
+            return Some(Occurrence {
+                id: SymbolId::Declaration(target.start_byte()),
+                kind: self.declaration_kind(target)?,
+                declaration: target == node,
+                readonly: self
+                    .parent(target)
                     .is_some_and(|parent| parent.kind() == "const_spec"),
-            ));
+                default_library: false,
+            });
         }
         if self.ambiguous_file_name(name) {
             return None;
@@ -425,7 +437,14 @@ impl<'tree> Editor<'tree> {
             .imports
             .contains_key(name)
         {
-            return Some(occurrence(self.import_binding(name)?, Namespace, false));
+            let binding = self.import_binding(name)?;
+            return Some(Occurrence {
+                id: SymbolId::Declaration(binding.start_byte()),
+                kind: Namespace,
+                declaration: binding == node,
+                readonly: false,
+                default_library: false,
+            });
         }
         let (kind, readonly) = if is_predeclared_type(name) {
             (Type, false)

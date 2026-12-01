@@ -1,13 +1,14 @@
-"""Check single-file editor features over LSP."""
+"""Check editor features over LSP."""
 
 from contextlib import contextmanager
 import os
 import subprocess
+import time
 
 from check_goland_completion import DocumentText
-from check_goland_symbols import WORKSPACE, lsp_span
+from check_goland_symbols import DOCUMENT, WORKSPACE, lsp_span
 from lsp_harness import (
-    WORKSPACE_ENVIRONMENT, LspClient, PausedGoList, collect_responses, position_at,
+    WORKSPACE_ENVIRONMENT, LspClient, PausedGoList, collect_responses, next_message, position_at,
     response_detail, session, site, wait_for_response, write,
 )
 
@@ -49,18 +50,20 @@ def result_of(response):
     return response["result"]
 
 
-def editor_results(client, reference):
+def editor_results(client, reference, *, include_outline=False):
     document = {"textDocument": {"uri": reference.path.as_uri()}}
     requested_range = {
         "start": {"line": 0, "character": 0},
         "end": position_at(reference.text, len(reference.text)),
     }
-    requests = {
-        TOKENS: client.start_request(TOKENS, **document),
+    requests = {TOKENS: client.start_request(TOKENS, **document)}
+    if include_outline:
+        requests[DOCUMENT] = client.start_request(DOCUMENT, **document)
+    requests.update({
         HIGHLIGHTS: client.start_request(HIGHLIGHTS, **document, position=reference.cursor()),
         HINTS: client.start_request(HINTS, **document, range=requested_range),
         FOLDS: client.start_request(FOLDS, **document),
-    }
+    })
     responses = collect_responses(client, *requests.values())
     return {method: result_of(responses[request_id]) for method, request_id in requests.items()}
 
@@ -263,7 +266,7 @@ def check_unsaved_edits_and_did_close_revert(executable_path, root, timeout):
             return site(path, anchor, text)
 
         reference = at("_ = [[value]]")
-        results = editor_results(client, reference)
+        results = editor_results(client, reference, include_outline=True)
         tokens = validate_results(results, text)
         variable = at("var [[value]] =")
         modified = at(write_anchor)
@@ -303,7 +306,7 @@ def check_unsaved_edits_and_did_close_revert(executable_path, root, timeout):
         expect_equal("unsaved edit on disk", path.read_bytes(), original.encode("utf-8"))
 
         client.close_document(path)
-        restored = editor_results(client, site(path, "_ = [[value]]", original))
+        restored = editor_results(client, site(path, "_ = [[value]]", original), include_outline=True)
         for method, result in before.items():
             expect_equal(f"{method} after didClose", restored[method], result)
 
@@ -382,9 +385,102 @@ def check_zero_blocking_under_paused_go_list(executable_path, root, timeout):
         expect_no_extra_responses(client)
 
 
+def check_workspace_semantic_tokens(executable_path, root, timeout):
+    gate = PausedGoList(root / "control", timeout)
+    project = root / "project"
+    text = (
+        'package editor\nimport "example.test/editor/farm"\n'
+        "func use(room *Room) {\n"
+        "    farm.Register(RoomDBMgr_GetMe().GetFarmData)\n"
+        "    room.minStartNum = uint32(1)\n"
+        "    var mod *farm.Mod = farm.NewFarm()\n"
+        "    mod.InitBase()\n"
+        "}\n"
+    )
+    path = editor_source(project, text)
+    declarations = (
+        "package editor\ntype Room struct { minStartNum uint32 }\n"
+        "type DB struct{}\nfunc (*DB) GetFarmData() {}\n"
+        "func RoomDBMgr_GetMe() *DB { return nil }\n"
+    )
+    sibling = write(project / "room.go", declarations)
+    write(
+        project / "farm" / "farm.go",
+        "package farm\ntype Mod struct{}\nfunc (*Mod) InitBase() {}\n"
+        "func Register(f func()) {}\nfunc NewFarm() *Mod { return nil }\n",
+    )
+    client = LspClient(
+        [executable_path], project, timeout,
+        environment={**os.environ, **WORKSPACE_ENVIRONMENT, **gate.environment},
+    )
+    document = DocumentText(text)
+
+    def tokens():
+        return token_spans(client.request(TOKENS, textDocument={"uri": path.as_uri()}), document)
+
+    def expect(found, anchor, kind, modifiers=0):
+        expect_token(found, site(path, anchor, text), kind, modifiers)
+
+    try:
+        with gate.pause():
+            init = client.request(
+                "initialize", processId=os.getpid(), rootUri=project.as_uri(), workspaceFolders=client.folders,
+                initializationOptions={"diagnosticsTrigger": "Save"},
+                capabilities={
+                    "workspace": {"semanticTokens": {"refreshSupport": True}},
+                    "textDocument": {
+                        "semanticTokens": {
+                            "requests": {"full": True},
+                            "tokenTypes": TOKEN_TYPES,
+                            "tokenModifiers": TOKEN_MODIFIERS,
+                            "formats": ["relative"],
+                        },
+                    },
+                },
+            )
+            expect_capabilities(init["capabilities"])
+            client.notify("initialized")
+            client.open_document(path, text)
+            cold = tokens()
+            expect(cold, "func [[use]]", "function", DECLARATION)
+            expect(cold, "[[uint32]](1)", "type", DEFAULT_LIBRARY)
+            gate.wait_for_snapshot()
+
+        deadline = time.monotonic() + timeout
+        while next_message(client, deadline).get("method") != "workspace/semanticTokens/refresh":
+            pass
+
+        ready = tokens()
+        for anchor, kind, modifiers in [
+            ("*[[Room]]", "struct", 0),
+            ("[[farm]].Register", "namespace", 0),
+            ("farm.[[Register]]", "function", 0),
+            ("[[RoomDBMgr_GetMe]]()", "function", 0),
+            ("().[[GetFarmData]]", "method", 0),
+            ("room.[[minStartNum]]", "property", MODIFICATION),
+            ("*farm.[[Mod]]", "struct", 0),
+            ("farm.[[NewFarm]]", "function", 0),
+            ("mod.[[InitBase]]", "method", 0),
+        ]:
+            expect(ready, anchor, kind, modifiers)
+
+        client.open_document(sibling, declarations)
+        as_field = declarations.replace(
+            "struct{}\nfunc (*DB) GetFarmData() {}", "struct { GetFarmData func() }",
+        )
+        client.change_document(sibling, 2, as_field)
+        expect(tokens(), "().[[GetFarmData]]", "property")
+        client.close_document(sibling)
+        expect(tokens(), "().[[GetFarmData]]", "method")
+        client.shutdown()
+    finally:
+        client.close()
+
+
 CASES = (
     ("editor_capabilities_and_folding_negotiation", check_capabilities_and_folding_negotiation),
     ("editor_unsaved_edits_and_did_close_revert", check_unsaved_edits_and_did_close_revert),
     ("editor_utf16_crlf_non_bmp_and_malformed_syntax", check_utf16_crlf_non_bmp_and_malformed_syntax),
     ("editor_zero_blocking_under_paused_go_list", check_zero_blocking_under_paused_go_list),
+    ("editor_workspace_semantic_tokens", check_workspace_semantic_tokens),
 )

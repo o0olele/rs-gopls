@@ -1239,7 +1239,7 @@ fn source_names(
     Ok((navigation, diagnostics, editor))
 }
 
-fn implicit_import_name(path: &str) -> Option<&str> {
+pub(super) fn implicit_import_name(path: &str) -> Option<&str> {
     let mut parts = path.rsplit('/');
     let mut name = parts.next()?;
     if name.strip_prefix('v').is_some_and(|digits| {

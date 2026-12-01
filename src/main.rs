@@ -186,6 +186,12 @@ impl Running {
                     .as_ref()
                     .and_then(DiagnosticRefresh::deadline),
             )
+            .chain(
+                self.scheduler
+                    .semantic_refresh
+                    .as_ref()
+                    .and_then(scheduler::semantic_refresh::SemanticRefresh::deadline),
+            )
             .min()
     }
 
@@ -410,10 +416,13 @@ fn serve_state_with_times(
                         }
                     }
                     Message::Response(response) => {
-                        if let State::Running(running) = &mut state
-                            && let Some(refresh) = &mut running.diagnostic_refresh
-                        {
-                            refresh.response(&response);
+                        if let State::Running(running) = &mut state {
+                            if let Some(refresh) = &mut running.diagnostic_refresh {
+                                refresh.response(&response);
+                            }
+                            if let Some(refresh) = &mut running.scheduler.semantic_refresh {
+                                refresh.response(&response);
+                            }
                         }
                     }
                 }
@@ -484,6 +493,9 @@ fn serve_state_with_times(
                     running.workspace_loaded(connection, update)?;
                 }
                 running.collect_diagnostic_refresh(now);
+                if let Some(refresh) = &mut running.scheduler.semantic_refresh {
+                    refresh.advance(&mut running.engine, connection, now)?;
+                }
             }
             running
                 .scheduler
@@ -579,6 +591,13 @@ fn initialize(
         .and_then(|workspace| workspace.did_change_watched_files.as_ref())
         .is_some_and(|watches| watches.dynamic_registration == Some(true));
     let client_features = dispatch::ClientFeatures::from_initialize(&params);
+    let semantic_refresh = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.semantic_tokens.as_ref())
+        .and_then(|tokens| tokens.refresh_support)
+        == Some(true);
     let document = params.capabilities.text_document.as_ref();
     let pull = document.and_then(|d| d.diagnostic.as_ref()).is_some();
     let publish = document.and_then(|d| d.publish_diagnostics.as_ref());
@@ -631,6 +650,8 @@ fn initialize(
             }
         })
     });
+    let mut scheduler = Scheduler::with_diagnostic_mode(diagnostic_mode);
+    scheduler.semantic_refresh = semantic_refresh.then(Default::default);
     Ok((
         Running {
             typed_responses: None,
@@ -639,7 +660,7 @@ fn initialize(
             diagnostic_mode,
             diagnostic_refresh: (pull && refresh).then(DiagnosticRefresh::default),
             engine: Engine::with_environment(roots, environment),
-            scheduler: Scheduler::with_diagnostic_mode(diagnostic_mode),
+            scheduler,
         },
         result,
     ))

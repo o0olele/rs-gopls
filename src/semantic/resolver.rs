@@ -244,8 +244,12 @@ impl<'w, 'idx> Resolver<'w, 'idx> {
         }
     }
 
-    pub(super) fn memoize_implementation(&mut self) {
+    pub(super) fn memoize_symbols(&mut self) {
         self.symbols.get_or_insert_with(HashMap::new);
+    }
+
+    pub(super) fn memoize_implementation(&mut self) {
+        self.memoize_symbols();
         self.implementation_methods
             .get_or_insert_with(Default::default);
     }
@@ -611,8 +615,19 @@ impl<'w> Resolver<'w, '_> {
         if let Some((import, _)) = source.imported_package(self.workspace, from, identifier) {
             return Ok(Some((source.path.clone(), import.binding)));
         }
+        Ok(self
+            .unqualified_symbol(from, source, identifier)?
+            .map(ResolvedSymbol::location))
+    }
+
+    pub(super) fn unqualified_symbol(
+        &mut self,
+        from: &'w Package,
+        source: &Source,
+        identifier: &str,
+    ) -> Result<Option<ResolvedSymbol<'w>>> {
         if let Some(symbol) = self.find_symbol(from, identifier, None)? {
-            return Ok(Some(symbol.location()));
+            return Ok(Some(symbol));
         }
         if is_exported(identifier) {
             let mut found = None;
@@ -627,7 +642,7 @@ impl<'w> Resolver<'w, '_> {
                     if found.is_some() {
                         return Ok(None);
                     }
-                    found = Some(symbol.location());
+                    found = Some(symbol);
                 }
             }
             return Ok(found);

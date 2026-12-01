@@ -63,9 +63,13 @@ The server provides `textDocument/hover` and `textDocument/signatureHelp` (trigg
 
 `textDocument/documentSymbol` lists the current file's declarations in source order as a nested or flat outline, according to client capabilities. `workspace/symbol` searches active project and test packages by simple or qualified name and returns exact declaration locations. Both use unsaved editor buffers. [GoLand symbol baseline and benchmarks](docs/goland-symbols-baseline.md)
 
+## Semantic highlighting
+
+`textDocument/semanticTokens/full` classifies Go identifiers in the current buffer using declarations from the active package and its imports. While the package graph loads, the server returns the tokens it can resolve locally. Clients that advertise `workspace.semanticTokens.refreshSupport` receive a refresh request when workspace results become available.
+
 ## Single-file editor features
 
-The server provides semantic highlighting (`textDocument/semanticTokens/full`), document highlights for symbols and control flow (`textDocument/documentHighlight`), inlay hints (`textDocument/inlayHint`), and folding ranges (`textDocument/foldingRange`). All four use the current file, including unsaved edits. [GoLand single-file editor baseline](docs/goland-editor-baseline.md)
+Document highlights for symbols and control flow (`textDocument/documentHighlight`), inlay hints (`textDocument/inlayHint`), and folding ranges (`textDocument/foldingRange`) use the current file, including unsaved edits. [GoLand editor baseline](docs/goland-editor-baseline.md)
 
 ## Context completion
 

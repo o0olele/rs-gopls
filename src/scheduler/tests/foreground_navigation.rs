@@ -150,6 +150,96 @@ fn cold_package_replays_once_per_declaration_window() {
 }
 
 #[test]
+fn semantic_tokens_wait_for_a_shared_declaration_read_and_other_requests_still_finish() {
+    let project = TestProject::new();
+    let text = "package sample\nvar Use = Target\n";
+    let origin = project.write("a.go", text);
+    let dependency = project.write("dep.go", "package sample\nfunc Target() {}\n");
+    let mut session = Session::start(&project);
+    session.open(&origin, text);
+    install(&mut session, &project, &["a.go", "dep.go"]);
+    let (started, release, _) = block_load(&mut session, &dependency, CacheEvent::Read);
+    submit_counted_definition(&mut session, 1, &origin);
+    wait_for_load(&mut session, &started);
+    let doc = json!({ "textDocument": { "uri": path_uri(&origin).unwrap() } });
+    session.request(2, SemanticTokensFullRequest::METHOD, doc.clone());
+    assert!(
+        session.client.receiver.is_empty(),
+        "the shared read must finish before replying"
+    );
+    session.request(3, FoldingRangeRequest::METHOD, doc);
+    assert!(session.reply(3).result.is_some());
+    release.send(()).unwrap();
+    session.finish_searches();
+    assert!(session.reply(1).result.is_some());
+    let tokens = &session.reply(2).result.as_ref().unwrap()["data"];
+    assert!(
+        tokens
+            .as_array()
+            .unwrap()
+            .chunks_exact(5)
+            .any(|token| token[2] == 6 && token[3] == 8)
+    );
+}
+
+#[test]
+fn idle_test_view_install_does_not_invalidate_a_semantic_tokens_read() {
+    let project = TestProject::new();
+    let text = "package sample\nvar Use = Target\n";
+    let origin = project.write("a.go", text);
+    let dep = project.write("dep.go", "package sample\nfunc Target() {}\n");
+    let files = ["a.go", "dep.go"];
+    let mut session = Session::start(&project);
+    session.open(&origin, text);
+    let production = session.running().engine.workspace_load();
+    session.deliver(production, Ok(project.workspace(&files, false)));
+    let (load, at) = session.scheduler().prewarm.unwrap();
+    {
+        let running = session.running();
+        assert_eq!(
+            running.scheduler.take_workspace_load(&running.engine, at),
+            Some((load, TEST_VIEW_PREWARM))
+        );
+        running.scheduler.loading = Some(load);
+        running.scheduler.workspace_job = Some(WorkspaceJob {
+            cancel: CancelToken::default(),
+            test_prewarm: Some(TestPrewarm::Background),
+        });
+    }
+    let (started, release, _) = block_load(&mut session, &dep, CacheEvent::Read);
+    session.request(
+        1,
+        SemanticTokensFullRequest::METHOD,
+        json!({
+            "textDocument": { "uri": path_uri(&origin).unwrap() }
+        }),
+    );
+    wait_for_load(&mut session, &started);
+    session.deliver(load, Ok(project.workspace(&files, true)));
+    release.send(()).unwrap();
+    session.finish_searches();
+    let reply = session.reply(1);
+    assert!(
+        reply.error.is_none(),
+        "idle prewarming interrupted semantic tokens: {reply:?}"
+    );
+    assert!(reply.result.as_ref().unwrap()["data"].is_array());
+    let running = session.running();
+    let deferred = running
+        .scheduler
+        .take_deferred_test_view(&running.engine)
+        .expect("install after token delivery");
+    let State::Running(running) = &mut session.state else {
+        unreachable!()
+    };
+    running.workspace_loaded(&session.server, deferred).unwrap();
+    assert!(matches!(
+        running.engine.snapshot().active_graph(true),
+        QueryProgress::Ready(_)
+    ));
+}
+
+#[test]
 fn cold_declaration_batch_keeps_ordinal_order_and_shared_subscribers() {
     let project = TestProject::new();
     let origin_text = "package sample\nvar Use = Target\n";

@@ -17,6 +17,7 @@ pub(super) struct IoThreads {
 
 pub(super) struct NotificationTimes(Receiver<Instant>);
 
+#[derive(Clone)]
 pub(super) struct TypedResponses(Sender<EncodedResponse>);
 
 pub(super) struct EncodedResponse {
