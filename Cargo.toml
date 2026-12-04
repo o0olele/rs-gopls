@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "rs-gopls"
+version = "0.1.0"
+edition = "2024"
+description = "A Go language server written in Rust for code navigation and editing"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/o0olele/rs-gopls"
+homepage = "https://github.com/o0olele/rs-gopls"
+readme = "README.md"
+keywords = ["go", "gopls", "lsp", "language-server", "tree-sitter"]
+categories = ["development-tools", "command-line-utilities"]
+publish = false
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }.tar.gz"
+bin-dir = "{ name }-{ target }-v{ version }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.'cfg(windows)']
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }.zip"
+pkg-fmt = "zip"
+
+[[bin]]
+name = "rs-gopls"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+lsp-server = "0.7"
+lsp-types = "0.97"
+regex = { version = "1", default-features = false, features = ["unicode-gencat"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tree-sitter = "0.25"
+tree-sitter-go = "0.25"
+url = "2"

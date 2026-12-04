@@ -1,0 +1,350 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: '1.95.0'
+
+jobs:
+  prepare:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      is_prerelease: ${{ steps.tag.outputs.is_prerelease }}
+      commit: ${{ steps.source.outputs.commit }}
+      targets: ${{ steps.source.outputs.targets }}
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Validate tag syntax
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+
+          tag = os.environ["RELEASE_TAG"]
+          number = r"(?:0|[1-9][0-9]*)"
+          pattern = rf"v{number}\.{number}\.{number}(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+          match = re.fullmatch(pattern, tag)
+          pseudo = re.fullmatch(r"v[0-9]+\.(?:0\.0-|[0-9]+\.[0-9]+-(?:[^+]*\.)?0\.)[0-9]{14}-[A-Za-z0-9]+", tag)
+          if not match or pseudo:
+              raise SystemExit(f"Expected a release tag vX.Y.Z with an optional prerelease suffix, got {tag!r}")
+
+          prerelease = match[1] or ""
+          if any(part.isdigit() and len(part) > 1 and part.startswith("0") for part in prerelease.split(".")):
+              raise SystemExit("Numeric prerelease identifiers cannot have leading zeros")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"tag={tag}", file=output)
+              print(f"is_prerelease={str(bool(prerelease)).lower()}", file=output)
+          PY
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+      - name: Validate tagged source and define build targets
+        id: source
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+          if os.environ["RELEASE_TAG"] != f"v{version}":
+              raise SystemExit(f"Tag {os.environ['RELEASE_TAG']} does not match Cargo version {version}")
+
+          def commit_for(ref):
+              return subprocess.check_output(
+                  ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], text=True
+              ).strip()
+
+          commit = commit_for("HEAD")
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and commit != commit_for(os.environ["GITHUB_SHA"]):
+              raise SystemExit("Tag no longer points to the commit that triggered this workflow")
+
+          targets = [
+              ("ubuntu-24.04", "x86_64-unknown-linux-gnu", "tar.gz", "rs-gopls"),
+              ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "tar.gz", "rs-gopls"),
+              ("macos-15-intel", "x86_64-apple-darwin", "tar.gz", "rs-gopls"),
+              ("macos-15", "aarch64-apple-darwin", "tar.gz", "rs-gopls"),
+              ("windows-2025", "x86_64-pc-windows-msvc", "zip", "rs-gopls.exe"),
+              ("windows-11-arm", "aarch64-pc-windows-msvc", "zip", "rs-gopls.exe"),
+          ]
+          matrix = [
+              {"runner": runner, "target": target, "archive": archive, "binary": binary}
+              for runner, target, archive, binary in targets
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"commit={commit}", file=output)
+              print(f"targets={json.dumps(matrix, separators=(',', ':'))}", file=output)
+          PY
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.targets) }}
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Every runner builds the commit resolved from the validated tag.
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the Rust target
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$RUST_TARGET"
+      - name: Build native release
+        shell: bash
+        run: cargo build -p rs-gopls --release --locked --target "$RUST_TARGET"
+      - name: Verify version and stdio and package release
+        id: package
+        shell: bash
+        env:
+          ARCHIVE_FORMAT: ${{ matrix.archive }}
+          BINARY_NAME: ${{ matrix.binary }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import queue
+          import shutil
+          import subprocess
+          import tarfile
+          import tempfile
+          import threading
+          import time
+          import zipfile
+          from pathlib import Path
+
+          def collect_messages(stream, messages):
+              try:
+                  while line := stream.readline():
+                      headers = {}
+                      while line not in (b"\r\n", b"\n"):
+                          name, value = line.split(b":", 1)
+                          headers[name.lower()] = value.strip()
+                          line = stream.readline()
+                      size = int(headers[b"content-length"])
+                      body = stream.read(size)
+                      if len(body) != size:
+                          raise ValueError("Incomplete LSP response body")
+                      messages.put(json.loads(body))
+              except Exception as error:
+                  messages.put(error)
+              finally:
+                  messages.put(None)
+
+          def receive_response(messages, request_id):
+              deadline = time.monotonic() + 20
+              while (remaining := deadline - time.monotonic()) > 0:
+                  try:
+                      message = messages.get(timeout=remaining)
+                  except queue.Empty:
+                      break
+                  if isinstance(message, Exception):
+                      raise message
+                  if message is None:
+                      raise RuntimeError(f"Server closed stdout before LSP response {request_id}")
+                  if message.get("id") != request_id:
+                      continue
+                  if message.get("jsonrpc") != "2.0" or "error" in message or "result" not in message:
+                      raise RuntimeError(f"Invalid LSP response: {message!r}")
+                  return message["result"]
+              raise RuntimeError(f"Timed out waiting for LSP response {request_id}")
+
+          def send_message(stream, method, params=None, request_id=None):
+              message = {"jsonrpc": "2.0", "method": method}
+              if params is not None:
+                  message["params"] = params
+              if request_id is not None:
+                  message["id"] = request_id
+              body = json.dumps(message).encode("utf-8")
+              stream.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+              stream.flush()
+
+          def smoke_test(binary, expected_version):
+              version = subprocess.check_output([binary, "version", "-json"], timeout=15)
+              main = json.loads(version)["Main"]
+              if main.get("Path") != "rs-gopls" or main.get("Version") != expected_version:
+                  raise RuntimeError(f"Unexpected version response: {main!r}")
+
+              with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryFile() as stderr:
+                  process = subprocess.Popen(
+                      [binary], cwd=workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr
+                  )
+                  messages = queue.Queue()
+                  reader = threading.Thread(
+                      target=collect_messages, args=(process.stdout, messages), daemon=True
+                  )
+                  reader.start()
+                  try:
+                      send_message(process.stdin, "initialize", {
+                          "processId": os.getpid(),
+                          "rootUri": Path(workspace).as_uri(),
+                          "capabilities": {},
+                      }, request_id=1)
+                      initialized = receive_response(messages, 1)
+                      if not isinstance(initialized, dict) or not isinstance(initialized.get("capabilities"), dict):
+                          raise RuntimeError(f"Invalid initialize result: {initialized!r}")
+                      send_message(process.stdin, "initialized", {})
+                      send_message(process.stdin, "shutdown", request_id=2)
+                      if receive_response(messages, 2) is not None:
+                          raise RuntimeError("Expected a null LSP shutdown result")
+                      send_message(process.stdin, "exit")
+                      process.stdin.close()
+                      if process.wait(timeout=15) != 0:
+                          raise RuntimeError(f"Server exited with status {process.returncode}")
+                  except Exception as error:
+                      if process.poll() is None:
+                          process.kill()
+                      process.wait()
+                      stderr.seek(0)
+                      raise RuntimeError(f"{error}\nServer stderr:\n{stderr.read().decode(errors='replace')}") from error
+                  finally:
+                      reader.join(timeout=5)
+                      process.stdin.close()
+                      process.stdout.close()
+
+          metadata = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"]
+          ))
+          target = os.environ["RUST_TARGET"]
+          tag = os.environ["RELEASE_TAG"]
+          binary = os.environ["BINARY_NAME"]
+          archive_format = os.environ["ARCHIVE_FORMAT"]
+          executable = Path(metadata["target_directory"]) / target / "release" / binary
+          stem = f"rs-gopls-{target}-{tag}"
+          archive = Path("dist") / f"{stem}.{archive_format}"
+          archive.parent.mkdir(exist_ok=True)
+
+          with tempfile.TemporaryDirectory() as temporary:
+              stage = Path(temporary) / stem
+              stage.mkdir()
+              packaged_binary = stage / binary
+              shutil.copy2(executable, packaged_binary)
+              packaged_binary.chmod(0o755)
+              for name in ("LICENSE-MIT", "LICENSE-APACHE", "README.md"):
+                  shutil.copy2(name, stage / name)
+              smoke_test(packaged_binary, tag[1:])
+              if archive_format == "zip":
+                  with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as package:
+                      for entry in sorted(stage.iterdir()):
+                          package.write(entry, (Path(stem) / entry.name).as_posix())
+              else:
+                  with tarfile.open(archive, "w:gz") as package:
+                      package.add(stage, arcname=stem)
+
+          print(archive)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"archive={archive.as_posix()}", file=output)
+          PY
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rs-gopls-${{ matrix.target }}
+          path: ${{ steps.package.outputs.archive }}
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: rs-gopls-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Validate archives and write SHA256SUMS
+        env:
+          RELEASE_TARGETS: ${{ needs.prepare.outputs.targets }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          dist = Path("dist")
+          tag = os.environ["RELEASE_TAG"]
+          expected = {
+              f"rs-gopls-{entry['target']}-{tag}.{entry['archive']}"
+              for entry in json.loads(os.environ["RELEASE_TARGETS"])
+          }
+          actual = {path.name for path in dist.iterdir() if path.is_file()}
+          if len(expected) != 6 or actual != expected:
+              raise SystemExit(f"Unexpected release assets, missing {expected - actual}, extra {actual - expected}")
+          with (dist / "SHA256SUMS").open("w", encoding="utf-8", newline="\n") as checksums:
+              for name in sorted(expected):
+                  with (dist / name).open("rb") as archive:
+                      digest = hashlib.file_digest(archive, "sha256").hexdigest()
+                  print(f"{digest}  {name}", file=checksums)
+          PY
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RELEASE_TAG" --jq .sha)
+          if [[ "$tag_commit" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::Tag $RELEASE_TAG moved after this build"
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $RELEASE_TAG already exists. Existing assets were left untouched."
+            exit 1
+          fi
+          flags=(--repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes)
+          if [[ "$IS_PRERELEASE" == true ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" "${flags[@]}" dist/*

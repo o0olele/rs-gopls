@@ -1,0 +1,83 @@
+{
+  "build": "GO-263.7307.354",
+  "sdkHome": "$GOROOT",
+  "sdkVersion": "1.27.4",
+  "scope": "Project",
+  "editPrefix": "// GoLand symbol benchmark buffer edit\n",
+  "projects": [
+    {
+      "id": "fixture",
+      "root": "$WORKSPACE",
+      "context": "primary/outline.go",
+      "goWork": "go.work",
+      "outlineFiles": [
+        "primary/outline.go",
+        "primary/method.go",
+        "primary/outline_test.go",
+        "primary/external_test.go",
+        "secondary/more.go"
+      ],
+      "queries": [
+        {"id":"same-type","text":"Record","editFile":"primary/outline.go"},
+        {"id":"prefix","text":"rec","editFile":"primary/outline.go"},
+        {"id":"substring","text":"quest","editFile":"primary/method.go"},
+        {"id":"camel","text":"MHS","editFile":"primary/outline.go"},
+        {"id":"subsequence","text":"MkHTSrv","editFile":"primary/outline.go"},
+        {"id":"package-symbol","text":"symbols.Record","editFile":"primary/outline.go"},
+        {"id":"simple-method","text":"HandleRequest","editFile":"primary/method.go"},
+        {"id":"type-method","text":"Record.HandleRequest","editFile":"primary/method.go"},
+        {"id":"package-type-method","text":"symbols.Record.HandleRequest","editFile":"primary/method.go"},
+        {"id":"import-path-method","text":"example.test/symbols.Record.HandleRequest","editFile":"primary/method.go"},
+        {"id":"interface-method","text":"Handler.HandleRequest","editFile":"primary/outline.go"},
+        {"id":"qualified-interface-method","text":"symbols.Handler.HandleRequest","editFile":"primary/outline.go"},
+        {"id":"qualified-second-module","text":"example.test/second.MakeHTTPServer","editFile":"secondary/more.go"},
+        {"id":"same-name","text":"symbols.MakeHTTPServer","editFile":"primary/outline.go"},
+        {"id":"all-tests","text":"TestSymbol","editFile":"primary/outline_test.go"},
+        {"id":"internal-test","text":"symbols.TestSymbolInternal","editFile":"primary/outline_test.go"},
+        {"id":"external-test","text":"symbols_test.TestSymbolExternal","editFile":"primary/external_test.go"},
+        {"id":"init","text":"init","editFile":"primary/outline.go"},
+        {"id":"blank","text":"_","editFile":"primary/outline.go"},
+        {"id":"local-embed","text":"Embedded","editFile":"primary/outline.go"},
+        {"id":"pointer-embed","text":"Location","editFile":"primary/outline.go"},
+        {"id":"generic-embed","text":"Box","editFile":"primary/outline.go"},
+        {"id":"named-field","text":"X","editFile":"primary/outline.go"},
+        {"id":"qualified-field","text":"Record.X","editFile":"primary/outline.go"},
+        {"id":"interface-embed","text":"Base","editFile":"primary/outline.go"},
+        {"id":"inline-struct-field","text":"NestedField","editFile":"primary/outline.go"},
+        {"id":"inline-interface-method","text":"InlineMethod","editFile":"primary/outline.go"},
+        {"id":"alias","text":"clock","editFile":"primary/outline.go"},
+        {"id":"local-variable","text":"localOnly","editFile":"primary/outline.go"},
+        {"id":"type-parameter","text":"T","editFile":"primary/outline.go"},
+        {"id":"vendor","text":"VendorOnlySymbol","editFile":"primary/outline.go"},
+        {"id":"sdk","text":"MarshalIndent","editFile":"primary/outline.go"},
+        {"id":"first-iota","text":"First","editFile":"primary/outline.go"},
+        {"id":"implicit-iota","text":"Fourth","editFile":"primary/outline.go"},
+        {"id":"utf16-after-emoji","text":"AfterEmoji","editFile":"primary/outline.go"},
+        {"id":"empty","text":"","editFile":"primary/outline.go"}
+      ],
+      "scopeWitnesses": [
+        {"path":"vendor/example.test/dependency/external.go","name":"VendorOnlySymbol"},
+        {"path":"src/encoding/json/encode.go","name":"MarshalIndent","sdk":true}
+      ],
+      "contributorProbes": [
+        {"scope":"Project","name":"init"},
+        {"scope":"Project","name":"_"},
+        {"scope":"Project","name":"Embedded"},
+        {"scope":"Project","name":"Location"},
+        {"scope":"Project","name":"Box"},
+        {"scope":"Project","name":"Base"},
+        {"scope":"Project","name":"clock"},
+        {"scope":"Project","name":"localOnly"},
+        {"scope":"Project","name":"T"},
+        {"scope":"Project","name":"Record"},
+        {"scope":"Project","name":"MakeHTTPServer"},
+        {"scope":"Project","name":"TestSymbolInternal"},
+        {"scope":"Project","name":"TestSymbolExternal"},
+        {"scope":"Project","name":"VendorOnlySymbol"},
+        {"scope":"All","name":"VendorOnlySymbol"},
+        {"scope":"Project","name":"MarshalIndent"},
+        {"scope":"All","name":"MarshalIndent"}
+      ]
+    }
+  ]
+}
