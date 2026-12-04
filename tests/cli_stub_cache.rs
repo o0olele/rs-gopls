@@ -33,6 +33,7 @@ const LOCAL_EDITED: &str =
     "package local\nfunc OnlyHere() int {\n\n\tlocalValue := 12\n\treturn localValue\n}\n";
 const DEP_SOURCE: &str = "package stubdep\n\nfunc OnlyThere() int { return 23 }\n";
 const DEP_MOD: &str = "module example.test/stubdep\n\ngo 1.22\n";
+const PROBE_SOURCE: &str = "package probe\nvar graphReady = 1\nvar _ = graphReady\n";
 const STUB_SCHEMA: u16 = 5;
 
 struct Project {
@@ -74,6 +75,7 @@ impl Project {
             root,
         };
         write(&project.app, APP_SOURCE);
+        write(&project.graph_probe(), PROBE_SOURCE);
         write(&project.local, LOCAL_SOURCE);
         write(
             &project.tagged,
@@ -118,6 +120,10 @@ impl Project {
                 .any(|pkg| pkg == "example.test/stubdep")
         );
         project
+    }
+
+    fn graph_probe(&self) -> PathBuf {
+        self.root.join("app/probe/ready_test.go")
     }
 
     fn targets(&self) -> [&Path; 3] {
@@ -220,7 +226,32 @@ impl Client {
         );
         client.notify("initialized", json!({}));
         client.open(&project.app, APP_SOURCE, 1);
+        client.wait_for_test_graph(project);
         client
+    }
+
+    fn wait_for_test_graph(&mut self, project: &Project) {
+        // A package-level reference in a test-only package requires the test
+        // graph without building package indexes for the cache targets below.
+        let probe = project.graph_probe();
+        let mut params = definition_params(&probe, PROBE_SOURCE, "graphReady");
+        params["context"] = json!({"includeDeclaration": true});
+        let result = self.request(0, "textDocument/references", params);
+        let locations = result.as_array().expect("test graph probe locations");
+        assert_eq!(locations.len(), 2, "{result}");
+        for (line, character) in [(1, 4), (2, 8)] {
+            let location = locations
+                .iter()
+                .find(|location| location["range"]["start"]["line"] == line)
+                .expect("missing test graph probe reference");
+            assert_location(
+                location.clone(),
+                &probe,
+                line,
+                character,
+                "graphReady".len(),
+            );
+        }
     }
 
     fn open(&mut self, path: &Path, text: &str, version: i32) {
@@ -513,15 +544,18 @@ fn warm_records(project: &Project, sdk_line: usize) {
             return;
         }
 
-        // Best-effort publication can skip a full queue. Retry the warm
-        // session only when the server reports an actual admission drop.
+        // Publication is best effort. Pending work can be skipped before
+        // queue admission, and shutdown only waits a bounded time for writes.
+        // Start a fresh session to reoffer missing records. Require the actual
+        // file and package records before any restart assertions run.
         let storage = rows.iter().find(|row| row["event"] == "stub_cache_storage");
+        let flush_incomplete = rows
+            .iter()
+            .any(|row| row["event"] == "stub_cache_flush_incomplete");
         assert!(
-            attempt < 2
-                && storage
-                    .and_then(|row| row["queue_dropped"].as_u64())
-                    .is_some_and(|drops| drops > 0),
-            "missing file records {missing:?}, local package published {package_published}. Storage: {storage:?}",
+            attempt < 2,
+            "missing file records {missing:?}, local package published {package_published}. \
+             Flush incomplete: {flush_incomplete}. Storage: {storage:?}",
         );
     }
 }

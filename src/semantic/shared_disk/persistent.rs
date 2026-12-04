@@ -353,8 +353,10 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn flush() {
-    if let Some(Some(store)) = STORE.get() {
-        store.flush(Duration::from_millis(1200));
+    if let Some(Some(store)) = STORE.get()
+        && !store.flush(Duration::from_millis(1200))
+    {
+        crate::telemetry::event!("stub_cache_flush_incomplete", {});
     }
 }
 
