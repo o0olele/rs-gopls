@@ -334,7 +334,14 @@ jobs:
           RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
-          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RELEASE_TAG" --jq .sha)
+          encoded_ref=$(python - <<'PY'
+          import os
+          from urllib.parse import quote
+
+          print(quote("refs/tags/" + os.environ["RELEASE_TAG"], safe=""))
+          PY
+          )
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$encoded_ref" --jq .sha)
           if [[ "$tag_commit" != "$RELEASE_COMMIT" ]]; then
             echo "::error::Tag $RELEASE_TAG moved after this build"
             exit 1
