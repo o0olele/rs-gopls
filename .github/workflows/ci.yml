@@ -18,18 +18,19 @@ env:
   RUSTUP_TOOLCHAIN: '1.95.0'
 
 jobs:
-  rust:
-    name: Rust (${{ matrix.os }})
+  check:
+    name: Rust and Go (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: [ubuntu-24.04, macos-26, windows-2025]
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: actions/setup-go@v6
+        id: setup-go
         with:
           go-version: '1.25.x'
           cache: false
@@ -51,22 +52,10 @@ jobs:
         run: cargo check -p rs-gopls --locked
       - name: Test Rust package
         run: cargo test -p rs-gopls --locked
-
-  go-launcher:
-    name: Go launcher (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.25.x'
-          cache: false
-      - run: go vet ./cmd/...
-      - run: go test -v ./cmd/...
-      - run: go build ./cmd/rs-gopls
+      - name: Check Go launcher
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+        shell: bash
+        run: |
+          go vet ./cmd/...
+          go test -v ./cmd/...
+          go build ./cmd/rs-gopls
