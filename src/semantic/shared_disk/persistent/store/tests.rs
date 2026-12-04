@@ -7,22 +7,14 @@ use crate::semantic::shared_disk::persistent::codec::encode_record;
 const WAIT: Duration = Duration::from_secs(10);
 const FIXTURE_ROOT: &str = "RS_GOPLS_TEST_STUB_STORE_ROOT";
 const FIXTURE_MODE: &str = "RS_GOPLS_TEST_STUB_STORE_MODE";
-static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
     fn new() -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "rs-gopls-stub-store-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_DIRECTORY.fetch_add(1, Relaxed),
-        ));
-        Self(crate::test_support::create_test_directory(directory))
+        Self(crate::test_support::create_test_directory(
+            "rs-gopls-stub-store",
+        ))
     }
 }
 

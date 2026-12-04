@@ -1,8 +1,11 @@
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{fs, io};
 
-pub(crate) fn create_test_directory(path: PathBuf) -> PathBuf {
-    fs::create_dir(&path).unwrap();
+pub(crate) fn create_test_directory(prefix: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let prefix = format!("{prefix}-{}", std::process::id());
+    let path = reserve_directory(&std::env::temp_dir(), &prefix, &NEXT);
     // Go and filesystem lookups can expand aliases in the system temp path.
     let canonical = path.canonicalize().unwrap_or_else(|error| {
         let _ = fs::remove_dir(&path);
@@ -11,6 +14,18 @@ pub(crate) fn create_test_directory(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     let canonical = ordinary_windows_path(canonical);
     canonical
+}
+
+pub(super) fn reserve_directory(parent: &Path, prefix: &str, next: &AtomicUsize) -> PathBuf {
+    loop {
+        let suffix = next.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{prefix}-{suffix}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("creating test directory {}: {error}", path.display()),
+        }
+    }
 }
 
 #[cfg(windows)]

@@ -1,7 +1,5 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
@@ -106,18 +104,8 @@ pub(crate) struct TestProject {
 
 impl TestProject {
     pub(crate) fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "rs-gopls-symbols-{}-{nonce}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
         Self {
-            root: create_test_directory(root),
+            root: create_test_directory("rs-gopls-symbols"),
         }
     }
 
@@ -147,6 +135,23 @@ impl Drop for TestProject {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn test_directories_skip_occupied_names() {
+    use std::sync::atomic::AtomicUsize;
+
+    let project = TestProject::new();
+    let existing = project.write("fixture-0/keep", "existing fixture");
+    let next = AtomicUsize::new(0);
+
+    let first = directory::reserve_directory(&project.root, "fixture", &next);
+    let second = directory::reserve_directory(&project.root, "fixture", &next);
+
+    assert_eq!(first, project.root.join("fixture-1"));
+    assert_eq!(second, project.root.join("fixture-2"));
+    assert!(first.is_dir() && second.is_dir());
+    assert_eq!(fs::read_to_string(existing).unwrap(), "existing fixture");
 }
 
 #[cfg(windows)]

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use lsp_server::{Message, Notification, Request, RequestId};
 use serde_json::{Value, json};
@@ -104,12 +104,7 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
     const LARGE: &str = "private-large-telemetry.go";
     const REQUEST: &str = "private-completion-id";
     const CANARY: &str = "private_stdio_source";
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("rs-gopls-stdio-{nonce}"));
-    let project = Project(test_directory::create_test_directory(root));
+    let project = Project(test_directory::create_test_directory("rs-gopls-stdio"));
     fs::write(
         project.0.join("go.mod"),
         "module example.test/stdio\n\ngo 1.22\n",

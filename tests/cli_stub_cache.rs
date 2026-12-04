@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use lsp_server::{Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
@@ -48,13 +48,7 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("rs-gopls-stubs-{}-{nonce}", std::process::id()));
-        let root = test_directory::create_test_directory(root);
+        let root = test_directory::create_test_directory("rs-gopls-stubs");
         let mut go = Command::new("go");
         configure_go(&mut go, &root, false);
         let sdk = go.args(["env", "GOROOT"]).output().unwrap();
