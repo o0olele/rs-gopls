@@ -48,6 +48,41 @@ func TestReleaseVersion(t *testing.T) {
 	}
 }
 
+func TestReleaseTargetFor(t *testing.T) {
+	tests := []struct {
+		goos   string
+		goarch string
+		want   releaseTarget
+	}{
+		{"linux", "amd64", releaseTarget{"x86_64-unknown-linux-gnu", ".tar.gz", "rs-gopls"}},
+		{"linux", "arm64", releaseTarget{"aarch64-unknown-linux-gnu", ".tar.gz", "rs-gopls"}},
+		{"darwin", "arm64", releaseTarget{"aarch64-apple-darwin", ".tar.gz", "rs-gopls"}},
+		{"windows", "amd64", releaseTarget{"x86_64-pc-windows-msvc", ".zip", "rs-gopls.exe"}},
+		{"windows", "arm64", releaseTarget{"aarch64-pc-windows-msvc", ".zip", "rs-gopls.exe"}},
+	}
+	if len(releaseTargets) != len(tests) {
+		t.Fatalf("got %d prebuilt platforms, want %d", len(releaseTargets), len(tests))
+	}
+	for _, test := range tests {
+		t.Run(test.goos+"/"+test.goarch, func(t *testing.T) {
+			got, err := releaseTargetFor(test.goos, test.goarch)
+			if err != nil || got != test.want {
+				t.Fatalf("got %+v, %v; want %+v", got, err, test.want)
+			}
+		})
+	}
+
+	got, err := releaseTargetFor("darwin", "amd64")
+	if err == nil || got != (releaseTarget{}) {
+		t.Fatalf("Intel macOS resolved to %+v, %v; want an unsupported-platform error", got, err)
+	}
+	for _, hint := range []string{"darwin/amd64", "Apple Silicon", "cargo install --locked --path .", "RS_GOPLS_BIN"} {
+		if !strings.Contains(err.Error(), hint) {
+			t.Errorf("error %q is missing %q", err, hint)
+		}
+	}
+}
+
 func TestVersionProbeWorksOffline(t *testing.T) {
 	t.Setenv("RS_GOPLS_BIN", "")
 	t.Setenv("RS_GOPLS_VERSION", "v0.2.3-rc.1")

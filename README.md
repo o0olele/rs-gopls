@@ -24,9 +24,9 @@ rs-gopls version
 
 Put the Go bin directory on `PATH`. The lightweight launcher downloads the exact Release for its tag and platform, verifies `SHA256SUMS`, and caches the executable. Use `@vX.Y.Z` to pin a version. Version probes work offline.
 
-**Prebuilt.** Download a [GitHub Release](https://github.com/o0olele/rs-gopls/releases) for Linux (GNU), macOS or Windows (MSVC), each in x64 and ARM64. Compare the archive's digest with `SHA256SUMS` before extracting `rs-gopls-<target>-<tag>.tar.gz`, or `.zip` on Windows.
+**Prebuilt.** [GitHub Releases](https://github.com/o0olele/rs-gopls/releases) provide archives for Linux (GNU, x64 and ARM64), macOS (Apple Silicon, ARM64), and Windows (MSVC, x64 and ARM64). Compare the archive's digest with `SHA256SUMS` before extracting `rs-gopls-<target>-<tag>.tar.gz`, or `.zip` on Windows.
 
-**Cargo.** Run `cargo install --locked --path .` from a checkout. To install from a published tag, run `cargo install --locked --git https://github.com/o0olele/rs-gopls --tag vX.Y.Z rs-gopls`. Before the first Release, use the local checkout.
+**Cargo.** Run `cargo install --locked --path .` from a checkout. To install from a published tag, run `cargo install --locked --git https://github.com/o0olele/rs-gopls --tag vX.Y.Z rs-gopls`. These commands build from source and can be used on Intel Macs. Before the first Release, use the local checkout.
 
 <details>
 <summary>Launcher environment</summary>

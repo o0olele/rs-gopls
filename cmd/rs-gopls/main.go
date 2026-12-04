@@ -35,10 +35,19 @@ type releaseTarget struct {
 var releaseTargets = map[string]releaseTarget{
 	"linux/amd64":   {"x86_64-unknown-linux-gnu", ".tar.gz", "rs-gopls"},
 	"linux/arm64":   {"aarch64-unknown-linux-gnu", ".tar.gz", "rs-gopls"},
-	"darwin/amd64":  {"x86_64-apple-darwin", ".tar.gz", "rs-gopls"},
 	"darwin/arm64":  {"aarch64-apple-darwin", ".tar.gz", "rs-gopls"},
 	"windows/amd64": {"x86_64-pc-windows-msvc", ".zip", "rs-gopls.exe"},
 	"windows/arm64": {"aarch64-pc-windows-msvc", ".zip", "rs-gopls.exe"},
+}
+
+func releaseTargetFor(goos, goarch string) (releaseTarget, error) {
+	if target, ok := releaseTargets[goos+"/"+goarch]; ok {
+		return target, nil
+	}
+	if goos == "darwin" && goarch == "amd64" {
+		return releaseTarget{}, errors.New("no prebuilt release for darwin/amd64; macOS archives require Apple Silicon (ARM64). Build from a checkout with 'cargo install --locked --path .' and set RS_GOPLS_BIN to the installed executable")
+	}
+	return releaseTarget{}, fmt.Errorf("no release for %s/%s; set RS_GOPLS_BIN to a local rs-gopls executable", goos, goarch)
 }
 
 func main() {
@@ -74,9 +83,9 @@ func run(args []string, stdout, stderr io.Writer) (int, error) {
 		return 0, nil
 	}
 
-	target, ok := releaseTargets[runtime.GOOS+"/"+runtime.GOARCH]
-	if !ok {
-		return 1, fmt.Errorf("no release for %s/%s; set RS_GOPLS_BIN to a local rs-gopls executable", runtime.GOOS, runtime.GOARCH)
+	target, err := releaseTargetFor(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return 1, err
 	}
 	cacheDir := os.Getenv("RS_GOPLS_CACHE_DIR")
 	if cacheDir == "" {

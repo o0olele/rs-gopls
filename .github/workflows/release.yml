@@ -92,8 +92,7 @@ jobs:
           targets = [
               ("ubuntu-24.04", "x86_64-unknown-linux-gnu", "tar.gz", "rs-gopls"),
               ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "tar.gz", "rs-gopls"),
-              ("macos-15-intel", "x86_64-apple-darwin", "tar.gz", "rs-gopls"),
-              ("macos-15", "aarch64-apple-darwin", "tar.gz", "rs-gopls"),
+              ("macos-26", "aarch64-apple-darwin", "tar.gz", "rs-gopls"),
               ("windows-2025", "x86_64-pc-windows-msvc", "zip", "rs-gopls.exe"),
               ("windows-11-arm", "aarch64-pc-windows-msvc", "zip", "rs-gopls.exe"),
           ]
@@ -320,7 +319,7 @@ jobs:
               for entry in json.loads(os.environ["RELEASE_TARGETS"])
           }
           actual = {path.name for path in dist.iterdir() if path.is_file()}
-          if len(expected) != 6 or actual != expected:
+          if len(expected) != 5 or actual != expected:
               raise SystemExit(f"Unexpected release assets, missing {expected - actual}, extra {actual - expected}")
           with (dist / "SHA256SUMS").open("w", encoding="utf-8", newline="\n") as checksums:
               for name in sorted(expected):

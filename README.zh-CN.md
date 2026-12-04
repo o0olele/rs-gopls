@@ -24,9 +24,9 @@ rs-gopls version
 
 将 Go 的 bin 目录加入 `PATH`。轻量启动器按 tag 和平台下载对应的 Release，校验 `SHA256SUMS` 后缓存可执行文件。使用 `@vX.Y.Z` 固定版本。版本探测支持离线运行。
 
-**预编译归档。** 从 [GitHub Releases](https://github.com/o0olele/rs-gopls/releases) 下载 Linux（GNU）、macOS 或 Windows（MSVC）的 x64 或 ARM64 归档。核对 `SHA256SUMS` 后解压 `rs-gopls-<target>-<tag>.tar.gz`，Windows 使用 `.zip`。
+**预编译归档。** [GitHub Releases](https://github.com/o0olele/rs-gopls/releases) 提供 Linux（GNU，x64 和 ARM64）、macOS（Apple Silicon，ARM64）及 Windows（MSVC，x64 和 ARM64）归档。核对 `SHA256SUMS` 后解压 `rs-gopls-<target>-<tag>.tar.gz`，Windows 使用 `.zip`。
 
-**Cargo。** 在仓库检出中运行 `cargo install --locked --path .`。也可从已发布的 tag 安装，运行 `cargo install --locked --git https://github.com/o0olele/rs-gopls --tag vX.Y.Z rs-gopls`。首个 Release 发布前可用本地检出安装。
+**Cargo。** 在仓库检出中运行 `cargo install --locked --path .`。也可从已发布的 tag 安装，运行 `cargo install --locked --git https://github.com/o0olele/rs-gopls --tag vX.Y.Z rs-gopls`。Intel Mac 可用上述命令从源码构建。首个 Release 发布前可用本地检出安装。
 
 <details>
 <summary>启动器环境变量</summary>
