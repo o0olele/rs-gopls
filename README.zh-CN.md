@@ -160,3 +160,5 @@ language-servers = ["rs-gopls"]
 **其他客户端。** 通过 stdio 无参启动 `rs-gopls`。工作区根目录可使用 Go 模块、`go.work` 所在目录或 GOPATH 项目。
 
 **日志。** 在服务端启动环境中将 `RS_GOPLS_LOG_FILE` 指向可写路径。设置 `RS_GOPLS_LOG_VERBOSE=1` 可增加日志详情。
+
+**大文件内存。** 在服务端启动环境中设置 `RS_GOPLS_LARGE_FILE_MEMORY_OPT=1`。默认关闭，只有 `1` 会启用。该选项可减少处理至少 512 KiB 的 Go 文件时的内存占用，例如省略符合条件且主体至少 256 KiB 的标量数组或切片字面量内部的语法节点，适合生成的字节表等数据。

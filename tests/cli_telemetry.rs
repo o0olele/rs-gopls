@@ -9,6 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lsp_server::{Message, Notification, Request, RequestId};
 use serde_json::{Value, json};
 
+#[path = "../src/test_support/directory.rs"]
+mod test_directory;
+
 struct Client {
     child: Child,
     input: ChildStdin,
@@ -105,8 +108,8 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let project = Project(std::env::temp_dir().join(format!("rs-gopls-stdio-{nonce}")));
-    fs::create_dir(&project.0).unwrap();
+    let root = std::env::temp_dir().join(format!("rs-gopls-stdio-{nonce}"));
+    let project = Project(test_directory::create_test_directory(root));
     fs::write(
         project.0.join("go.mod"),
         "module example.test/stdio\n\ngo 1.22\n",

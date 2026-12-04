@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 
 use crate::workspace::Workspace;
 
+mod directory;
+
+pub(crate) use directory::create_test_directory;
+
 pub(crate) struct TestSession {
     server: Connection,
     client: Connection,
@@ -112,8 +116,9 @@ impl TestProject {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
         ));
-        fs::create_dir(&root).unwrap();
-        Self { root }
+        Self {
+            root: create_test_directory(root),
+        }
     }
 
     pub(crate) fn write(&self, name: &str, text: &str) -> PathBuf {
@@ -141,5 +146,17 @@ impl TestProject {
 impl Drop for TestProject {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_fixture_paths_preserve_case_without_verbatim_prefixes() {
+    for (input, expected) in [
+        (r"\\?\C:\Tests\Étage", r"C:\Tests\Étage"),
+        (r"\\?\UNC\Server\Share\Étage", r"\\Server\Share\Étage"),
+    ] {
+        let ordinary = directory::ordinary_windows_path(input.into());
+        assert_eq!(ordinary.as_os_str(), expected);
     }
 }

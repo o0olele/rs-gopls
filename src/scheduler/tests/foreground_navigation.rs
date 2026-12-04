@@ -182,8 +182,10 @@ fn semantic_tokens_wait_for_a_shared_declaration_read_and_other_requests_still_f
     );
 }
 
-#[test]
-fn idle_test_view_install_does_not_invalidate_a_semantic_tokens_read() {
+fn query_during_idle_test_view_install(
+    method: &str,
+    params: impl FnOnce(&Path) -> Value,
+) -> (Value, PathBuf) {
     let project = TestProject::new();
     let text = "package sample\nvar Use = Target\n";
     let origin = project.write("a.go", text);
@@ -207,13 +209,7 @@ fn idle_test_view_install_does_not_invalidate_a_semantic_tokens_read() {
         });
     }
     let (started, release, _) = block_load(&mut session, &dep, CacheEvent::Read);
-    session.request(
-        1,
-        SemanticTokensFullRequest::METHOD,
-        json!({
-            "textDocument": { "uri": path_uri(&origin).unwrap() }
-        }),
-    );
+    session.request(1, method, params(&origin));
     wait_for_load(&mut session, &started);
     session.deliver(load, Ok(project.workspace(&files, true)));
     release.send(()).unwrap();
@@ -221,14 +217,14 @@ fn idle_test_view_install_does_not_invalidate_a_semantic_tokens_read() {
     let reply = session.reply(1);
     assert!(
         reply.error.is_none(),
-        "idle prewarming interrupted semantic tokens: {reply:?}"
+        "idle prewarming interrupted {method}: {reply:?}"
     );
-    assert!(reply.result.as_ref().unwrap()["data"].is_array());
+    let result = reply.result.clone().unwrap();
     let running = session.running();
     let deferred = running
         .scheduler
         .take_deferred_test_view(&running.engine)
-        .expect("install after token delivery");
+        .expect("install after the foreground reply");
     let State::Running(running) = &mut session.state else {
         unreachable!()
     };
@@ -237,6 +233,30 @@ fn idle_test_view_install_does_not_invalidate_a_semantic_tokens_read() {
         running.engine.snapshot().active_graph(true),
         QueryProgress::Ready(_)
     ));
+    (result, dep)
+}
+
+#[test]
+fn idle_test_view_install_does_not_invalidate_a_definition_read() {
+    let (result, target) = query_during_idle_test_view_install(GotoDefinition::METHOD, |origin| {
+        position(origin, 1, 10)
+    });
+    assert_eq!(
+        result,
+        json!({
+            "uri": path_uri(&target).unwrap(),
+            "range": {"start": {"line": 1, "character": 5}, "end": {"line": 1, "character": 11}}
+        })
+    );
+}
+
+#[test]
+fn idle_test_view_install_does_not_invalidate_a_semantic_tokens_read() {
+    let (result, _) = query_during_idle_test_view_install(
+        SemanticTokensFullRequest::METHOD,
+        |origin| json!({"textDocument": {"uri": path_uri(origin).unwrap()}}),
+    );
+    assert!(result["data"].is_array());
 }
 
 #[test]
@@ -309,13 +329,19 @@ fn cold_declaration_batch_reports_an_error_before_a_later_match() {
     let project = TestProject::new();
     let text = "package sample\nvar Use = Target\n";
     let origin = project.write("a.go", text);
-    std::fs::write(project.root.join("b.go"), [0xff]).unwrap();
+    let unreadable = project.root.join("b.go");
+    std::fs::write(&unreadable, [0xff]).unwrap();
     project.write("c.go", "package sample\nvar Target int\n");
     let mut session = Session::start(&project);
     session.open(&origin, text);
     install(&mut session, &project, &["a.go", "b.go", "c.go"]);
-
+    let (started, release, _) = block_load(&mut session, &unreadable, CacheEvent::Read);
     let runs = submit_counted_definition(&mut session, 1, &origin);
+    wait_for_load(&mut session, &started);
+    session.count(1);
+    assert_eq!(runs.get(), 1);
+
+    release.send(()).unwrap();
     session.finish_searches();
     assert_eq!(runs.get(), 2);
     let error = session.reply(1).error.as_ref().unwrap();

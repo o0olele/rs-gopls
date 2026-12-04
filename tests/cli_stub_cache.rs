@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+#[path = "../src/test_support/directory.rs"]
+mod test_directory;
+
 const APP_SOURCE: &str = "package app
 import (
     \"errors\"
@@ -50,7 +53,7 @@ impl Project {
             .as_nanos();
         let root =
             std::env::temp_dir().join(format!("rs-gopls-stubs-{}-{nonce}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let root = test_directory::create_test_directory(root);
         let mut go = Command::new("go");
         configure_go(&mut go, &root, false);
         let sdk = go.args(["env", "GOROOT"]).output().unwrap();

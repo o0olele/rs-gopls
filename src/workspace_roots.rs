@@ -489,12 +489,16 @@ impl GoBuildEnvironment {
 }
 
 fn directory_key(path: &Path) -> PathBuf {
-    if let Ok(canonical) = path.canonicalize() {
-        return path_key(&canonical);
-    }
-    // GOPATH entries need not exist yet. Normalize their absolute path components.
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
+    // GOPATH entries need not exist yet. Resolve aliases in the longest
+    // existing prefix before normalizing the rest of the path lexically.
+    let (suffix, mut normalized) = path
+        .ancestors()
+        .find_map(|ancestor| {
+            let canonical = ancestor.canonicalize().ok()?;
+            Some((path.strip_prefix(ancestor).ok()?, canonical))
+        })
+        .unwrap_or_else(|| (path, PathBuf::new()));
+    for component in suffix.components() {
         match component {
             Component::ParentDir => {
                 normalized.pop();
@@ -676,6 +680,31 @@ mod tests {
             assert!(!build.use_module_auto(unmatched), "{}", unmatched.display());
         }
         assert!(build.use_module_auto(&first.join("missing/../src/")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_gopath_fallback_resolves_an_alias_above_missing_entries() {
+        let project = TestProject::new();
+        let directory = project.root.join("actual");
+        fs::create_dir(&directory).unwrap();
+        let alias = project.root.join("alias");
+        std::os::unix::fs::symlink(&directory, &alias).unwrap();
+
+        let entry = alias.join("outer").join("inner");
+        assert_eq!(directory_key(&entry), directory.join("outer/inner"));
+        assert_eq!(
+            directory_key(&entry.join("../other")),
+            directory.join("outer/other")
+        );
+
+        let build = GoBuildEnvironment {
+            gopath: alias.join("future").to_str().unwrap().into(),
+            ..GoBuildEnvironment::default()
+        };
+        assert!(build.use_module_auto(&directory));
+        assert!(build.use_module_auto(&directory.join("future/src/pkg")));
+        assert!(!build.use_module_auto(&directory.join("future-other")));
     }
 
     #[test]

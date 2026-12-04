@@ -737,6 +737,11 @@ struct NavigationQuery {
 }
 
 impl DeferredQuery for NavigationQuery {
+    fn blocks_test_prewarm(&self) -> bool {
+        // A suspended navigation query is still using the current package graph.
+        true
+    }
+
     fn run(&self, engine: &mut Engine) -> Result<RequestProgress> {
         Ok(match self.operation {
             NavigationOperation::Definition(kind) => adapt(

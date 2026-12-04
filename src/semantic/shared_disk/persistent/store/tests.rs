@@ -22,8 +22,7 @@ impl TestDirectory {
                 .as_nanos(),
             NEXT_DIRECTORY.fetch_add(1, Relaxed),
         ));
-        fs::create_dir(&directory).unwrap();
-        Self(directory)
+        Self(crate::test_support::create_test_directory(directory))
     }
 }
 
