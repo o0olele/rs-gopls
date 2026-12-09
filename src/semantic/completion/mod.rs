@@ -294,7 +294,7 @@ impl EngineSnapshot<'_> {
                 trace.checkpoint("local_candidates", cancelled);
             }
             check_optional_cancelled(cancelled)?;
-            let mut resolver = self.resolver_with_completion(workspace, Some(&mut request));
+            let mut resolver = self.completion_resolver(workspace, &mut request);
             let graph = package.map(|package| (&mut resolver, package));
             let collection = candidates::collect(
                 &document, source, anchor, site, &probe, graph, caps, cancelled, trace,

@@ -794,6 +794,13 @@ pub(super) fn track_overlay(
     }
 }
 
+pub(super) struct CompletionPackageScan {
+    id: String,
+    name: String,
+    expected_files: usize,
+    index: PackageDeclIndex,
+}
+
 pub(super) struct RequestDeclarations {
     entries: Lru<PathBuf, Rc<PreparedDeclarations>>,
     // The immediate caller may need to borrow from a result above the byte
@@ -1136,6 +1143,7 @@ struct CompletionDiskFile {
     ticket: Option<FileReadTicket>,
     projection: CompletionProjection,
     scan_verified: bool,
+    verified_name_absence: bool,
 }
 
 impl CompletionDiskReads {
@@ -1199,6 +1207,7 @@ impl CompletionDiskReads {
                         ..Default::default()
                     },
                     scan_verified: false,
+                    verified_name_absence: false,
                 },
             );
         }
@@ -2690,6 +2699,110 @@ impl<'a> IndexReader<'a> {
         Ok(PackageLookupFiles::All(self.files(package)))
     }
 
+    pub(super) fn begin_completion_package_scan(
+        &self,
+        package: &Package,
+        files: &PackageLookupFiles<'_>,
+    ) -> Option<CompletionPackageScan> {
+        let PackageLookupFiles::All(files) = files else {
+            return None;
+        };
+        self.begin_completion_declaration_scan(package, files.len())
+    }
+
+    pub(super) fn begin_completion_declaration_scan(
+        &self,
+        package: &Package,
+        expected_files: usize,
+    ) -> Option<CompletionPackageScan> {
+        if self.completion.is_none()
+            || package.load_error
+            || !self.package_index_allowed()
+            || self
+                .package_indexes
+                .get(package.id())
+                .is_some_and(Option::is_some)
+        {
+            return None;
+        }
+        Some(CompletionPackageScan {
+            id: package.id().to_owned(),
+            name: package.name().to_owned(),
+            expected_files,
+            index: PackageDeclIndex::captured(expected_files),
+        })
+    }
+
+    pub(super) fn scan_completion_package_file(
+        &self,
+        scan: &mut Option<CompletionPackageScan>,
+        file: &Path,
+    ) -> Result<()> {
+        let Some(builder) = scan else {
+            return Ok(());
+        };
+        let key = path_key(file);
+        let index = if let Some(source) = self.overlay_or_owned(&key) {
+            source
+                .cached_file_index()
+                .filter(|index| index.export_names.is_some())
+                .map(Arc::as_ref)
+        } else {
+            self.request_declarations.peek(&key).and_then(|prepared| {
+                let declarations = &prepared.declarations;
+                (prepared.ticket.is_some()
+                    && declarations.reliable_declarations
+                    && declarations.reliable_package_scope)
+                    .then_some(declarations.index.as_ref())
+            })
+        };
+        let Some(index) =
+            index.filter(|index| index.package_name.as_deref() == Some(builder.name.as_str()))
+        else {
+            // Name-only filters and recovered files cannot provide complete
+            // postings. Leave the fallback scan and its order intact.
+            *scan = None;
+            return Ok(());
+        };
+        builder.index.push_file(
+            file.to_owned(),
+            &index.symbols,
+            self.cancelled.unwrap_or(&UNCANCELLED),
+        )
+    }
+
+    pub(super) fn finish_completion_package_scan(&mut self, scan: Option<CompletionPackageScan>) {
+        if let Some(scan) = scan
+            && scan.index.files.len() == scan.expected_files
+        {
+            self.package_indexes
+                .insert(scan.id, Some(Arc::new(scan.index)));
+            telemetry::completion_stats(|stats| stats.private_package_index_builds += 1);
+        }
+    }
+
+    pub(super) fn completion_symbol_file_is_proven(&self, path: &Path) -> bool {
+        let key = path_key(path);
+        if let Some(source) = self.overlay_or_owned(&key) {
+            return source
+                .cached_file_index()
+                .is_some_and(|index| index.export_names.is_some());
+        }
+        if let Some(declarations) = self.request_declarations.peek(&key) {
+            return declarations.ticket.is_some()
+                && declarations.declarations.reliable_declarations
+                && declarations.declarations.reliable_package_scope;
+        }
+        // A lexical prefilter can prove absence without creating a FileIndex.
+        self.completion.as_ref().is_some_and(|request| {
+            request
+                .disk_reads
+                .files
+                .get(&key)
+                .is_some_and(|file| file.verified_name_absence)
+        })
+    }
+
     fn captured_package_index(
         &mut self,
         package: &Package,
@@ -3837,17 +3950,23 @@ impl<'a> IndexReader<'a> {
         let mut result = None;
         let lookup = PackageLookup::Type(name);
         let files = self.lookup_files(package, Some(lookup))?;
+        let mut scan = self.begin_completion_package_scan(package, &files);
         for (ordinal, file) in files.iter(lookup).enumerate() {
             let index = if self.completion.is_some() && !package.load_error {
                 self.filtered_index(file, project, |names| names.may_declare_type(name))?
             } else {
                 self.lookup_readable_file_index(&files, ordinal, file)?
             };
-            if let Some(details) = index.and_then(|index| index.symbols.type_details(name)) {
-                result = Some((file.to_owned(), details.clone()));
+            let details = index
+                .and_then(|index| index.symbols.type_details(name))
+                .cloned();
+            self.scan_completion_package_file(&mut scan, file)?;
+            if let Some(details) = details {
+                result = Some((file.to_owned(), details));
                 break;
             }
         }
+        self.finish_completion_package_scan(scan);
         if let Some(request) = &mut self.completion {
             request
                 .types
@@ -3902,6 +4021,9 @@ impl<'a> IndexReader<'a> {
                         .disk_reads
                         .observe(&key, observation, Some(fingerprint), None)?;
                 }
+                if let Some(file) = request.disk_reads.files.get_mut(&key) {
+                    file.verified_name_absence = true;
+                }
             }
             return Ok(None);
         }
@@ -3911,6 +4033,13 @@ impl<'a> IndexReader<'a> {
             check_optional_cancelled(self.cancelled)?;
             self.disk_names.insert(Arc::from(key.as_path()), names);
             if !matches {
+                if let Some(file) = self
+                    .completion
+                    .as_mut()
+                    .and_then(|request| request.disk_reads.files.get_mut(&key))
+                {
+                    file.verified_name_absence = true;
+                }
                 return Ok(None);
             }
         }
@@ -4114,14 +4243,18 @@ impl<'a> IndexReader<'a> {
             return self.find_reference_index(package, candidates, lookup);
         }
         let files = self.lookup_files(package, Some(candidates))?;
+        let mut scan = self.begin_completion_package_scan(package, &files);
         for (ordinal, file) in files.iter(candidates).enumerate() {
-            if let Some(range) = self
+            let range = self
                 .lookup_readable_file_index(&files, ordinal, file)?
-                .and_then(&lookup)
-            {
+                .and_then(&lookup);
+            self.scan_completion_package_file(&mut scan, file)?;
+            if let Some(range) = range {
+                self.finish_completion_package_scan(scan);
                 return Ok(Some((file.to_owned(), range)));
             }
         }
+        self.finish_completion_package_scan(scan);
         Ok(None)
     }
 

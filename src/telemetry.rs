@@ -51,6 +51,7 @@ pub(crate) struct CompletionStats {
     metadata_recheck: MetadataRecheck,
     pub(crate) delivery_disk_reads: usize,
     pub(crate) declaration_read_reuses: usize,
+    pub(crate) private_package_index_builds: usize,
     pub(crate) request_declarations: CompletionCacheStats,
     pub(crate) request_sources: CompletionCacheStats,
     shared_declarations: CompletionCacheStats,
@@ -125,6 +126,7 @@ impl CompletionStats {
         self.metadata_recheck.handle_probes += other.metadata_recheck.handle_probes;
         self.delivery_disk_reads += other.delivery_disk_reads;
         self.declaration_read_reuses += other.declaration_read_reuses;
+        self.private_package_index_builds += other.private_package_index_builds;
         self.request_declarations.merge(other.request_declarations);
         self.request_sources.merge(other.request_sources);
         self.shared_declarations.merge(other.shared_declarations);

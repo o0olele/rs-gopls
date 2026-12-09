@@ -426,6 +426,16 @@ impl<'a> EngineSnapshot<'a> {
         self.resolver_for(workspace, completion, cancelled, false)
     }
 
+    pub(super) fn completion_resolver<'s>(
+        &'s mut self,
+        workspace: &'a Workspace,
+        completion: &'s mut CompletionRead,
+    ) -> Resolver<'a, 's> {
+        let mut resolver = self.resolver_with_completion(workspace, Some(completion));
+        resolver.memoize_completion_lookups();
+        resolver
+    }
+
     pub(super) fn diagnostic_resolver<'s>(
         &'s mut self,
         workspace: &'a Workspace,
