@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | 进行中 |
+| 状态 | 已完成 |
 | 创建日期 | 2026-12-09 |
 | 用户确认 | 已确认（2026-12-09；要求切分支并按每个小节提交） |
 | 更新日期 | 2026-12-09 |
-| 完成日期 | 待填写 |
+| 完成日期 | 2026-12-09 |
 
 ## 目标与范围
 
@@ -35,22 +35,22 @@
 
 ### P0 验收标准
 
-- [ ] **细粒度埋点可见**：`completion_profile` 与 `completion_worker` 新增 `local_candidates` 子阶段（`visible_bindings`、`unqualified_locals`、`selector_receiver`、`selector_members`、`imported_scope`、`struct_literal_fields`）及 `metadata_recheck` / 缓存驱逐 / symbol memo / 包索引回退计数，且原有字段与脱敏/汇总语义兼容。
-- [ ] **单请求免重复校验与回退复用**：普通热路径中，同一来源版本的每个唯一路径在单次补全内至多执行 1 次候选期验证与 1 次最终 `validate_disk` 复核；同一包完整覆盖有序文件选择形成私有 `PackageDeclIndex` 后，后续查找跳过全包逐文件遍历。
-- [ ] **热点合成压测达标**：在 320 文件大依赖包（触发 256 项上限）和 20–28 MiB 声明权重（触发 16 MiB 上限）两类合成热查复现用例上，共享声明命中数、互斥锁获取数与元数据探测次数各下降 **≥ 90%**，`local_candidates` P95 下降 **≥ 80%**；轻型共同样本 P95 回归 **≤ 10%**。
-- [ ] **缓存一致性与语义零回归**：在 `validate_disk` 钩子前改写已读文件（覆盖正命中、阴性查找、包索引剪枝文件、版本冲突）、overlay 新增同名声明、测试包切换、取消、点导入、泛型替换、指针方法与嵌入菱形歧义场景下，不返回陈旧或错误候选，LSP 完整候选、顺序、`sortText`、编辑范围与 `isIncomplete` 与基线等价。
+- [x] **细粒度埋点可见**：`completion_profile` 与 `completion_worker` 新增 `local_candidates` 子阶段（`visible_bindings`、`unqualified_locals`、`selector_receiver`、`selector_members`、`imported_scope`、`struct_literal_fields`）及 `metadata_recheck` / 缓存驱逐 / symbol memo / 包索引回退计数，且原有字段与脱敏/汇总语义兼容。
+- [x] **单请求免重复校验与回退复用**：普通热路径中，同一来源版本的每个唯一路径在单次补全内至多执行 1 次候选期验证与 1 次最终 `validate_disk` 复核；同一包完整覆盖有序文件选择形成私有 `PackageDeclIndex` 后，后续查找跳过全包逐文件遍历。
+- [x] **热点合成压测达标**：在 320 文件大依赖包（触发 256 项上限）和 20–28 MiB 声明权重（触发 16 MiB 上限）两类合成热查复现用例上，共享声明命中数、互斥锁获取数与元数据探测次数各下降 **≥ 90%**，`local_candidates` P95 下降 **≥ 80%**；轻型共同样本 P95 回归 **≤ 10%**。
+- [x] **缓存一致性与语义零回归**：在 `validate_disk` 钩子前改写已读文件（覆盖正命中、阴性查找、包索引剪枝文件、版本冲突）、overlay 新增同名声明、测试包切换、取消、点导入、泛型替换、指针方法与嵌入菱形歧义场景下，不返回陈旧或错误候选，LSP 完整候选、顺序、`sortText`、编辑范围与 `isIncomplete` 与基线等价。
 
 ### P1 验收标准
 
-- [ ] **方法集无损剪枝**：期望接口评分仅收集期望接口所需方法拼写（`visible_members_matching`），候选侧为无关方法构造的签名数为 **0**；保留完整嵌入遍历、浅层字段遮蔽、不可用指针方法、同深冲突与跨包未导出方法包身份语义。
-- [ ] **请求内键缓存生效**：`MemoType` 归一化最外层 `addressable`/`type_expression` 并缓存精确键、底层键与所需方法签名（递归键纳入剩余深度保留 16 层截断，方法集缓存保留查找包语境，取消/失败不入缓存）；重复类型每个归一化键只做一次完整评分，且在同请求的导入批次间继续复用。
-- [ ] **压测与等价性达标**：在 256 泛型接收者 × 32 无关方法 × 1,024 候选的合成方法集压测用例中，`expected_weight` P95 下降 **≥ 80% 且 ≤ 50 ms**；普通热查 P95 回归不超过 **max(10%, 2 ms)**；完整响应（候选身份、顺序、`sortText`、替换范围、插入与附加编辑、`isIncomplete`）与基线逐项等价。
+- [x] **方法集无损剪枝**：期望接口评分仅收集期望接口所需方法拼写（`visible_members_matching`），候选侧为无关方法构造的签名数为 **0**；保留完整嵌入遍历、浅层字段遮蔽、不可用指针方法、同深冲突与跨包未导出方法包身份语义。
+- [x] **请求内键缓存生效**：`MemoType` 归一化最外层 `addressable`/`type_expression` 并缓存精确键、底层键与所需方法签名（递归键纳入剩余深度保留 16 层截断，方法集缓存保留查找包语境，取消/失败不入缓存）；重复类型每个归一化键只做一次完整评分，且在同请求的导入批次间继续复用。
+- [x] **压测与等价性达标**：在 256 泛型接收者 × 32 无关方法 × 1,024 候选的合成方法集压测用例中，`expected_weight` P95 下降 **≥ 80% 且 ≤ 50 ms**；普通热查 P95 回归不超过 **max(10%, 2 ms)**；完整响应（候选身份、顺序、`sortText`、替换范围、插入与附加编辑、`isIncomplete`）与基线逐项等价。
 
 ### P2 验收标准
 
-- [ ] **`semanticTokens/full` 迁出主循环**：通过独立双槽异步 worker 执行，主线程提交与结果回收各自处理耗时 **P95 ≤ 2 ms**；遇到缺失共享依赖或待完成打开解析时释放槽位并在依赖就绪后重投，同文档同修订多请求共享计算并独立应答。
-- [ ] **并发取消与终态正确**：有效 `didChange` 立即摘除同文档旧修订请求返回 `-32801 ContentModified`；`$/cancelRequest` 摘除对应 ID 返回 `-32800 RequestCancelled` 并在最后一个订阅者离开时取消 worker；覆盖连续 v1/v2/v3 编辑、取消与结果同时就绪、关闭后同版本重开、迟到结果、worker 断连与 shutdown；保留冷启动局部 token + `SemanticRefresh` 与大文件 typed 响应。
-- [ ] **主循环防阻塞与防饥饿**：`main.rs` 常态顺序将补全结果回收置于文档高亮、语义标记与诊断之前，并加入 8 事件公平轮次防止后台源饥饿；与重型 `semanticTokens/full` 重叠的编辑窗口内，补全 `result_queue_ms` **P95 ≤ 5 ms**，`didChange` 与 `completionItem/resolve` 的 `dispatch_queue_ms` **P95 ≤ 10 ms**（文件监视 75 ms 合并窗口单列）。
+- [x] **`semanticTokens/full` 迁出主循环**：通过独立双槽异步 worker 执行，主线程提交与结果回收各自处理耗时 **P95 ≤ 2 ms**；遇到缺失共享依赖或待完成打开解析时释放槽位并在依赖就绪后重投，同文档同修订多请求共享计算并独立应答。
+- [x] **并发取消与终态正确**：有效 `didChange` 立即摘除同文档旧修订请求返回 `-32801 ContentModified`；`$/cancelRequest` 摘除对应 ID 返回 `-32800 RequestCancelled` 并在最后一个订阅者离开时取消 worker；覆盖连续 v1/v2/v3 编辑、取消与结果同时就绪、关闭后同版本重开、迟到结果、worker 断连与 shutdown；保留冷启动局部 token + `SemanticRefresh` 与大文件 typed 响应。
+- [x] **主循环防阻塞与防饥饿**：`main.rs` 常态顺序将补全结果回收置于文档高亮、语义标记与诊断之前，并加入 8 事件公平轮次防止后台源饥饿；与重型 `semanticTokens/full` 重叠的编辑窗口内，补全 `result_queue_ms` **P95 ≤ 5 ms**，`didChange` 与 `completionItem/resolve` 的 `dispatch_queue_ms` **P95 ≤ 10 ms**（文件监视 75 ms 合并窗口单列）。
 
 ## 实现依据
 
@@ -133,4 +133,36 @@
 
 ## 完成记录
 
-- 待确认后进入实施阶段并记录实际验证结果。
+- **完成分支**：`perf/completion-p0-p2`（基于 `a0e7364`），按小节完成 7 个功能提交 + 计划提交：
+  - `e1733ef`：`docs(plan): add completion perf p0-p2 plan`
+  - `51343b4`：`perf(completion): add local_candidates sub-phase and metadata telemetry`（P0.1）
+  - `3d16e75`：`perf(completion): add request-scoped declaration read-set and delivery validation`（P0.2）
+  - `214a76d`：`perf(completion): enable completion symbol memo, member reuse, and private package index`（P0.3）
+  - `b98050d`：`perf(semantic-tokens): move semanticTokens/full off main loop to async worker`（P2.1）
+  - `ae2e278`：`perf(scheduler): prioritize completion results and add main-loop fairness turn`（P2.2）
+  - `ecf6bc1`：`perf(completion): prune expected interface methods and add weight telemetry`（P1.1）
+  - `743592b`：`perf(completion): normalize MemoType and cache request-scoped type and method keys`（P1.2）
+- **合并态（`743592b`）联合编译与测试验证**（0 告警、0 失败）：
+  - `cargo check -p rs-gopls`：通过（0 告警）
+  - `cargo test -p rs-gopls completion -- --test-threads=1`：118 通过（117 单元 + 1 集成，2 个 Release 压测按 `--ignored` 单跑）
+  - `cargo test -p rs-gopls index -- --test-threads=1`：45 通过
+  - `cargo test -p rs-gopls resolver -- --test-threads=1`：12 通过
+  - `cargo test -p rs-gopls semantic_tokens -- --test-threads=1`：28 通过
+  - `cargo test -p rs-gopls scheduler -- --test-threads=1`：118 通过
+  - `cargo test -p rs-gopls --test cli_telemetry`：1 通过
+- **Release 压测实测对比（预热 5 次、采样 30 次）**：
+  - **P0 热点样本（优化前 → 最终合并态 `743592b`）**：
+    - 320 文件 / 88 接收者：声明命中 `28,864 → 320`（-98.9%）、锁获取 `86,594 → 962`（-98.9%）、元数据探测 `57,817 → 640`（-98.9%）、`local_candidates` P95 **`4,200.18 ms → 16.19 ms`**（**-99.61%**）
+    - 128 文件 / 24 MiB / 88 接收者：声明命中 `12,089 → 128`（-98.9%）、锁获取 `36,269 → 386`（-98.9%）、元数据探测 `24,267 → 256`（-98.9%）、`local_candidates` P95 **`2,012.15 ms → 10.20 ms`**（**-99.49%**）
+    - 8 文件轻型样本：`local_candidates` P95 **`2.00 ms → 0.46 ms`**（**-76.9%**）；三样本完整响应 SHA-256 与基线一致。
+  - **P1 热点样本（优化前 → 最终合并态 `743592b`）**：
+    - 256 泛型接收者 × 32 无关方法 × 1,024 候选：`expected_weight` P95 **`370.02 ms → 15.15 ms`**（**-95.90%**，≤ 50 ms）、端到端 P95 `428.25 ms → 56.60 ms`、候选侧无关方法签名构造数 `16,384 → 0`、完整评分/缓存命中 `1,024/512 → 256/768`
+    - 16 候选轻型样本：端到端 P95 **`2.45 ms → 0.73 ms`**（**-70.3%**）；压力与轻型及 8 个语义场景完整响应 SHA-256 与基线完全一致。
+  - **P2 并发重放（P2.2 Release，30 个与 P95 2,002 ms 重型 `semanticTokens/full` worker 重叠窗口，60 条 typed 响应）**：
+    - 补全 `result_queue_ms` P95：**0.029 ms**（≤ 5 ms）
+    - `didChange` `dispatch_queue_ms` P95：**0.180 ms**（≤ 10 ms）
+    - `completionItem/resolve` `dispatch_queue_ms` P95：**0.032 ms**（≤ 10 ms）
+    - Token 主线程提交 / 回收 P95：**0.064 / 0.081 ms**（≤ 2 ms）
+- **遗留项与后续建议**：
+  - P3（冷/热自动导入预筛读盘放大，如原日志 `#127` 2,192 次预筛读盘与 `#516` 181 次热态读盘）不在本期范围，可按需单独立项优化。
+  - 本次已通过合成压测与完整响应 SHA-256 核验；实机编辑器体感与运行中 GoLand 现场对拍可在更新 release 二进制后结合新版 JSONL 细粒度埋点进一步确认。
