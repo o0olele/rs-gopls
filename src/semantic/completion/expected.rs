@@ -16,12 +16,13 @@ use crate::semantic::{
     index::ContentIdentity,
     resolver::{
         GenericCall, ResolvedSymbol, Resolver, Substitutions, TypeIdentity, TypeKind, TypeOrigin,
-        explicit_type_arguments, is_exported, is_predeclared_type, materialize_type_cancellable,
-        untyped_default,
+        VisibleMember, explicit_type_arguments, is_exported, is_predeclared_type,
+        materialize_type_cancellable, untyped_default,
     },
     source::{Source, check_optional_cancelled, node_text},
 };
 use crate::symbols::{Container, FunctionSignature, InlineType, SymbolKind, TypeRef, TypeRefKind};
+use crate::telemetry::{ExpectedWeightPhase, expected_weight_phase, expected_weight_stats};
 use crate::workspace::{Package, path_key};
 
 use super::cursor::{ancestors, is_function};
@@ -37,7 +38,27 @@ struct ExpectedShape {
     underlying: String,
     nil: bool,
     assertion: bool,
-    methods: Vec<(String, String)>,
+    callable: bool,
+    methods: Vec<ExpectedMethod>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct ExpectedMethod {
+    spelling: String,
+    package: Option<String>,
+    signature: String,
+}
+
+impl ExpectedMethod {
+    fn matches(&self, member: &VisibleMember<'_>) -> bool {
+        self.spelling == member.name
+            && self.package.as_deref() == method_package(member)
+            && matches!(member.resolved.symbol.kind, SymbolKind::Function(_))
+    }
+}
+
+fn method_package<'a>(member: &'a VisibleMember<'_>) -> Option<&'a str> {
+    (!is_exported(&member.name)).then(|| member.resolved.package.import_path())
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -201,16 +222,20 @@ impl Expected {
             ) && !matches!(base.kind, TypeKind::Container(ref shape, _) if matches!(shape.as_ref(), Container::Array { .. }))
             || underlying == "unsafe:Pointer";
         let methods = if interface {
-            methods(resolver, &base)?
+            interface_methods(resolver, &base)?
         } else {
             Vec::new()
         };
+        let callable = [&exact, &underlying]
+            .into_iter()
+            .any(|key| key.trim_start_matches('*').starts_with("func("));
         Ok(Some(Self {
             shape: Rc::new(ExpectedShape {
                 exact,
                 underlying,
                 nil,
                 assertion,
+                callable,
                 methods,
             }),
             weights: RefCell::new(HashMap::new()),
@@ -224,6 +249,7 @@ impl Expected {
         resolved: &ResolvedSymbol<'w>,
         name: &str,
     ) -> Result<i32> {
+        let _scoring = expected_weight_phase(ExpectedWeightPhase::Scoring);
         resolver.check_cancelled()?;
         let SymbolKind::InferredValue {
             initializer,
@@ -254,6 +280,7 @@ impl Expected {
             if let Some(trace) = resolver.indexes.trace() {
                 trace.expected_weight_hit();
             }
+            expected_weight_stats(|stats| stats.shared_cache_hits += 1);
             return Ok(weight);
         }
         let default = if *result_index != 0 {
@@ -304,25 +331,25 @@ impl Expected {
         resolver: &mut Resolver<'w, '_>,
         ty: &TypeIdentity<'w>,
     ) -> Result<i32> {
+        let _scoring = expected_weight_phase(ExpectedWeightPhase::Scoring);
         resolver.check_cancelled()?;
-        // A function's parameter types cannot affect a score against a
-        // non-callable expected type with no required methods. Its single
-        // result, when present, is scored separately by the caller.
-        if matches!(ty.kind, TypeKind::Function { .. })
-            && self.shape.methods.is_empty()
-            && [&self.shape.exact, &self.shape.underlying]
-                .into_iter()
-                .all(|key| !key.trim_start_matches('*').starts_with("func("))
-        {
+        // An unnamed function type has no methods. A declared function's
+        // single result is scored separately by the caller.
+        if matches!(ty.kind, TypeKind::Function { .. }) && !self.shape.callable {
             return Ok(0);
         }
-        let key = MemoType::new(ty);
+        let key = {
+            let _memo = expected_weight_phase(ExpectedWeightPhase::MemoKey);
+            MemoType::new(ty)
+        };
         if let Some(weight) = self.weights.borrow().get(&key) {
             if let Some(trace) = resolver.indexes.trace() {
                 trace.expected_weight_hit();
             }
+            expected_weight_stats(|stats| stats.request_cache_hits += 1);
             return Ok(*weight);
         }
+        expected_weight_stats(|stats| stats.full_scores += 1);
         let weight = self.compute_weight(resolver, ty)?;
         self.weights.borrow_mut().insert(key, weight);
         Ok(weight)
@@ -340,18 +367,13 @@ impl Expected {
             return Ok(5);
         }
         if !self.shape.methods.is_empty() {
-            let mut receiver = ty.clone();
-            receiver.addressable = false;
-            receiver.type_expression = false;
-            let available = methods(resolver, &receiver)?;
-            if self
-                .shape
-                .methods
-                .iter()
-                .all(|method| available.contains(method))
-            {
+            expected_weight_stats(|stats| stats.expensive_misses += 1);
+            if has_required_methods(resolver, ty, &self.shape.methods)? {
                 return Ok(5);
             }
+        }
+        if self.shape.assertion {
+            return Ok(0);
         }
         let Some(base) = resolver.underlying_type(ty.clone())? else {
             return Ok(0);
@@ -400,39 +422,107 @@ pub(super) fn is_interface<'w>(
         if matches!(name.as_str(), "any" | "error" | "comparable")))
 }
 
-fn methods<'w>(
+const ERROR_SIGNATURE: &str = "func():(string)";
+
+fn builtin_error<'w>(resolver: &mut Resolver<'w, '_>, ty: &TypeIdentity<'w>) -> Result<bool> {
+    Ok(
+        matches!(&ty.kind, TypeKind::Named { name, .. } if name == "error")
+            && ty.pointers == 0
+            && resolver.type_info(ty.package, "error")?.is_none(),
+    )
+}
+
+fn interface_methods<'w>(
     resolver: &mut Resolver<'w, '_>,
     ty: &TypeIdentity<'w>,
-) -> Result<Vec<(String, String)>> {
-    if let TypeKind::Named { name, .. } = &ty.kind
-        && name == "error"
-        && ty.pointers == 0
-        && resolver.type_info(ty.package, name)?.is_none()
-    {
-        return Ok(vec![("Error".into(), "func():(string)".into())]);
+) -> Result<Vec<ExpectedMethod>> {
+    if builtin_error(resolver, ty)? {
+        return Ok(vec![ExpectedMethod {
+            spelling: "Error".into(),
+            package: None,
+            signature: ERROR_SIGNATURE.into(),
+        }]);
     }
+    let members = {
+        let _traversal = expected_weight_phase(ExpectedWeightPhase::MethodTraversal);
+        resolver.visible_members(ty.package, ty)?
+    };
     let mut methods = Vec::new();
-    for member in resolver.visible_members(ty.package, ty)? {
+    for member in &members {
         resolver.check_cancelled()?;
-        let crate::symbols::SymbolKind::Function(signature) = &member.resolved.symbol.kind else {
-            continue;
-        };
-        let reference = TypeRef {
-            pointers: 0,
-            kind: TypeRefKind::Function(signature.clone()),
-        };
-        if let Some(ty) = resolver.type_from_symbol(&member.resolved, reference, false)?
-            && let Some(signature) = type_key(resolver, &ty, 0)?
-        {
-            let name = if is_exported(&member.name) {
-                member.name
-            } else {
-                format!("{}:{}", member.resolved.package.import_path(), member.name)
-            };
-            methods.push((name, signature));
+        if let Some(signature) = method_signature(resolver, member, None)? {
+            methods.push(ExpectedMethod {
+                spelling: member.name.clone(),
+                package: method_package(member).map(str::to_owned),
+                signature,
+            });
         }
     }
     Ok(methods)
+}
+
+fn has_required_methods<'w>(
+    resolver: &mut Resolver<'w, '_>,
+    ty: &TypeIdentity<'w>,
+    required: &[ExpectedMethod],
+) -> Result<bool> {
+    if builtin_error(resolver, ty)? {
+        return Ok(required.iter().all(|method| {
+            method.spelling == "Error"
+                && method.package.is_none()
+                && method.signature == ERROR_SIGNATURE
+        }));
+    }
+    let mut receiver = ty.clone();
+    receiver.addressable = false;
+    receiver.type_expression = false;
+    let members = {
+        let _traversal = expected_weight_phase(ExpectedWeightPhase::MethodTraversal);
+        resolver.visible_members_matching(receiver.package, &receiver, |name| {
+            required.iter().any(|method| method.spelling == name)
+        })?
+    };
+    let mut selected = Vec::with_capacity(required.len());
+    for method in required {
+        let Some(member) = members.iter().find(|member| method.matches(member)) else {
+            return Ok(false);
+        };
+        selected.push(member);
+    }
+    for (method, member) in required.iter().zip(selected) {
+        resolver.check_cancelled()?;
+        if method_signature(resolver, member, Some(required))?.as_deref()
+            != Some(method.signature.as_str())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn method_signature<'w>(
+    resolver: &mut Resolver<'w, '_>,
+    member: &VisibleMember<'w>,
+    required: Option<&[ExpectedMethod]>,
+) -> Result<Option<String>> {
+    let SymbolKind::Function(signature) = &member.resolved.symbol.kind else {
+        return Ok(None);
+    };
+    let unrelated = required
+        .is_some_and(|methods| !methods.iter().any(|method| method.spelling == member.name));
+    let _signature = expected_weight_phase(if unrelated {
+        ExpectedWeightPhase::UnrelatedSignature
+    } else {
+        ExpectedWeightPhase::Signature
+    });
+    let reference = TypeRef {
+        pointers: 0,
+        kind: TypeRefKind::Function(signature.clone()),
+    };
+    let Some(ty) = resolver.type_from_symbol(&member.resolved, reference, false)? else {
+        return Ok(None);
+    };
+    type_key(resolver, &ty, 0)
 }
 
 pub(super) fn named_key(package: &str, name: &str) -> String {
@@ -449,6 +539,7 @@ fn type_key<'w>(
     ty: &TypeIdentity<'w>,
     depth: usize,
 ) -> Result<Option<String>> {
+    let _key = (depth == 0).then(|| expected_weight_phase(ExpectedWeightPhase::TypeKey));
     resolver.check_cancelled()?;
     if depth >= 16 {
         return Ok(None);

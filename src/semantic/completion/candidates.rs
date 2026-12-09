@@ -20,6 +20,7 @@ use crate::semantic::{
     source::{Source, check_optional_cancelled, is_test_source, node_at_range, node_text},
 };
 use crate::symbols::{Container, Symbol, SymbolKind, TypeDetails, TypeRef, TypeRefKind};
+use crate::telemetry::{ExpectedWeightPhase, expected_weight_phase};
 use crate::workspace::{Package, is_symbol_source, path_key};
 
 use super::cursor::{
@@ -1172,6 +1173,7 @@ pub(super) fn resolved_candidate<'w>(
             candidate.label_suffix = Some(suffix);
         }
         if let Some(expected) = expected {
+            let _scoring = expected_weight_phase(ExpectedWeightPhase::Scoring);
             let _phase = resolver
                 .indexes
                 .trace()
@@ -1188,13 +1190,16 @@ pub(super) fn resolved_candidate<'w>(
                 if weight == 5 {
                     candidate.insert = Insert::Name;
                 } else if signature.results.len() == 1
-                    && let Some(result) = argument_or_result(
-                        resolver,
-                        ty.package,
-                        file,
-                        substitutions,
-                        signature.results[0].as_ref(),
-                    )?
+                    && let Some(result) = {
+                        let _result = expected_weight_phase(ExpectedWeightPhase::SingleResult);
+                        argument_or_result(
+                            resolver,
+                            ty.package,
+                            file,
+                            substitutions,
+                            signature.results[0].as_ref(),
+                        )?
+                    }
                 {
                     candidate.weight.priority += expected.weight(resolver, &result)?;
                 }

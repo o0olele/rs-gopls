@@ -101,7 +101,7 @@ impl Fixture {
     }
 }
 
-fn ready(outcome: CompletionOutcome) -> Value {
+pub(super) fn ready(outcome: CompletionOutcome) -> Value {
     match outcome {
         CompletionOutcome::Ready(value, _) => value,
         CompletionOutcome::Failed(error) => panic!("completion failed: {error:#}"),
@@ -109,7 +109,7 @@ fn ready(outcome: CompletionOutcome) -> Value {
     }
 }
 
-fn response_digest(mut response: Value, project: &Path) -> String {
+pub(super) fn response_digest(mut response: Value, project: &Path) -> String {
     fn relative_path(value: &mut Value, root: &Path) {
         let path = path_key(Path::new(value.as_str().unwrap()));
         let relative = path.strip_prefix(root).unwrap();
@@ -156,7 +156,7 @@ fn response_digest(mut response: Value, project: &Path) -> String {
     )
 }
 
-fn percentiles(mut samples: Vec<f64>) -> [f64; 2] {
+pub(super) fn percentiles(mut samples: Vec<f64>) -> [f64; 2] {
     samples.sort_unstable_by(f64::total_cmp);
     [0.5, 0.95].map(|quantile| samples[(samples.len() as f64 * quantile).ceil() as usize - 1])
 }

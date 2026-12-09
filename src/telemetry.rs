@@ -31,6 +31,8 @@ pub(crate) const FILE_ENV: &str = "RS_GOPLS_LOG_FILE";
 pub(crate) const REDACT_ENV: &str = "RS_GOPLS_LOG_REDACT";
 pub(crate) const VERBOSE_ENV: &str = "RS_GOPLS_LOG_VERBOSE";
 const COMPLETION_PROFILE_ENV: &str = "RS_GOPLS_COMPLETION_PROFILE";
+const EXPECTED_WEIGHT_BUDGET_MS: f64 = 20.0;
+const EXPECTED_WEIGHT_BUDGET_MISSES: usize = 128;
 const CAPACITY: usize = 4096;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -48,6 +50,8 @@ thread_local! {
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub(crate) struct CompletionStats {
+    #[serde(skip)]
+    pub(crate) expected_weight: ExpectedWeightStats,
     metadata_recheck: MetadataRecheck,
     pub(crate) delivery_disk_reads: usize,
     pub(crate) declaration_read_reuses: usize,
@@ -60,6 +64,44 @@ pub(crate) struct CompletionStats {
     package_index_fallbacks: PackageIndexFallbacks,
     package_index_fallback_files: usize,
 }
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct ExpectedWeightStats {
+    pub(crate) scoring_ms: f64,
+    memo_key_ms: f64,
+    memo_keys_built: usize,
+    type_key_ms: f64,
+    pub(crate) type_keys_built: usize,
+    method_traversal_ms: f64,
+    pub(crate) method_traversals: usize,
+    signature_ms: f64,
+    pub(crate) signatures_built: usize,
+    pub(crate) unrelated_signatures_built: usize,
+    single_result_ms: f64,
+    pub(crate) single_results: usize,
+    pub(crate) request_cache_hits: usize,
+    pub(crate) shared_cache_hits: usize,
+    pub(crate) type_key_cache_hits: usize,
+    pub(crate) underlying_key_cache_hits: usize,
+    pub(crate) signature_cache_hits: usize,
+    pub(crate) full_scores: usize,
+    pub(crate) expensive_misses: usize,
+    pub(crate) budget_triggers: usize,
+    #[serde(skip)]
+    scoring_active: bool,
+}
+
+pub(crate) enum ExpectedWeightPhase {
+    Scoring,
+    MemoKey,
+    TypeKey,
+    MethodTraversal,
+    Signature,
+    UnrelatedSignature,
+    SingleResult,
+}
+
+pub(crate) struct ExpectedWeightTimer(ExpectedWeightPhase, Option<Instant>);
 
 #[derive(Clone, Copy, Default, Serialize)]
 struct MetadataRecheck {
@@ -121,6 +163,7 @@ impl CompletionCacheStats {
 
 impl CompletionStats {
     pub(crate) fn merge(&mut self, other: Self) {
+        self.expected_weight.merge(other.expected_weight);
         self.metadata_recheck.elapsed_ms += other.metadata_recheck.elapsed_ms;
         self.metadata_recheck.path_stats += other.metadata_recheck.path_stats;
         self.metadata_recheck.handle_probes += other.metadata_recheck.handle_probes;
@@ -141,6 +184,38 @@ impl CompletionStats {
     }
 }
 
+impl ExpectedWeightStats {
+    fn observe_budget(&mut self) {
+        self.budget_triggers = usize::from(
+            self.scoring_ms >= EXPECTED_WEIGHT_BUDGET_MS
+                || self.expensive_misses >= EXPECTED_WEIGHT_BUDGET_MISSES,
+        );
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.scoring_ms += other.scoring_ms;
+        self.memo_key_ms += other.memo_key_ms;
+        self.memo_keys_built += other.memo_keys_built;
+        self.type_key_ms += other.type_key_ms;
+        self.type_keys_built += other.type_keys_built;
+        self.method_traversal_ms += other.method_traversal_ms;
+        self.method_traversals += other.method_traversals;
+        self.signature_ms += other.signature_ms;
+        self.signatures_built += other.signatures_built;
+        self.unrelated_signatures_built += other.unrelated_signatures_built;
+        self.single_result_ms += other.single_result_ms;
+        self.single_results += other.single_results;
+        self.request_cache_hits += other.request_cache_hits;
+        self.shared_cache_hits += other.shared_cache_hits;
+        self.type_key_cache_hits += other.type_key_cache_hits;
+        self.underlying_key_cache_hits += other.underlying_key_cache_hits;
+        self.signature_cache_hits += other.signature_cache_hits;
+        self.full_scores += other.full_scores;
+        self.expensive_misses += other.expensive_misses;
+        self.observe_budget();
+    }
+}
+
 struct CompletionStatsGuard(Option<CompletionStats>);
 
 impl Drop for CompletionStatsGuard {
@@ -152,7 +227,9 @@ impl Drop for CompletionStatsGuard {
 pub(crate) fn capture_completion_stats<T>(run: impl FnOnce() -> T) -> (T, CompletionStats) {
     let _guard = CompletionStatsGuard(COMPLETION_STATS.replace(Some(CompletionStats::default())));
     let result = run();
-    (result, COMPLETION_STATS.replace(None).unwrap_or_default())
+    let mut stats = COMPLETION_STATS.replace(None).unwrap_or_default();
+    stats.expected_weight.observe_budget();
+    (result, stats)
 }
 
 pub(crate) fn completion_stats_active() -> bool {
@@ -165,6 +242,62 @@ pub(crate) fn completion_stats(update: impl FnOnce(&mut CompletionStats)) {
             update(stats);
         }
     });
+}
+
+pub(crate) fn expected_weight_stats(update: impl FnOnce(&mut ExpectedWeightStats)) {
+    completion_stats(|stats| update(&mut stats.expected_weight));
+}
+
+pub(crate) fn expected_weight_phase(phase: ExpectedWeightPhase) -> ExpectedWeightTimer {
+    let active = if matches!(phase, ExpectedWeightPhase::Scoring) {
+        let mut active = false;
+        // A candidate can score a function and its single result, or resolve and
+        // score an inferred variable. Measure enclosing scoring work only once.
+        expected_weight_stats(|stats| {
+            active = !std::mem::replace(&mut stats.scoring_active, true);
+        });
+        active
+    } else {
+        completion_stats_active()
+    };
+    ExpectedWeightTimer(phase, active.then(Instant::now))
+}
+
+impl Drop for ExpectedWeightTimer {
+    fn drop(&mut self) {
+        let Some(started) = self.1 else {
+            return;
+        };
+        let duration = elapsed(started);
+        expected_weight_stats(|stats| match self.0 {
+            ExpectedWeightPhase::Scoring => {
+                stats.scoring_active = false;
+                stats.scoring_ms += duration;
+            }
+            ExpectedWeightPhase::MemoKey => {
+                stats.memo_key_ms += duration;
+                stats.memo_keys_built += 1;
+            }
+            ExpectedWeightPhase::TypeKey => {
+                stats.type_key_ms += duration;
+                stats.type_keys_built += 1;
+            }
+            ExpectedWeightPhase::MethodTraversal => {
+                stats.method_traversal_ms += duration;
+                stats.method_traversals += 1;
+            }
+            ExpectedWeightPhase::Signature | ExpectedWeightPhase::UnrelatedSignature => {
+                stats.signature_ms += duration;
+                stats.signatures_built += 1;
+                stats.unrelated_signatures_built +=
+                    usize::from(matches!(self.0, ExpectedWeightPhase::UnrelatedSignature));
+            }
+            ExpectedWeightPhase::SingleResult => {
+                stats.single_result_ms += duration;
+                stats.single_results += 1;
+            }
+        });
+    }
 }
 
 pub(crate) fn metadata_path_stat<T>(run: impl FnOnce() -> T) -> T {

@@ -548,6 +548,7 @@ impl Completed {
                     .map(telemetry::millis),
                 "phases_ms": timing.phases_ms,
                 "local_candidates": timing.local_candidates,
+                "expected_weight": timing.local_candidates.expected_weight,
                 "outcome": outcome,
             });
             timing.shared_disk.add_fields(&mut fields);
