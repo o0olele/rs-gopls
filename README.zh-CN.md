@@ -34,7 +34,7 @@ rs-gopls version
 | 变量 | 用途 |
 | --- | --- |
 | `RS_GOPLS_BIN` | 直接运行指定的本地服务端。 |
-| `RS_GOPLS_VERSION` | 覆盖选定的 tag，例如 `v0.1.0`。 |
+| `RS_GOPLS_VERSION` | 覆盖选定的 tag，例如 `v0.1.1`。 |
 | `RS_GOPLS_CACHE_DIR` | 覆盖系统用户缓存下的 `rs-gopls` 目录。 |
 | `RS_GOPLS_RELEASE_BASE_URL` | 设置镜像基础地址，启动器会追加 `<tag>/<asset>`。 |
 | `RS_GOPLS_DOWNLOAD_ONLY` | 设为 `1` 可预下载并校验，缓存路径输出到 stderr。 |

@@ -34,7 +34,7 @@ Put the Go bin directory on `PATH`. The lightweight launcher downloads the exact
 | Variable | Purpose |
 | --- | --- |
 | `RS_GOPLS_BIN` | Run this local server directly. |
-| `RS_GOPLS_VERSION` | Override the selected tag, for example `v0.1.0`. |
+| `RS_GOPLS_VERSION` | Override the selected tag, for example `v0.1.1`. |
 | `RS_GOPLS_CACHE_DIR` | Override the OS user cache directory for `rs-gopls`. |
 | `RS_GOPLS_RELEASE_BASE_URL` | Set the mirror base URL. The launcher appends `<tag>/<asset>`. |
 | `RS_GOPLS_DOWNLOAD_ONLY` | Set to `1` to prefetch, verify, and print the cached path to stderr. |
