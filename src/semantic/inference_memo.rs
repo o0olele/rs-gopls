@@ -153,6 +153,10 @@ impl<'w> InferenceMemo<'w> {
         record_stats(|stats| stats.transient_count += 1);
     }
 
+    pub(super) fn transient_epoch(&self) -> u64 {
+        self.transient_epoch
+    }
+
     #[cfg(test)]
     pub(super) fn enabled(&self) -> bool {
         self.enabled

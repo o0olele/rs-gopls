@@ -29,13 +29,34 @@ use super::cursor::{ancestors, is_function};
 
 pub(super) struct Expected {
     shape: Rc<ExpectedShape>,
-    weights: RefCell<HashMap<MemoType, i32>>,
+    // SymbolSearch retains this Expected across import batches.
+    weights: RefCell<HashMap<Rc<MemoType>, i32>>,
+    keys: ExpectedKeys,
+    complete: bool,
+}
+
+#[derive(Default)]
+struct ExpectedKeys {
+    exact: RefCell<HashMap<(usize, Rc<MemoType>), Rc<str>>>,
+    underlying: RefCell<HashMap<Rc<MemoType>, Rc<str>>>,
+    signatures: RefCell<HashMap<MethodSignatureKey, Rc<str>>>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct MethodSignatureKey {
+    lookup_package: String,
+    declaring_package: String,
+    file: PathBuf,
+    signature: SameArc<FunctionSignature>,
+    receiver_parameters: Box<[Option<String>]>,
+    receiver: Option<MemoType>,
+    method_receiver: Option<MemoType>,
 }
 
 #[derive(Eq, Hash, PartialEq)]
 struct ExpectedShape {
-    exact: String,
-    underlying: String,
+    exact: Rc<str>,
+    underlying: Rc<str>,
     nil: bool,
     assertion: bool,
     callable: bool,
@@ -46,7 +67,7 @@ struct ExpectedShape {
 struct ExpectedMethod {
     spelling: String,
     package: Option<String>,
-    signature: String,
+    signature: Rc<str>,
 }
 
 impl ExpectedMethod {
@@ -82,6 +103,7 @@ struct MemoType {
     pointers: u8,
     addressable: bool,
     expression: bool,
+    type_parameter_name: Option<Arc<str>>,
     kind: MemoKind,
 }
 
@@ -120,6 +142,13 @@ impl<T> Hash for SameArc<T> {
 }
 
 impl MemoType {
+    fn normalized(ty: &TypeIdentity<'_>) -> Self {
+        let mut memo = Self::new(ty);
+        memo.addressable = false;
+        memo.expression = false;
+        memo
+    }
+
     fn new(ty: &TypeIdentity<'_>) -> Self {
         let substitutions = |values: &Substitutions<'_>| {
             values
@@ -185,6 +214,7 @@ impl MemoType {
             pointers: ty.pointers,
             addressable: ty.addressable,
             expression: ty.type_expression,
+            type_parameter_name: ty.type_parameter_name.clone(),
             kind,
         }
     }
@@ -201,18 +231,21 @@ impl Expected {
         source: &Source,
         anchor: Node<'_>,
     ) -> Result<Option<Self>> {
+        let epoch = resolver.type_resolution_epoch();
         let syntax = syntax_type(resolver, package, source, anchor)?;
         resolver.check_cancelled()?;
         let Some((ty, assertion)) = syntax else {
             return Ok(None);
         };
-        let Some(exact) = type_key(resolver, &ty, 0)? else {
+        let keys = ExpectedKeys::default();
+        let Some(exact) = type_key(resolver, &keys, &ty, 0, None)? else {
             return Ok(None);
         };
         let Some(base) = resolver.underlying_type(ty)? else {
             return Ok(None);
         };
-        let underlying = type_key(resolver, &base, 0)?.unwrap_or_else(|| exact.clone());
+        let underlying =
+            type_key(resolver, &keys, &base, 0, None)?.unwrap_or_else(|| exact.clone());
         let interface = is_interface(resolver, &base)?;
         let nil = interface
             || base.pointers > 0
@@ -220,15 +253,16 @@ impl Expected {
                 base.kind,
                 TypeKind::Function { .. } | TypeKind::Container(..)
             ) && !matches!(base.kind, TypeKind::Container(ref shape, _) if matches!(shape.as_ref(), Container::Array { .. }))
-            || underlying == "unsafe:Pointer";
+            || underlying.as_ref() == "unsafe:Pointer";
         let methods = if interface {
-            interface_methods(resolver, &base)?
+            interface_methods(resolver, &keys, &base)?
         } else {
             Vec::new()
         };
         let callable = [&exact, &underlying]
             .into_iter()
             .any(|key| key.trim_start_matches('*').starts_with("func("));
+        resolver.check_cancelled()?;
         Ok(Some(Self {
             shape: Rc::new(ExpectedShape {
                 exact,
@@ -239,6 +273,8 @@ impl Expected {
                 methods,
             }),
             weights: RefCell::new(HashMap::new()),
+            keys,
+            complete: epoch == resolver.type_resolution_epoch(),
         }))
     }
 
@@ -259,9 +295,10 @@ impl Expected {
             unreachable!("scoring an inferred initializer");
         };
         let file = path_key(&resolved.file);
-        let key = resolver
-            .indexes
-            .content_identity(&file)
+        let key = self
+            .complete
+            .then(|| resolver.indexes.content_identity(&file))
+            .flatten()
             .map(|content| InferredMemo {
                 expected: Rc::clone(&self.shape),
                 package: resolved.package.id().to_owned(),
@@ -283,6 +320,7 @@ impl Expected {
             expected_weight_stats(|stats| stats.shared_cache_hits += 1);
             return Ok(weight);
         }
+        let epoch = resolver.type_resolution_epoch();
         let default = if *result_index != 0 {
             None
         } else if file == path_key(&source.path) {
@@ -293,12 +331,15 @@ impl Expected {
                 .filter(|node| node.byte_range() == *initializer)
                 .and_then(untyped_default)
         } else {
-            resolver
-                .indexes
-                .declaration_source(&resolved.file)
-                .ok()
-                .flatten()
-                .and_then(|decls| decls.initializer(initializer)?.untyped_default)
+            match resolver.indexes.declaration_source(&resolved.file) {
+                Ok(decls) => {
+                    decls.and_then(|decls| decls.initializer(initializer)?.untyped_default)
+                }
+                Err(_) => {
+                    resolver.mark_incomplete_completion_type();
+                    None
+                }
+            }
         };
         resolver.check_cancelled()?;
         // The resolver recognizes shadowing of true and false before the
@@ -309,21 +350,24 @@ impl Expected {
             None
         };
         let weight = if let Some(ty) = inferred {
-            self.weight(resolver, &ty)?
+            Some(self.weight(resolver, &ty)?)
         } else if let Some(value) = default {
             let key = named_key("builtin", value);
-            self.keys_weight(&key, Some(&key))
+            Some(self.keys_weight(&key, Some(&key)))
         } else {
-            0
+            None
         };
-        if let Some(key) = key {
+        resolver.check_cancelled()?;
+        if let (Some(key), Some(weight)) = (key, weight)
+            && epoch == resolver.type_resolution_epoch()
+        {
             let weights = &mut resolver.indexes.inferred_weights;
             if weights.len() >= 512 {
                 weights.clear();
             }
             weights.insert(key, weight);
         }
-        Ok(weight)
+        Ok(weight.unwrap_or(0))
     }
 
     pub(super) fn weight<'w>(
@@ -340,7 +384,7 @@ impl Expected {
         }
         let key = {
             let _memo = expected_weight_phase(ExpectedWeightPhase::MemoKey);
-            MemoType::new(ty)
+            Rc::new(MemoType::normalized(ty))
         };
         if let Some(weight) = self.weights.borrow().get(&key) {
             if let Some(trace) = resolver.indexes.trace() {
@@ -349,45 +393,52 @@ impl Expected {
             expected_weight_stats(|stats| stats.request_cache_hits += 1);
             return Ok(*weight);
         }
+        let epoch = resolver.type_resolution_epoch();
         expected_weight_stats(|stats| stats.full_scores += 1);
-        let weight = self.compute_weight(resolver, ty)?;
-        self.weights.borrow_mut().insert(key, weight);
-        Ok(weight)
+        let weight = self.compute_weight(resolver, ty, &key)?;
+        resolver.check_cancelled()?;
+        if self.complete
+            && let Some(weight) = weight
+            && epoch == resolver.type_resolution_epoch()
+        {
+            self.weights.borrow_mut().insert(key, weight);
+        }
+        Ok(weight.unwrap_or(0))
     }
 
     fn compute_weight<'w>(
         &self,
         resolver: &mut Resolver<'w, '_>,
         ty: &TypeIdentity<'w>,
-    ) -> Result<i32> {
-        let Some(exact) = type_key(resolver, ty, 0)? else {
-            return Ok(0);
+        key: &Rc<MemoType>,
+    ) -> Result<Option<i32>> {
+        let Some(exact) = type_key(resolver, &self.keys, ty, 0, Some(Rc::clone(key)))? else {
+            return Ok(None);
         };
         if self.shape.exact == exact {
-            return Ok(5);
+            return Ok(Some(5));
         }
         if !self.shape.methods.is_empty() {
             expected_weight_stats(|stats| stats.expensive_misses += 1);
-            if has_required_methods(resolver, ty, &self.shape.methods)? {
-                return Ok(5);
+            if has_required_methods(resolver, &self.keys, ty, &self.shape.methods)? {
+                return Ok(Some(5));
             }
         }
         if self.shape.assertion {
-            return Ok(0);
+            return Ok(Some(0));
         }
-        let Some(base) = resolver.underlying_type(ty.clone())? else {
-            return Ok(0);
+        let Some(underlying) = self.keys.underlying_key(resolver, ty, key)? else {
+            return Ok(None);
         };
-        let underlying = type_key(resolver, &base, 0)?;
-        Ok(self.keys_weight(&exact, underlying.as_deref()))
+        Ok(Some(self.keys_weight(&exact, Some(&underlying))))
     }
 
     pub(super) fn keys_weight(&self, exact: &str, underlying: Option<&str>) -> i32 {
-        if self.shape.exact == exact {
+        if self.shape.exact.as_ref() == exact {
             5
         } else if !self.shape.assertion
             && underlying.is_some_and(|underlying| {
-                self.shape.underlying == underlying
+                self.shape.underlying.as_ref() == underlying
                     || numeric_family(&self.shape.underlying)
                         .is_some_and(|family| numeric_family(underlying) == Some(family))
             })
@@ -396,6 +447,35 @@ impl Expected {
         } else {
             0
         }
+    }
+}
+
+impl ExpectedKeys {
+    fn underlying_key<'w>(
+        &self,
+        resolver: &mut Resolver<'w, '_>,
+        ty: &TypeIdentity<'w>,
+        memo: &Rc<MemoType>,
+    ) -> Result<Option<Rc<str>>> {
+        if let Some(key) = self.underlying.borrow().get(memo).cloned() {
+            expected_weight_stats(|stats| stats.underlying_key_cache_hits += 1);
+            return Ok(Some(key));
+        }
+        let epoch = resolver.type_resolution_epoch();
+        let Some(base) = resolver.underlying_type(ty.clone())? else {
+            resolver.mark_incomplete_completion_type();
+            return Ok(None);
+        };
+        let key = type_key(resolver, self, &base, 0, None)?;
+        resolver.check_cancelled()?;
+        if let Some(key) = &key
+            && epoch == resolver.type_resolution_epoch()
+        {
+            self.underlying
+                .borrow_mut()
+                .insert(Rc::clone(memo), Rc::clone(key));
+        }
+        Ok(key)
     }
 }
 
@@ -434,6 +514,7 @@ fn builtin_error<'w>(resolver: &mut Resolver<'w, '_>, ty: &TypeIdentity<'w>) -> 
 
 fn interface_methods<'w>(
     resolver: &mut Resolver<'w, '_>,
+    keys: &ExpectedKeys,
     ty: &TypeIdentity<'w>,
 ) -> Result<Vec<ExpectedMethod>> {
     if builtin_error(resolver, ty)? {
@@ -450,7 +531,7 @@ fn interface_methods<'w>(
     let mut methods = Vec::new();
     for member in &members {
         resolver.check_cancelled()?;
-        if let Some(signature) = method_signature(resolver, member, None)? {
+        if let Some(signature) = method_signature(resolver, keys, ty.package, member, None)? {
             methods.push(ExpectedMethod {
                 spelling: member.name.clone(),
                 package: method_package(member).map(str::to_owned),
@@ -463,6 +544,7 @@ fn interface_methods<'w>(
 
 fn has_required_methods<'w>(
     resolver: &mut Resolver<'w, '_>,
+    keys: &ExpectedKeys,
     ty: &TypeIdentity<'w>,
     required: &[ExpectedMethod],
 ) -> Result<bool> {
@@ -470,18 +552,29 @@ fn has_required_methods<'w>(
         return Ok(required.iter().all(|method| {
             method.spelling == "Error"
                 && method.package.is_none()
-                && method.signature == ERROR_SIGNATURE
+                && method.signature.as_ref() == ERROR_SIGNATURE
         }));
     }
     let mut receiver = ty.clone();
     receiver.addressable = false;
     receiver.type_expression = false;
+    #[cfg(test)]
+    let (trace, cancelled) = (
+        resolver.indexes.trace().cloned(),
+        resolver.indexes.cancelled,
+    );
     let members = {
         let _traversal = expected_weight_phase(ExpectedWeightPhase::MethodTraversal);
         resolver.visible_members_matching(receiver.package, &receiver, |name| {
-            required.iter().any(|method| method.spelling == name)
+            let matches = required.iter().any(|method| method.spelling == name);
+            #[cfg(test)]
+            if matches && let Some(trace) = &trace {
+                trace.checkpoint("expected_weight_methods", cancelled);
+            }
+            matches
         })?
     };
+    resolver.check_cancelled()?;
     let mut selected = Vec::with_capacity(required.len());
     for method in required {
         let Some(member) = members.iter().find(|member| method.matches(member)) else {
@@ -491,8 +584,8 @@ fn has_required_methods<'w>(
     }
     for (method, member) in required.iter().zip(selected) {
         resolver.check_cancelled()?;
-        if method_signature(resolver, member, Some(required))?.as_deref()
-            != Some(method.signature.as_str())
+        if method_signature(resolver, keys, receiver.package, member, Some(required))?.as_deref()
+            != Some(method.signature.as_ref())
         {
             return Ok(false);
         }
@@ -502,12 +595,29 @@ fn has_required_methods<'w>(
 
 fn method_signature<'w>(
     resolver: &mut Resolver<'w, '_>,
+    keys: &ExpectedKeys,
+    lookup_package: &Package,
     member: &VisibleMember<'w>,
     required: Option<&[ExpectedMethod]>,
-) -> Result<Option<String>> {
+) -> Result<Option<Rc<str>>> {
     let SymbolKind::Function(signature) = &member.resolved.symbol.kind else {
         return Ok(None);
     };
+    let resolved = &member.resolved;
+    let memo = MethodSignatureKey {
+        lookup_package: lookup_package.id().to_owned(),
+        declaring_package: resolved.package.id().to_owned(),
+        file: path_key(&resolved.file),
+        signature: SameArc(Arc::clone(signature)),
+        receiver_parameters: resolved.symbol.receiver_parameters.clone(),
+        receiver: resolved.receiver.as_ref().map(MemoType::normalized),
+        method_receiver: resolved.method_receiver.as_deref().map(MemoType::new),
+    };
+    if let Some(signature) = keys.signatures.borrow().get(&memo).cloned() {
+        expected_weight_stats(|stats| stats.signature_cache_hits += 1);
+        return Ok(Some(signature));
+    }
+    let epoch = resolver.type_resolution_epoch();
     let unrelated = required
         .is_some_and(|methods| !methods.iter().any(|method| method.spelling == member.name));
     let _signature = expected_weight_phase(if unrelated {
@@ -519,10 +629,20 @@ fn method_signature<'w>(
         pointers: 0,
         kind: TypeRefKind::Function(signature.clone()),
     };
-    let Some(ty) = resolver.type_from_symbol(&member.resolved, reference, false)? else {
+    let Some(ty) = resolver.type_from_symbol(resolved, reference, false)? else {
+        resolver.mark_incomplete_completion_type();
         return Ok(None);
     };
-    type_key(resolver, &ty, 0)
+    let signature = type_key(resolver, keys, &ty, 0, None)?;
+    resolver.check_cancelled()?;
+    if let Some(signature) = &signature
+        && epoch == resolver.type_resolution_epoch()
+    {
+        keys.signatures
+            .borrow_mut()
+            .insert(memo, Rc::clone(signature));
+    }
+    Ok(signature)
 }
 
 pub(super) fn named_key(package: &str, name: &str) -> String {
@@ -536,14 +656,45 @@ pub(super) fn named_key(package: &str, name: &str) -> String {
 
 fn type_key<'w>(
     resolver: &mut Resolver<'w, '_>,
+    keys: &ExpectedKeys,
     ty: &TypeIdentity<'w>,
     depth: usize,
-) -> Result<Option<String>> {
-    let _key = (depth == 0).then(|| expected_weight_phase(ExpectedWeightPhase::TypeKey));
+    memo: Option<Rc<MemoType>>,
+) -> Result<Option<Rc<str>>> {
+    const DEPTH_LIMIT: usize = 16;
     resolver.check_cancelled()?;
-    if depth >= 16 {
+    if depth >= DEPTH_LIMIT {
         return Ok(None);
     }
+    // A key built at a shallower depth can reach types past this call's limit.
+    let memo = (
+        DEPTH_LIMIT - depth,
+        memo.unwrap_or_else(|| Rc::new(MemoType::normalized(ty))),
+    );
+    if let Some(key) = keys.exact.borrow().get(&memo).cloned() {
+        expected_weight_stats(|stats| stats.type_key_cache_hits += 1);
+        return Ok(Some(key));
+    }
+    let epoch = resolver.type_resolution_epoch();
+    let _key = (depth == 0).then(|| expected_weight_phase(ExpectedWeightPhase::TypeKey));
+    let key = build_type_key(resolver, keys, ty, depth)?;
+    resolver.check_cancelled()?;
+    if let Some(key) = &key {
+        if epoch == resolver.type_resolution_epoch() {
+            keys.exact.borrow_mut().insert(memo, Rc::clone(key));
+        }
+    } else if depth == 0 {
+        resolver.mark_incomplete_completion_type();
+    }
+    Ok(key)
+}
+
+fn build_type_key<'w>(
+    resolver: &mut Resolver<'w, '_>,
+    keys: &ExpectedKeys,
+    ty: &TypeIdentity<'w>,
+    depth: usize,
+) -> Result<Option<Rc<str>>> {
     let Some(ty) = resolver.resolve_alias(ty.clone())? else {
         return Ok(None);
     };
@@ -557,26 +708,26 @@ fn type_key<'w>(
                     named_key(package, &name)
                 };
             if !arguments.is_empty() {
-                let mut keys = Vec::with_capacity(arguments.len());
+                let mut arguments_keys = Vec::with_capacity(arguments.len());
                 for argument in arguments {
                     let Some(key) = argument
                         .as_ref()
-                        .map(|ty| type_key(resolver, ty, depth + 1))
+                        .map(|ty| type_key(resolver, keys, ty, depth + 1, None))
                         .transpose()?
                         .flatten()
                     else {
                         return Ok(None);
                     };
-                    keys.push(key);
+                    arguments_keys.push(key);
                 }
                 key.push('[');
-                key.push_str(&keys.join(","));
+                key.push_str(&arguments_keys.join(","));
                 key.push(']');
             }
             key
         }
         TypeKind::Container(container, _) => {
-            let mut child = |ty| type_key(resolver, ty, depth + 1);
+            let mut child = |ty| type_key(resolver, keys, ty, depth + 1, None);
             match container.as_ref() {
                 Container::Slice(element) => child(element)?.map(|key| format!("[]{key}")),
                 Container::Array { element, length } => child(element)?
@@ -633,7 +784,7 @@ fn type_key<'w>(
                 let mut labels = Vec::new();
                 for ty in types {
                     let Some(ty) = ty else { return Ok(None) };
-                    let Some(label) = type_key(resolver, &ty, depth + 1)? else {
+                    let Some(label) = type_key(resolver, keys, &ty, depth + 1, None)? else {
                         return Ok(None);
                     };
                     labels.push(label);
@@ -654,7 +805,7 @@ fn type_key<'w>(
         ),
         TypeKind::Parameter(_) => return Ok(None),
     };
-    Ok((!base.is_empty()).then(|| format!("{}{base}", "*".repeat(ty.pointers.into()))))
+    Ok((!base.is_empty()).then(|| format!("{}{base}", "*".repeat(ty.pointers.into())).into()))
 }
 
 pub(super) fn argument_or_result<'w>(
@@ -980,3 +1131,7 @@ fn element_type<'w>(
     check_optional_cancelled(cancelled)?;
     Ok(field.and_then(|field| field.ty))
 }
+
+#[cfg(test)]
+#[path = "tests/expected_keys.rs"]
+mod tests;

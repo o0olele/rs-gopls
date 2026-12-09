@@ -1123,6 +1123,12 @@ enum ReferenceInput {
 
 type TypeDetailsMemo = HashMap<String, Option<(PathBuf, TypeDetails)>>;
 
+struct CompletionTypeDetails {
+    value: Option<(PathBuf, TypeDetails)>,
+    // Retain the lookup's proof so scoring can detect recovered declarations on reuse.
+    complete: bool,
+}
+
 // Keep the delivery proof independently of the declaration worksets. The
 // reuse budget limits weak projections; unusually large packages still keep
 // their version observations so they can publish a validated response.
@@ -1264,7 +1270,8 @@ pub(super) struct CompletionRead {
     sdk_watch: Option<SdkRead>,
     // The completion task owns this value for a single graph and set of
     // overlays. Edits and graph replacements discard the task and its keys.
-    types: HashMap<String, HashMap<String, Option<(PathBuf, TypeDetails)>>>,
+    types: HashMap<String, HashMap<String, CompletionTypeDetails>>,
+    incomplete_type_lookups: u64,
     pub(super) type_kinds: HashMap<(String, String), (Option<CompletionItemKind>, bool)>,
 }
 
@@ -1365,6 +1372,7 @@ impl CompletionRead {
             scan_validation: ScanValidation::default(),
             sdk_watch: None,
             types: HashMap::new(),
+            incomplete_type_lookups: 0,
             type_kinds: HashMap::new(),
         }
     }
@@ -3935,15 +3943,17 @@ impl<'a> IndexReader<'a> {
         {
             return Ok(cached.clone());
         }
-        if let Some(cached) = self
-            .completion
-            .as_ref()
-            .and_then(|request| request.types.get(package.id())?.get(name))
+        if let Some(request) = &mut self.completion
+            && let Some(cached) = request
+                .types
+                .get(package.id())
+                .and_then(|types| types.get(name))
         {
-            if let Some(trace) = self.trace() {
+            if let Some(trace) = &request.trace {
                 trace.type_location_hit();
             }
-            return Ok(cached.clone());
+            request.incomplete_type_lookups += u64::from(!cached.complete);
+            return Ok(cached.value.clone());
         }
         if self.reference_dependencies.is_some() {
             return self.find_reference_index(package, PackageLookup::Type(name), |index| {
@@ -3951,6 +3961,8 @@ impl<'a> IndexReader<'a> {
             });
         }
         let mut result = None;
+        let completion = self.completion.is_some();
+        let mut complete = !package.load_error;
         let lookup = PackageLookup::Type(name);
         let files = self.lookup_files(package, Some(lookup))?;
         let mut scan = self.begin_completion_package_scan(package, &files);
@@ -3963,6 +3975,9 @@ impl<'a> IndexReader<'a> {
             let details = index
                 .and_then(|index| index.symbols.type_details(name))
                 .cloned();
+            if completion {
+                complete = complete && self.completion_symbol_file_is_proven(file);
+            }
             self.scan_completion_package_file(&mut scan, file)?;
             if let Some(details) = details {
                 result = Some((file.to_owned(), details));
@@ -3971,11 +3986,18 @@ impl<'a> IndexReader<'a> {
         }
         self.finish_completion_package_scan(scan);
         if let Some(request) = &mut self.completion {
+            request.incomplete_type_lookups += u64::from(!complete);
             request
                 .types
                 .entry(package.id().to_owned())
                 .or_default()
-                .insert(name.to_owned(), result.clone());
+                .insert(
+                    name.to_owned(),
+                    CompletionTypeDetails {
+                        value: result.clone(),
+                        complete,
+                    },
+                );
         }
         if let Some(types) = &mut self.diagnostic_types {
             types
@@ -3984,6 +4006,12 @@ impl<'a> IndexReader<'a> {
                 .insert(name.to_owned(), result.clone());
         }
         Ok(result)
+    }
+
+    pub(super) fn incomplete_type_lookups(&self) -> u64 {
+        self.completion
+            .as_ref()
+            .map_or(0, |request| request.incomplete_type_lookups)
     }
 
     pub(super) fn filtered_index(

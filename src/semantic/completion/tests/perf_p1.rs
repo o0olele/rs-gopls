@@ -104,6 +104,61 @@ impl Fixture {
     }
 }
 
+fn assert_score_reused(stats: &crate::telemetry::ExpectedWeightStats, receivers: usize) {
+    // Each instantiated Box appears as two addressable variables and as the
+    // non-addressable single result of two functions.
+    assert_eq!(stats.full_scores, receivers);
+    assert_eq!(stats.request_cache_hits, receivers * 3);
+    assert_eq!(stats.unrelated_signatures_built, 0);
+}
+
+#[test]
+fn expected_weight_scores_each_normalized_type_once() {
+    let fixture = Fixture::new(4, 1);
+    let mut worker = CompletionWorker::default();
+    let (outcome, stats) = capture_completion_stats(|| worker.run(fixture.capture(None)));
+    assert_eq!(ready(outcome).as_array().unwrap().len(), 16);
+    assert_score_reused(&stats.expected_weight, 4);
+}
+
+#[test]
+fn expected_weight_reuses_embedded_method_signatures_by_instantiation() {
+    let project = TestProject::new();
+    project.write(
+        "leaf.go",
+        "package sample\ntype Leaf[T any] struct{}\nfunc (Leaf[T]) Fit(x T) T { return x }\n",
+    );
+    let (source, position) = marked(concat!(
+        "package sample\ntype Contract interface { Fit(int) int }\n",
+        "type Bad struct { Leaf[string] }\n",
+        "type Left struct { Leaf[int] }\ntype Right struct { Leaf[int] }\n",
+        "var PickBad Bad\nvar PickLeft Left\nvar PickRight Right\n",
+        "func use() { var _ Contract = Pick¦ }\n",
+    ));
+    let path = project.write("sample.go", &source);
+    let mut engine = Engine::new(project.root.clone());
+    install(
+        &mut engine,
+        project.workspace(&["sample.go", "leaf.go"], false),
+        false,
+    );
+    engine.open(path.clone(), source, 1).unwrap();
+    let fixture = Fixture {
+        project,
+        engine,
+        path,
+        position,
+    };
+    let mut worker = CompletionWorker::default();
+    let (outcome, stats) = capture_completion_stats(|| worker.run(fixture.capture(None)));
+    let CompletionResponse::Array(items) = serde_json::from_value(ready(outcome)).unwrap() else {
+        panic!("expected a complete response");
+    };
+    assert_eq!(labels(&items), ["PickLeft", "PickRight", "PickBad"]);
+    assert_eq!(stats.expected_weight.full_scores, 3);
+    assert!(stats.expected_weight.signature_cache_hits > 0);
+}
+
 #[test]
 #[ignore = "release benchmark with real disk files and 30 measured requests per fixture"]
 fn expected_weight_hot_method_sets() {
@@ -152,6 +207,10 @@ fn expected_weight_hot_method_sets() {
                 (0, 0),
                 "{name}: measured a cold request"
             );
+            assert_score_reused(&stats.expected_weight, receivers);
+            if name == "stress" {
+                assert_eq!(stats.expected_weight.budget_triggers, 1);
+            }
             counters = serde_json::to_value(stats.expected_weight).unwrap();
         }
         println!(
@@ -259,25 +318,48 @@ fn expected_weight_preserves_response_and_method_set_semantics() {
     );
     let mut worker = CompletionWorker::default();
     let cases = [
-        ("interface", "func use() { var _ Contract = Pick¦ }\n"),
-        ("private", "func use() { var _ dep.Private = Pick¦ }\n"),
-        ("assertion", "func use(x Contract) { _ = x.(Choice¦) }\n"),
+        (
+            "interface",
+            "func use() { var _ Contract = Pick¦ }\n",
+            "768c04262babfd7166b5255be1aad05be11b1246dbacdb22724d5bcfb70d73b0",
+        ),
+        (
+            "private",
+            "func use() { var _ dep.Private = Pick¦ }\n",
+            "2512c1406fd8c1f14745e9edb317eb92e7d84070868cebaea2f8cea5c7876da9",
+        ),
+        (
+            "assertion",
+            "func use(x Contract) { _ = x.(Choice¦) }\n",
+            "b72fcfc84fb30185915991774cf6b6c70a11e064c18d60c3299f47548948bc5f",
+        ),
         (
             "type_case",
             "func use(x Contract) { switch x.(type) { case Choice¦: } }\n",
+            "97164912ee15be7087a8b87d4cd1bdc67b153413ed2a1855fc030cc854895baa",
         ),
-        ("prefix", "func use() { var _ Contract = PickPo¦inter }\n"),
+        (
+            "prefix",
+            "func use() { var _ Contract = PickPo¦inter }\n",
+            "a033906ee7c2cd3236549340470b9ded10a27908f96e9865696fb6d4956ed4dc",
+        ),
         (
             "function_value",
             "func use() { var _ func() Fn = Offer¦ }\n",
+            "c72059973bd3d0311bd4e559b88ad43fa0f18df7322cc8b1b55948d45653e1e6",
         ),
-        ("function_result", "func use() { var _ Fn = Offer¦ }\n"),
+        (
+            "function_result",
+            "func use() { var _ Fn = Offer¦ }\n",
+            "7c31cb315d53c57b83c34b1d4e67435dbf3a3a6e040453c194c71c483cf65b26",
+        ),
         (
             "auto_import",
             "func use() { var _ Contract = extra.Pick¦ }\n",
+            "a9af5f51288ef108c0e30596e48f97d848f5f28995a0e445bf66e001b403370b",
         ),
     ];
-    for (i, (name, suffix)) in cases.into_iter().enumerate() {
+    for (i, (name, suffix, baseline)) in cases.into_iter().enumerate() {
         let (source, position) = open(
             &mut engine,
             &path,
@@ -347,6 +429,10 @@ fn expected_weight_preserves_response_and_method_set_semantics() {
             }
             _ => unreachable!(),
         }
-        println!("{name}: {}", response_digest(response, &project.root));
+        assert_eq!(
+            response_digest(response, &project.root),
+            baseline,
+            "{name}: response changed from baseline",
+        );
     }
 }

@@ -1226,6 +1226,7 @@ impl<'w> Resolver<'w, '_> {
             )?;
 
             let cancelled = self.indexes.cancelled;
+            let completion = self.indexes.completion.is_some();
             let imports = &self.indexes.file_index(&file)?.imports;
             let resolve = |reference| {
                 materialize_type(
@@ -1242,6 +1243,9 @@ impl<'w> Resolver<'w, '_> {
                 details.underlying
             }) {
                 let Some(mut target) = resolve(base) else {
+                    if completion {
+                        self.inference_memo.transient();
+                    }
                     break;
                 };
                 // A defined pointer permits field selectors through one
@@ -1260,6 +1264,9 @@ impl<'w> Resolver<'w, '_> {
                 let mut member_path = embedded_path.clone();
                 member_path.push(named.name.clone());
                 let Some(mut target) = resolve(embedded) else {
+                    if completion {
+                        self.inference_memo.transient();
+                    }
                     continue;
                 };
                 target.type_expression = owner.type_expression;
@@ -1315,6 +1322,7 @@ impl<'w> Resolver<'w, '_> {
                 embedded,
                 &substitutions,
             ) else {
+                self.mark_incomplete_completion_type();
                 continue;
             };
             self.interface_members(embedded, ancestors, embedded_path, members, matches)?;
@@ -1458,6 +1466,8 @@ impl<'w> Resolver<'w, '_> {
                 .entry(id)
                 .or_default()
                 .insert(receiver.to_owned(), raw_files.clone());
+        } else {
+            self.mark_incomplete_completion_type();
         }
         Ok(raw_files)
     }
@@ -1542,6 +1552,19 @@ impl<'w> Resolver<'w, '_> {
     ) -> Result<Option<(PathBuf, TypeDetails)>> {
         self.indexes
             .type_details(package, name, self.workspace.is_project_package(package))
+    }
+
+    pub(super) fn type_resolution_epoch(&self) -> (u64, u64) {
+        (
+            self.inference_memo.transient_epoch(),
+            self.indexes.incomplete_type_lookups(),
+        )
+    }
+
+    pub(super) fn mark_incomplete_completion_type(&mut self) {
+        if self.indexes.completion.is_some() {
+            self.inference_memo.transient();
+        }
     }
 
     pub(super) fn container(

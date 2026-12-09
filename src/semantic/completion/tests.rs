@@ -20,6 +20,8 @@ use super::*;
 
 mod perf_p0;
 mod perf_p1;
+mod perf_p1_imports;
+mod perf_p1_snapshot;
 
 fn marked(text: &str) -> (String, Position) {
     let (left, right) = text.split_once('¦').expect("source needs a cursor");
