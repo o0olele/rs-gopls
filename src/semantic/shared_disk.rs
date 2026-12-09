@@ -378,6 +378,13 @@ impl FileReadTicket {
         self.captured
     }
 
+    pub(super) fn with_capture(&self, captured: bool) -> Self {
+        Self {
+            captured,
+            ..self.clone()
+        }
+    }
+
     pub(super) fn is_scanned(&self) -> bool {
         self.scanned
     }
@@ -1755,12 +1762,37 @@ impl SharedDiskCache {
     }
 
     pub(super) fn ticket_path_is_current(&self, ticket: &FileReadTicket) -> bool {
-        self.generation() == ticket.generation
-            || self
-                .files
-                .lock()
-                .unwrap()
-                .path_is_current(&ticket.key, ticket.generation)
+        self.path_is_current_since(&ticket.key, ticket.generation)
+    }
+
+    pub(super) fn path_is_current_since(&self, key: &Path, generation: u64) -> bool {
+        self.generation() == generation
+            || self.files.lock().unwrap().path_is_current(key, generation)
+    }
+
+    pub(super) fn completion_read_is_current(
+        &self,
+        path: &Path,
+        expected: FileObservation,
+        ticket: Option<&FileReadTicket>,
+    ) -> bool {
+        #[cfg(windows)]
+        if let Some((ticket, revision)) =
+            ticket.and_then(|ticket| Some((ticket, ticket.persistent_revision?)))
+        {
+            // A path observation on Windows cannot detect a rewrite that
+            // restores the modification time. Use the source proof when the
+            // declaration read already supplied one.
+            return persistent::SourceProbe::open(path, &ticket.key).is_ok_and(|source| {
+                ticket.matches_handle(&source)
+                    && matches!(
+                        source.verify(revision, false),
+                        Ok(persistent::Verification::StrongHit | persistent::Verification::WeakHit)
+                    )
+            }) && self.ticket_path_is_current(ticket);
+        }
+        FileObservation::read(path).ok() == Some(expected)
+            && ticket.is_none_or(|ticket| self.ticket_path_is_current(ticket))
     }
 
     pub(super) fn validates_ticket(

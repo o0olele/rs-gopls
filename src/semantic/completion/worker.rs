@@ -432,9 +432,8 @@ impl WorkerCaches {
                 CompletionDependencyProof::Tracked(CompletionDependencies::default()),
             ));
         };
-        let disk_ticket = document.read_ticket().cloned();
         let generation = (!input.local_only).then_some(input.stamp.graph);
-        let (response, proof) = match snapshot.complete_document(
+        let (response, (proof, disk_reads)) = match snapshot.complete_document(
             document,
             input.position,
             &input.caps,
@@ -473,11 +472,9 @@ impl WorkerCaches {
             trace.checkpoint("validate_disk", Some(cancelled));
         }
         check_cancelled(cancelled)?;
-        let current = disk_ticket.is_none_or(|ticket| ticket.matches_disk(&input.path));
+        let _reads = trace.map(|trace| trace.phase("validate_disk_reads"));
+        disk_reads.validate(snapshot.shared_disk(), cancelled)?;
         check_cancelled(cancelled)?;
-        if !current {
-            return Err(StaleCompletion.into());
-        }
         Ok(CompletionOutcome::Ready(value, proof))
     }
 }
@@ -506,11 +503,15 @@ fn encode_completion(response: CompletionResponse, cancelled: &AtomicBool) -> Re
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::Ordering;
 
     use lsp_types::{CompletionItem, CompletionList};
+    use serde_json::json;
 
     use super::*;
+    use crate::semantic::index::CompletionRead;
+    use crate::semantic::package_index::{PackageLookup, PackageLookupFiles};
     use crate::test_support::TestProject;
 
     #[test]
@@ -581,5 +582,91 @@ mod tests {
             );
             assert!(encode_completion(response, &AtomicBool::new(true)).is_err());
         }
+    }
+
+    #[test]
+    fn completion_worker_rechecks_disk_files_pruned_by_the_shared_package_index() {
+        let project = TestProject::new();
+        let origin = project.write(
+            "origin.go",
+            "package sample\nimport \"example.test/dep\"\nvar _ = dep.Ne\n",
+        );
+        let pruned = project.write("other.go", "package sample\nvar Other int\n");
+        let dependency = project.write("dep/api.go", "package dep\nvar Nest int\n");
+        let listing = [
+            json!({
+                "Dir": project.root, "ImportPath": "example.test/sample", "Name": "sample",
+                "GoFiles": ["origin.go", "other.go"], "Imports": ["example.test/dep"]
+            }),
+            json!({
+                "Dir": dependency.parent().unwrap(), "ImportPath": "example.test/dep", "Name": "dep",
+                "GoFiles": ["api.go"]
+            }),
+        ]
+        .map(|package| package.to_string())
+        .join("\n");
+        let mut engine = Engine::new(project.root.clone());
+        let workspace =
+            Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, false);
+        assert!(engine.install_workspace(engine.workspace_load(), workspace));
+        engine.use_empty_completion_sdk();
+        {
+            let mut snapshot = engine.snapshot();
+            let workspace = snapshot.workspace().unwrap();
+            let package = workspace.package_of_file(&origin).unwrap();
+            let index = snapshot
+                .diagnostic_resolver(workspace, None)
+                .indexes
+                .prepare_package_index(package)
+                .unwrap()
+                .expect("shared package index");
+            let mut request = CompletionRead::new(None);
+            let lookup = PackageLookup::Symbol("dep", None);
+            let files = snapshot
+                .resolver_with_completion(workspace, Some(&mut request))
+                .indexes
+                .lookup_files(package, Some(lookup))
+                .unwrap();
+            let PackageLookupFiles::Indexed(reused) = &files else {
+                panic!("completion must reuse the shared package index");
+            };
+            assert!(Arc::ptr_eq(reused, &index));
+            assert!(files.iter(lookup).next().is_none());
+        }
+        let position = Position::new(2, 14);
+        let capture = |engine: &Engine| {
+            engine.capture_completion(
+                &origin,
+                position,
+                CompletionClientCapabilities::default(),
+                None,
+                CancelToken::default(),
+                false,
+            )
+        };
+        let mut worker = CompletionWorker::default();
+        let CompletionOutcome::Ready(before, _) = worker.run(capture(&engine)) else {
+            panic!("expected completion before the disk rewrite");
+        };
+        assert!(
+            before
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == "Nest")
+        );
+        let rewritten = Arc::new(AtomicBool::new(false));
+        let wrote = rewritten.clone();
+        engine.set_completion_hook(Some(Arc::new(move |_, phase, _| {
+            if phase == "validate_disk" {
+                fs::write(&pruned, "package sample\nvar dep struct{ Newly int }\n").unwrap();
+                wrote.store(true, Ordering::Relaxed);
+            }
+        })));
+        assert!(matches!(
+            worker.run(capture(&engine)),
+            CompletionOutcome::Failed(error) if error.is::<StaleCompletion>()
+        ));
+        assert!(rewritten.load(Ordering::Relaxed));
     }
 }

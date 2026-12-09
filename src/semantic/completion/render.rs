@@ -624,7 +624,8 @@ impl EagerDocs {
         let cached = prepared
             .as_ref()
             .and_then(|source| source.text.clone())
-            .filter(|text| disk.validates_read(&self.file, text));
+            .or_else(|| request.projected_text(&self.key))
+            .filter(|text| request.validates_completion_text(&disk, &self.file, &self.key, text));
         let mut text = match cached {
             Some(text) => text,
             None => match disk.read(&self.file, cancelled, None) {
@@ -646,6 +647,7 @@ impl EagerDocs {
             disk.attach_presentation_proof(&self.file, &mut text, saved)?;
         }
         disk.recover_presentation_proof(&self.file, &mut text, cancelled)?;
+        request.remember_text(&self.key, &text)?;
         let cached_syntax = request.get_syntax(&self.key, &text.text);
         let source = match disk.completion_doc_syntax(
             snapshot.parser(),

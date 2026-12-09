@@ -15,7 +15,7 @@ use lsp_types::{CompletionItemKind, Range, TextDocumentContentChangeEvent};
 use tree_sitter::Parser;
 
 use super::completion::{
-    CompletionDependencies, CompletionDependencyProof, InferredMemo, Trace,
+    CompletionDependencies, CompletionDependencyProof, InferredMemo, StaleCompletion, Trace,
     disk_observation::{DirectoryObservations, DirectoryWatch},
     prefilter::{BYTE_LIMIT, FileNames, SOURCE_LIMIT, Stamp},
     render::{Description, package_name},
@@ -1116,18 +1116,142 @@ enum ReferenceInput {
 
 type TypeDetailsMemo = HashMap<String, Option<(PathBuf, TypeDetails)>>;
 
+// Keep the delivery proof independently of the declaration worksets. The
+// reuse budget limits weak projections; unusually large packages still keep
+// their version observations so they can publish a validated response.
+const COMPLETION_REUSE_PATHS: usize = 4_096;
+const COMPLETION_REUSE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct CompletionDiskReads {
+    files: HashMap<PathBuf, CompletionDiskFile>,
+    reuse_paths: usize,
+    reuse_bytes: usize,
+    sdk_watch: Option<SdkRead>,
+}
+
+struct CompletionDiskFile {
+    observation: FileObservation,
+    fingerprint: Option<u64>,
+    ticket: Option<FileReadTicket>,
+    projection: CompletionProjection,
+    scan_verified: bool,
+}
+
+impl CompletionDiskReads {
+    fn accepts_live_text(&self, key: &Path, text: &NavigationText) -> bool {
+        text.read_ticket.as_ref().is_some_and(|ticket| {
+            !ticket.is_captured()
+                && !ticket.is_scanned()
+                && self.files.get(key).is_some_and(|saved| {
+                    saved.observation == ticket.observation()
+                        && saved.fingerprint == Some(ticket.fingerprint())
+                        && saved
+                            .ticket
+                            .as_ref()
+                            .is_none_or(|previous| previous.same_revision(ticket))
+                })
+        })
+    }
+
+    fn observe(
+        &mut self,
+        key: &Path,
+        observation: FileObservation,
+        fingerprint: Option<u64>,
+        ticket: Option<&FileReadTicket>,
+    ) -> Result<()> {
+        if let Some(saved) = self.files.get_mut(key) {
+            if saved.observation != observation
+                || saved
+                    .fingerprint
+                    .zip(fingerprint)
+                    .is_some_and(|(old, new)| old != new)
+                || saved
+                    .ticket
+                    .as_ref()
+                    .zip(ticket)
+                    .is_some_and(|(old, new)| !old.same_revision(new))
+            {
+                return Err(StaleCompletion.into());
+            }
+            saved.fingerprint = saved.fingerprint.or(fingerprint);
+            if saved.ticket.is_none() {
+                saved.ticket = ticket.cloned();
+            }
+        } else {
+            let cost = size_of::<(PathBuf, CompletionDiskFile)>()
+                .saturating_add(key.as_os_str().len().saturating_mul(2));
+            let reusable = self.reuse_paths < COMPLETION_REUSE_PATHS
+                && self.reuse_bytes.saturating_add(cost) <= COMPLETION_REUSE_BYTES;
+            if reusable {
+                self.reuse_paths += 1;
+                self.reuse_bytes += cost;
+            }
+            self.files.insert(
+                key.to_owned(),
+                CompletionDiskFile {
+                    observation,
+                    fingerprint,
+                    ticket: ticket.cloned(),
+                    projection: CompletionProjection {
+                        reusable,
+                        ..Default::default()
+                    },
+                    scan_verified: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn observe_ticket(&mut self, key: &Path, ticket: &FileReadTicket) -> Result<()> {
+        self.observe(
+            key,
+            ticket.observation(),
+            Some(ticket.fingerprint()),
+            Some(ticket),
+        )
+    }
+
+    pub(super) fn validate(&self, disk: &SharedDiskCache, cancelled: &AtomicBool) -> Result<()> {
+        check_cancelled(cancelled)?;
+        if self.sdk_watch.as_ref().is_some_and(SdkRead::changed) {
+            return Err(StaleCompletion.into());
+        }
+        for (path, saved) in &self.files {
+            check_cancelled(cancelled)?;
+            crate::telemetry::completion_stats(|stats| stats.delivery_disk_reads += 1);
+            if !disk.completion_read_is_current(path, saved.observation, saved.ticket.as_ref()) {
+                return Err(StaleCompletion.into());
+            }
+        }
+        check_cancelled(cancelled)
+    }
+}
+
+#[derive(Default)]
+struct CompletionProjection {
+    declarations: Weak<SharedDeclarations>,
+    text: Weak<String>,
+    reusable: bool,
+    text_captured: bool,
+    declarations_captured: bool,
+}
+
 pub(super) struct CompletionRead {
     pub(super) trace: Option<Trace>,
     dependencies: RefCell<CompletionDependencies>,
+    disk_reads: CompletionDiskReads,
     pub(super) prefetched: HashMap<PathBuf, NavigationText>,
     sources: VecDeque<(PathBuf, CompletionSource)>,
+    has_scanned_handoff: bool,
     presentations: Lru<PathBuf, (PresentationRevision, Arc<SharedPresentation>)>,
     pub(super) document: Option<(Rc<IndexedSource>, FileReadTicket)>,
     bytes: usize,
     disk_observations: DirectoryObservations,
     sdk_name_observations: BTreeMap<PathBuf, FileObservation>,
     scan_validation: ScanValidation,
-    verified_declarations: HashMap<PathBuf, FileReadTicket>,
     sdk_watch: Option<SdkRead>,
     // The completion task owns this value for a single graph and set of
     // overlays. Edits and graph replacements discard the task and its keys.
@@ -1139,6 +1263,12 @@ struct SdkRead {
     watch: Arc<DirectoryWatch>,
     generation: u64,
     trusted_names: bool,
+}
+
+impl SdkRead {
+    fn changed(&self) -> bool {
+        self.trusted_names && self.watch.generation() != Some(self.generation)
+    }
 }
 
 const REQUEST_PRESENTATION_ENTRIES: usize = 16;
@@ -1214,15 +1344,16 @@ impl CompletionRead {
         Self {
             trace,
             dependencies: RefCell::default(),
+            disk_reads: CompletionDiskReads::default(),
             prefetched: HashMap::new(),
             sources: VecDeque::new(),
+            has_scanned_handoff: false,
             presentations: Lru::new(REQUEST_PRESENTATION_ENTRIES, REQUEST_PRESENTATION_BYTES),
             document: None,
             bytes: 0,
             disk_observations: DirectoryObservations::default(),
             sdk_name_observations: Default::default(),
             scan_validation: ScanValidation::default(),
-            verified_declarations: HashMap::new(),
             sdk_watch: None,
             types: HashMap::new(),
             type_kinds: HashMap::new(),
@@ -1265,12 +1396,15 @@ impl CompletionRead {
         text: NavigationText,
         load: impl FnOnce(&mut NavigationText) -> Result<Arc<SharedPresentation>>,
     ) -> Result<Arc<SharedPresentation>> {
+        let accepted = self.disk_reads.accepts_live_text(key, &text);
         let mut revision = PresentationRevision::Disk(text);
         if let Some((saved, display)) = self.presentations.get(key)
             && saved.matches(&revision)
             && let PresentationRevision::Disk(saved) = saved
         {
-            if presentation_revision_current(disk, path, key, saved, &mut self.scan_validation) {
+            if accepted
+                || presentation_revision_current(disk, path, key, saved, &mut self.scan_validation)
+            {
                 presentation_memo(PresentationMemo::Hit);
                 return Ok(display.clone());
             }
@@ -1296,6 +1430,9 @@ impl CompletionRead {
         key: &Path,
         text: &NavigationText,
     ) -> bool {
+        if self.disk_reads.accepts_live_text(key, text) {
+            return true;
+        }
         presentation_revision_current(disk, path, key, text, &mut self.scan_validation)
             && text.read_ticket.as_ref().is_none_or(|ticket| {
                 !ticket.is_scanned()
@@ -1328,8 +1465,115 @@ impl CompletionRead {
         self.dependencies.borrow_mut().directory(directory);
     }
 
-    pub(super) fn into_dependencies(self) -> CompletionDependencyProof {
-        self.dependencies.take().finish()
+    pub(super) fn into_dependencies(mut self) -> (CompletionDependencyProof, CompletionDiskReads) {
+        self.disk_reads.sdk_watch = self.sdk_watch.take();
+        (
+            self.dependencies.take().finish(),
+            std::mem::take(&mut self.disk_reads),
+        )
+    }
+
+    pub(super) fn observe_document(&mut self, path: &Path, ticket: &FileReadTicket) -> Result<()> {
+        self.disk_reads.observe_ticket(&path_key(path), ticket)
+    }
+
+    pub(super) fn remember_text(&mut self, key: &Path, text: &NavigationText) -> Result<()> {
+        if let Some(ticket) = &text.read_ticket {
+            self.disk_reads.observe_ticket(key, ticket)?;
+            if let Some(projection) = self.projection(key) {
+                projection.text = Arc::downgrade(&text.text);
+                projection.text_captured = ticket.is_captured();
+            }
+        }
+        Ok(())
+    }
+
+    fn remember_projection(&mut self, key: &Path, source: &PreparedDeclarations) -> Result<()> {
+        if let Some(ticket) = &source.ticket {
+            self.disk_reads.observe_ticket(key, ticket)?;
+            if let Some(projection) = self.projection(key) {
+                projection.declarations = Arc::downgrade(&source.declarations);
+                if let Some(text) = &source.text {
+                    projection.text = Arc::downgrade(&text.text);
+                    projection.text_captured = ticket.is_captured();
+                }
+                projection.declarations_captured = ticket.is_captured();
+            }
+        }
+        Ok(())
+    }
+
+    fn projection(&mut self, key: &Path) -> Option<&mut CompletionProjection> {
+        let projection = &mut self.disk_reads.files.get_mut(key)?.projection;
+        projection.reusable.then_some(projection)
+    }
+
+    pub(super) fn projected_text(&self, key: &Path) -> Option<NavigationText> {
+        let saved = self.disk_reads.files.get(key)?;
+        let projection = &saved.projection;
+        let ticket = saved.ticket.as_ref()?;
+        Some(NavigationText {
+            text: projection.text.upgrade()?,
+            stamp: Some(ticket.observation().stamp),
+            read_ticket: Some(ticket.with_capture(projection.text_captured)),
+        })
+    }
+
+    fn projected_declarations(
+        &mut self,
+        path: &Path,
+        key: &Path,
+    ) -> Result<Option<Rc<PreparedDeclarations>>> {
+        // A scanner may have provided a fresh captured version between
+        // resolver passes. Compare it before reusing an older projection.
+        if let Some(text) = self.scanned_source(key) {
+            let ticket = text.read_ticket.clone();
+            if let Some(ticket) = ticket.as_ref()
+                && self.disk_reads.files.contains_key(key)
+            {
+                self.disk_reads.observe_ticket(key, ticket)?;
+            }
+            return Ok(None);
+        }
+        let Some((declarations, ticket, captured)) =
+            self.disk_reads.files.get(key).and_then(|saved| {
+                Some((
+                    saved.projection.declarations.upgrade()?,
+                    saved.ticket.as_ref()?,
+                    saved.projection.declarations_captured,
+                ))
+            })
+        else {
+            return Ok(self.declarations(key));
+        };
+        crate::telemetry::completion_stats(|stats| stats.declaration_read_reuses += 1);
+        Ok(Some(Rc::new(PreparedDeclarations {
+            declarations,
+            text: self
+                .projected_text(key)
+                .filter(|text| text.is_captured() == captured),
+            ticket: Some(ticket.with_capture(captured)),
+            persistent_spellings: None,
+            fingerprint: ticket.fingerprint(),
+            path: path.to_owned(),
+            produced: false,
+        })))
+    }
+
+    fn scanned_source(&self, key: &Path) -> Option<&NavigationText> {
+        self.prefetched.get(key).or_else(|| {
+            if !self.has_scanned_handoff {
+                return None;
+            }
+            self.sources.iter().find_map(|(path, source)| match source {
+                CompletionSource::Scanned(text) if path == key => Some(text),
+                _ => None,
+            })
+        })
+    }
+
+    fn has_scanned_source(&self, key: &Path) -> bool {
+        self.scanned_source(key).is_some()
     }
 
     pub(super) fn completion_disk_is_current(
@@ -1338,11 +1582,7 @@ impl CompletionRead {
         cancel: Option<&crate::workspace::CancelToken>,
     ) -> Result<bool> {
         check_optional_cancelled(cancel.map(crate::workspace::CancelToken::flag))?;
-        if self
-            .sdk_watch
-            .as_ref()
-            .is_some_and(|sdk| sdk.trusted_names && sdk.watch.generation() != Some(sdk.generation))
-        {
+        if self.sdk_watch.as_ref().is_some_and(SdkRead::changed) {
             return Ok(false);
         }
         if !self.sdk_name_observations.is_empty() {
@@ -1391,6 +1631,7 @@ impl CompletionRead {
 
     pub(super) fn retain_scanned_text(&mut self, key: &Path) {
         if let Some(text) = self.prefetched.remove(key) {
+            self.has_scanned_handoff = true;
             self.store(key.to_owned(), CompletionSource::Scanned(text));
         }
     }
@@ -2008,16 +2249,18 @@ impl<'a> IndexReader<'a> {
         let Some(ticket) = prepared.ticket.as_ref() else {
             return Ok(());
         };
+        request.disk_reads.observe_ticket(&key, ticket)?;
         let changed = || io::Error::new(io::ErrorKind::Interrupted, "Go source changed");
         let disk = self.shared_disk;
         if !disk.ticket_path_is_current(ticket) {
             return Err(changed().into());
         }
-        if request
-            .verified_declarations
-            .get(&key)
-            .is_some_and(|read| read.same_revision(ticket))
-        {
+        if !ticket.is_scanned() {
+            // The live projection was validated when it entered the read set.
+            // Recheck it after encoding together with the negative inputs.
+            return Ok(());
+        }
+        if request.disk_reads.files[&key].scan_verified {
             return Ok(());
         }
         let valid = if let Some(mut text) = prepared.text.clone() {
@@ -2031,7 +2274,12 @@ impl<'a> IndexReader<'a> {
         if !valid {
             return Err(changed().into());
         }
-        request.verified_declarations.insert(key, ticket.clone());
+        request
+            .disk_reads
+            .files
+            .get_mut(&key)
+            .unwrap()
+            .scan_verified = true;
         Ok(())
     }
 
@@ -2775,6 +3023,12 @@ impl<'a> IndexReader<'a> {
             .unwrap_or(&mut fallback_observations);
         let generation = self.shared_disk.generation();
         let batch = paths.len() >= 8;
+        let mut completion_files = Vec::new();
+        let mut invalidated_file = None;
+        let previous_reads = self
+            .completion
+            .as_ref()
+            .map(|request| &request.disk_reads.files);
         let index = self
             .shared_disk
             .validated_package_index(&key, |selected, proof| {
@@ -2799,14 +3053,65 @@ impl<'a> IndexReader<'a> {
                         let expected = self
                             .workspace
                             .verified_selection_stamp(&file.key, view.disk_changes.get(&file.key));
+                        let previous = previous_reads.and_then(|reads| reads.get(&file.key));
                         let mut observe = || {
+                            if let Some(previous) = previous {
+                                return Some(previous.observation);
+                            }
                             observations
                                 .observe(path, generation, batch)
                                 .map(|(observation, _)| observation)
                                 .or_else(|| FileObservation::read(path).ok())
                         };
-                        if let Some((disk, _)) = file.disk {
-                            return expected == Some(disk.stamp) && observe() == Some(disk);
+                        if let Some((disk, fingerprint)) = file.disk {
+                            if expected != Some(disk.stamp) {
+                                return false;
+                            }
+                            // A same-stamp rewrite can invalidate both the
+                            // guarded core and the shared package postings.
+                            let prepared = if cfg!(windows)
+                                && previous_reads.is_some()
+                                && previous.is_none()
+                            {
+                                let prepared = match self.shared_disk.load_cached_core(
+                                    path,
+                                    &file.key,
+                                    Some((disk, generation)),
+                                    self.cancelled,
+                                ) {
+                                    Ok(prepared) => prepared,
+                                    Err(_) => return false,
+                                };
+                                if !self
+                                    .shared_disk
+                                    .path_is_current_since(&file.key, generation)
+                                {
+                                    invalidated_file = Some(file.key.clone());
+                                    return false;
+                                }
+                                prepared
+                            } else {
+                                None
+                            };
+                            let current = prepared.as_ref().map_or_else(
+                                || observe() == Some(disk),
+                                |source| {
+                                    source.fingerprint == fingerprint
+                                        && source
+                                            .ticket
+                                            .as_ref()
+                                            .is_some_and(|ticket| ticket.observation() == disk)
+                                },
+                            );
+                            if current && previous_reads.is_some() {
+                                completion_files.push((
+                                    file.key.clone(),
+                                    disk,
+                                    Some(fingerprint),
+                                    prepared,
+                                ));
+                            }
+                            return current;
                         }
                         overlay.is_some()
                             && (self.workspace.package_of_file(&file.key).is_none()
@@ -2814,12 +3119,42 @@ impl<'a> IndexReader<'a> {
                                     view.selections
                                         .get(&file.key)
                                         .is_some_and(|disk| disk.stamp == stamp)
-                                        && observe().is_some_and(|disk| disk.stamp == stamp)
+                                        && observe().is_some_and(|disk| {
+                                            if disk.stamp != stamp {
+                                                return false;
+                                            }
+                                            if previous_reads.is_some() {
+                                                completion_files.push((
+                                                    file.key.clone(),
+                                                    disk,
+                                                    None,
+                                                    None,
+                                                ));
+                                            }
+                                            true
+                                        })
                                 }))
                     })
             });
+        if let Some(key) = invalidated_file {
+            self.disk_names.remove(key.as_path());
+            self.disk_index.remove(&key);
+        }
         check_optional_cancelled(self.cancelled)?;
         let index = index.filter(|_| generation == self.shared_disk.generation());
+        if index.is_some()
+            && let Some(request) = &mut self.completion
+        {
+            for (key, observation, fingerprint, prepared) in completion_files {
+                if let Some(prepared) = prepared {
+                    request.remember_projection(&key, &prepared)?;
+                } else {
+                    request
+                        .disk_reads
+                        .observe(&key, observation, fingerprint, None)?;
+                }
+            }
+        }
         #[cfg(test)]
         if diagnostics && let Some(index) = &index {
             package_index::observe_snapshot_index(
@@ -3278,6 +3613,16 @@ impl<'a> IndexReader<'a> {
             {
                 let _ = self.shared_disk.promote_scan_read(path, &text);
             }
+            if let Some(request) = &mut self.completion {
+                request.remember_text(key, &text)?;
+            }
+            return Ok(text);
+        }
+        if let Some(text) = self
+            .completion
+            .as_ref()
+            .and_then(|request| request.projected_text(key))
+        {
             return Ok(text);
         }
         let (text, produced) =
@@ -3285,6 +3630,9 @@ impl<'a> IndexReader<'a> {
                 .read_with_status(path, self.cancelled, self.navigation)?;
         if produced && let Some(trace) = self.trace() {
             trace.read(key, prefilter, project, self.disk_index.contains_key(key));
+        }
+        if let Some(request) = &mut self.completion {
+            request.remember_text(key, &text)?;
         }
         Ok(text)
     }
@@ -3331,6 +3679,7 @@ impl<'a> IndexReader<'a> {
                     &mut request.scan_validation,
                 )
             {
+                request.disk_reads.observe_ticket(key, ticket)?;
                 return Ok(ExportNamesRead::Verified(names));
             }
         }
@@ -3360,6 +3709,7 @@ impl<'a> IndexReader<'a> {
                 &mut request.scan_validation,
             )
         {
+            request.disk_reads.observe_ticket(key, &ticket)?;
             return Ok(ExportNamesRead::Verified(names));
         }
         if let Some(names) = self.shared_disk.load_completion_stub_exports(
@@ -3388,6 +3738,14 @@ impl<'a> IndexReader<'a> {
                 )
                 .then_some(names);
         };
+        if request.disk_reads.files.get(key).is_some_and(|saved| {
+            names.matches_observation(Some(saved.observation))
+                && saved
+                    .fingerprint
+                    .is_none_or(|fingerprint| fingerprint == names.fingerprint())
+        }) {
+            return Some(names);
+        }
         if let Some(ticket) = names.scan_ticket() {
             return self
                 .shared_disk
@@ -3517,18 +3875,35 @@ impl<'a> IndexReader<'a> {
         if self.overlay_or_owned(&key).is_some() || self.request_declarations.peek(&key).is_some() {
             return self.file_index_at(file, &key).map(Some);
         }
+        if self.restore_completion_declarations(file, &key)? {
+            return self.file_index_at(file, &key).map(Some);
+        }
         if let Some(prepared) = self.cached_declaration_source(file, &key)? {
-            self.remember_declarations(key.clone(), prepared);
+            self.remember_declarations(key.clone(), prepared)?;
             return self.file_index_at(file, &key).map(Some);
         }
         if let Some(names) = self.cached_completion_names(file, &key) {
             let matches = accepts(names);
+            if matches {
+                check_optional_cancelled(self.cancelled)?;
+                return self.file_index_at(file, &key).map(Some);
+            }
+            // A positive lexical match only selects the actual declaration
+            // read. The prefilter is itself evidence when it excludes a file.
+            let ticket = names.scan_ticket().cloned();
+            let observation = names.disk_observation();
+            let fingerprint = names.fingerprint();
             check_optional_cancelled(self.cancelled)?;
-            return if matches {
-                self.file_index_at(file, &key).map(Some)
-            } else {
-                Ok(None)
-            };
+            if let Some(request) = &mut self.completion {
+                if let Some(ticket) = &ticket {
+                    request.disk_reads.observe_ticket(&key, ticket)?;
+                } else if let Some(observation) = observation {
+                    request
+                        .disk_reads
+                        .observe(&key, observation, Some(fingerprint), None)?;
+                }
+            }
+            return Ok(None);
         }
         let text = self.completion_text(file, &key, true, project)?;
         if let Some(names) = FileNames::from_read(&text, self.cancelled)? {
@@ -3540,7 +3915,7 @@ impl<'a> IndexReader<'a> {
             }
         }
         let prepared = self.load_declarations_for(file, Some(text))?;
-        self.remember_declarations(key.clone(), prepared);
+        self.remember_declarations(key.clone(), prepared)?;
         self.file_index_at(file, &key).map(Some)
     }
 
@@ -3666,7 +4041,7 @@ impl<'a> IndexReader<'a> {
                                         dependencies
                                             .observations
                                             .remember_declarations(&key, &source);
-                                        self.remember_declarations(key.clone(), source);
+                                        self.remember_declarations(key.clone(), source)?;
                                     }
                                     DependencySource::Absent(text) => {
                                         dependencies.observations.remember(&key, Some(&text));
@@ -3936,13 +4311,28 @@ impl IndexReader<'_> {
         path: &Path,
         key: &Path,
     ) -> Result<Option<PreparedDeclarations>> {
-        if !self.use_captured_disk
-            && self.reference_dependencies.is_none()
-            && let Some(prepared) =
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|request| request.has_scanned_source(key))
+        {
+            return Ok(None);
+        }
+        if !self.use_captured_disk && self.reference_dependencies.is_none() {
+            let generation = self.shared_disk.generation();
+            if let Some(prepared) =
                 self.shared_disk
                     .load_cached_core(path, key, None, self.cancelled)?
-        {
-            return Ok(Some(prepared));
+            {
+                return Ok(Some(prepared));
+            }
+            if self.completion.is_some() && !self.shared_disk.path_is_current_since(key, generation)
+            {
+                // A guarded core probe can disprove a metadata-only match,
+                // for example after a rewrite that restored the timestamp.
+                self.disk_names.remove(key);
+                self.disk_index.remove(key);
+            }
         }
         let Some(index) = self.disk_index.get(key) else {
             return Ok(None);
@@ -3952,7 +4342,11 @@ impl IndexReader<'_> {
         };
         let fingerprint = index.fingerprint;
         self.record_implementation(|stats| stats.declaration_metadata_validations += 1);
-        if !self.shared_disk.validates_read(path, &text) {
+        let accepted = self
+            .completion
+            .as_ref()
+            .is_some_and(|request| request.disk_reads.accepts_live_text(key, &text));
+        if !accepted && !self.shared_disk.validates_read(path, &text) {
             return Ok(None);
         }
         if self.completion.is_some()
@@ -4055,7 +4449,16 @@ impl IndexReader<'_> {
         if let Some(cancelled) = self.cancelled {
             check_cancelled(cancelled)?;
         }
-        let cached = self.request_declarations.get(key).is_some();
+        let mut cached = self.request_declarations.get(key).is_some();
+        if cached
+            && let Some(request) = &mut self.completion
+            && let Some(ticket) = request
+                .scanned_source(key)
+                .and_then(|text| text.read_ticket.clone())
+        {
+            request.disk_reads.observe_ticket(key, &ticket)?;
+            cached = ticket.is_captured() == self.request_declarations.loaded(key).is_captured();
+        }
         record(self.navigation, |counts| counts.declaration_access(cached));
         if cached {
             self.record_implementation(|stats| stats.declaration_workset_hits += 1);
@@ -4099,23 +4502,8 @@ impl IndexReader<'_> {
                 .insert(key.to_owned(), Rc::new(prepared));
             return Ok(());
         }
-        if let Some(saved) = self
-            .completion
-            .as_mut()
-            .and_then(|request| request.declarations(key))
-        {
-            if saved.is_captured()
-                || saved.ticket.as_ref().is_some_and(|ticket| {
-                    self.shared_disk.validates_ticket(
-                        file,
-                        ticket,
-                        saved.text.as_ref().map(|text| &text.text),
-                    )
-                })
-            {
-                self.request_declarations.insert(key.to_owned(), saved);
-                return Ok(());
-            }
+        if self.restore_completion_declarations(file, key)? {
+            return Ok(());
         }
         let captured = self.captured_implementation_text(key).or_else(|| {
             self.reference_dependencies?
@@ -4183,14 +4571,33 @@ impl IndexReader<'_> {
                 .remember_declarations(key, &prepared);
         }
         self.check_captured_revision(key, prepared.fingerprint, prepared.ticket.as_ref())?;
-        self.remember_declarations(key.to_owned(), prepared);
+        self.remember_declarations(key.to_owned(), prepared)?;
         if let Some(started) = started {
             *self.implementation_parse_time.as_mut().unwrap() += started.elapsed();
         }
         Ok(())
     }
 
-    fn remember_declarations(&mut self, key: PathBuf, prepared: PreparedDeclarations) {
+    fn restore_completion_declarations(&mut self, file: &Path, key: &Path) -> Result<bool> {
+        let Some(request) = &mut self.completion else {
+            return Ok(false);
+        };
+        check_optional_cancelled(self.cancelled)?;
+        let Some(saved) = request.projected_declarations(file, key)? else {
+            return Ok(false);
+        };
+        self.request_declarations.insert(key.to_owned(), saved);
+        Ok(true)
+    }
+
+    fn remember_declarations(
+        &mut self,
+        key: PathBuf,
+        prepared: PreparedDeclarations,
+    ) -> Result<()> {
+        if let Some(request) = &mut self.completion {
+            request.remember_projection(&key, &prepared)?;
+        }
         // The implementation worker has a private path index. The direct
         // engine path still publishes verified baselines for file watches.
         let publish = self.reference_dependencies.is_none()
@@ -4204,6 +4611,11 @@ impl IndexReader<'_> {
                 }));
         if publish
             && prepared.ticket.as_ref().is_some_and(|ticket| {
+                if self.completion.is_some() {
+                    // The projection was read in this snapshot and comes
+                    // with a ticket for final delivery validation.
+                    return !ticket.is_captured();
+                }
                 self.shared_disk.validates_ticket(
                     &prepared.path,
                     ticket,
@@ -4230,6 +4642,7 @@ impl IndexReader<'_> {
             );
         }
         self.request_declarations.insert(key, prepared);
+        Ok(())
     }
 
     pub(super) fn diagnostic_outline(
@@ -4283,6 +4696,69 @@ impl IndexReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_disk_reads_outlive_entry_and_byte_evictions() {
+        for (files, capacity) in [
+            (REQUEST_DECLARATION_ENTRIES + 1, 0),
+            (5, REQUEST_DECLARATION_BYTES / 4),
+        ] {
+            let project = crate::test_support::TestProject::new();
+            let disk = SharedDiskCache::default();
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_go::LANGUAGE.into())
+                .unwrap();
+            let mut workset = RequestDeclarations::default();
+            let mut request = CompletionRead::new(None);
+            let mut first = None;
+            for ordinal in 0..files {
+                let path = project.write(
+                    &format!("part{ordinal}.go"),
+                    "package sample\nvar Exported int\n",
+                );
+                let key = path_key(&path);
+                first.get_or_insert_with(|| key.clone());
+                let mut source = disk
+                    .load_declarations(&mut parser, &path, None, None, None)
+                    .unwrap();
+                if capacity != 0 {
+                    let text = source.text.as_mut().unwrap();
+                    let mut padded = String::with_capacity(capacity);
+                    padded.push_str(&text.text);
+                    text.text = Arc::new(padded);
+                }
+                request.remember_projection(&key, &source).unwrap();
+                workset.insert(key, Rc::new(source));
+            }
+            let first = first.unwrap();
+            assert!(workset.peek(&first).is_none());
+            assert_eq!(request.disk_reads.files.len(), files);
+            request.disk_reads.validate(&disk, &UNCANCELLED).unwrap();
+            fs::write(&first, "package sample\nvar Rewritten string\n").unwrap();
+            let error = request
+                .disk_reads
+                .validate(&disk, &UNCANCELLED)
+                .unwrap_err();
+            assert!(error.is::<StaleCompletion>());
+        }
+    }
+
+    #[test]
+    fn completion_disk_reads_reject_two_versions_of_one_path() {
+        let project = crate::test_support::TestProject::new();
+        let path = project.write("sample.go", "package sample\nvar Before int\n");
+        let disk = SharedDiskCache::default();
+        let mut request = CompletionRead::new(None);
+        let initial = disk.read(&path, None, None).unwrap();
+        request.remember_text(&path_key(&path), &initial).unwrap();
+        fs::write(&path, "package sample\nvar Updated string\n").unwrap();
+        let updated = disk.read(&path, None, None).unwrap();
+        let error = request
+            .remember_text(&path_key(&path), &updated)
+            .unwrap_err();
+        assert!(error.is::<StaleCompletion>());
+    }
 
     #[test]
     fn captured_package_index_and_large_declarations_reuse_only_matching_file_proofs() {

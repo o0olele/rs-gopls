@@ -49,6 +49,8 @@ thread_local! {
 #[derive(Clone, Copy, Default, Serialize)]
 pub(crate) struct CompletionStats {
     metadata_recheck: MetadataRecheck,
+    pub(crate) delivery_disk_reads: usize,
+    pub(crate) declaration_read_reuses: usize,
     pub(crate) request_declarations: CompletionCacheStats,
     pub(crate) request_sources: CompletionCacheStats,
     shared_declarations: CompletionCacheStats,
@@ -121,6 +123,8 @@ impl CompletionStats {
         self.metadata_recheck.elapsed_ms += other.metadata_recheck.elapsed_ms;
         self.metadata_recheck.path_stats += other.metadata_recheck.path_stats;
         self.metadata_recheck.handle_probes += other.metadata_recheck.handle_probes;
+        self.delivery_disk_reads += other.delivery_disk_reads;
+        self.declaration_read_reuses += other.declaration_read_reuses;
         self.request_declarations.merge(other.request_declarations);
         self.request_sources.merge(other.request_sources);
         self.shared_declarations.merge(other.shared_declarations);
