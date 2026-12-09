@@ -32,7 +32,7 @@ use super::ranking::{
     Candidate, FIELD, Insert, KEYWORD, Match, SYMBOL, match_name, match_start, package_priority,
 };
 use super::render::{SourceRev, Target, describe, package_name};
-use super::{CompletionClientCapabilities, stale_presentation};
+use super::{CompletionClientCapabilities, Trace, stale_presentation};
 
 const FILE_KEYWORDS: &[&str] = &["package", "import", "func", "type", "const", "var"];
 const STMT_KEYWORDS: &[&str] = &[
@@ -116,14 +116,17 @@ pub(super) fn collect<'w>(
     graph: Option<(&mut Resolver<'w, '_>, &'w Package)>,
     caps: &CompletionClientCapabilities,
     cancelled: Option<&AtomicBool>,
+    trace: Option<&Trace>,
 ) -> Result<Collection> {
     let prefix = probe.edit.prefix(document.text());
+    let visible_bindings = trace.map(|trace| trace.phase("visible_bindings"));
     let bindings = visible_bindings_cancellable(
         source.tree.root_node(),
         anchor.start_byte(),
         &source.text,
         cancelled,
     )?;
+    drop(visible_bindings);
     let mut collector = Collector {
         document,
         source,
@@ -135,6 +138,7 @@ pub(super) fn collect<'w>(
             .starts_with('.'),
         caps,
         cancelled,
+        trace,
         bindings,
         items: Vec::new(),
         declared: HashSet::new(),
@@ -170,6 +174,7 @@ struct Collector<'a> {
     followed_by_selector: bool,
     caps: &'a CompletionClientCapabilities,
     cancelled: Option<&'a AtomicBool>,
+    trace: Option<&'a Trace>,
     bindings: Vec<VisibleBinding<'a>>,
     items: Vec<Candidate>,
     declared: HashSet<String>,
@@ -194,6 +199,7 @@ impl Collector<'_> {
         package: &'w Package,
         site: Site<'_>,
     ) -> Result<Option<SymbolSearch>> {
+        let imported_scope = self.trace.map(|trace| trace.phase("imported_scope"));
         let imports = resolver.indexes.trace().map(|trace| trace.phase("imports"));
         for import in self.document.raw_imports() {
             check_optional_cancelled(self.cancelled)?;
@@ -209,6 +215,7 @@ impl Collector<'_> {
             });
         }
         drop(imports);
+        drop(imported_scope);
         match site {
             Site::Selector {
                 receiver,
@@ -290,6 +297,7 @@ impl Collector<'_> {
             },
             _ => return Ok(()),
         };
+        let _phase = self.trace.map(|trace| trace.phase("unqualified_locals"));
         if !names.receiver {
             for binding in &self.bindings {
                 check_optional_cancelled(self.cancelled)?;
@@ -334,6 +342,7 @@ impl Collector<'_> {
         package: &'w Package,
         names: Names,
     ) -> Result<()> {
+        let unqualified_locals = self.trace.map(|trace| trace.phase("unqualified_locals"));
         for binding in &self.bindings {
             check_optional_cancelled(self.cancelled)?;
             self.declared.insert(binding.name.clone());
@@ -385,6 +394,7 @@ impl Collector<'_> {
             }
             self.items.push(candidate);
         }
+        drop(unqualified_locals);
 
         // Include the current document first, including a new test draft that
         // has not appeared in go list yet. Package declarations are a separate
@@ -423,6 +433,7 @@ impl Collector<'_> {
         if names.receiver {
             return Ok(());
         }
+        let _imported_scope = self.trace.map(|trace| trace.phase("imported_scope"));
         let imports = resolver.indexes.trace().map(|trace| trace.phase("imports"));
         let mut seen = self.declared.clone();
         for import in self
@@ -565,6 +576,7 @@ impl Collector<'_> {
         type_switch_guard: bool,
         address_of: bool,
     ) -> Result<Option<SymbolSearch>> {
+        let selector_receiver = self.trace.map(|trace| trace.phase("selector_receiver"));
         if type_switch_guard && let Some(matched) = match_name(self.prefix, "type") {
             let mut item = Candidate::new("(type)", Kind::KEYWORD, matched, KEYWORD);
             item.filter = Some("type".into());
@@ -605,6 +617,8 @@ impl Collector<'_> {
             false
         };
         drop(same_package);
+        drop(selector_receiver);
+        let imported_scope = self.trace.map(|trace| trace.phase("imported_scope"));
         let imports = resolver.indexes.trace().map(|trace| trace.phase("imports"));
         if let Some(qualifier) = qualifier.filter(|_| !shadowed)
             && let Some((import, target)) =
@@ -641,9 +655,15 @@ impl Collector<'_> {
             return Ok(None);
         }
         drop(imports);
-        if !types_only
-            && let Some(ty) = resolver.infer_type(package, self.source, receiver, 0, 0)?
-        {
+        drop(imported_scope);
+        let ty = if types_only {
+            None
+        } else {
+            let _phase = self.trace.map(|trace| trace.phase("selector_receiver"));
+            resolver.infer_type(package, self.source, receiver, 0, 0)?
+        };
+        if let Some(ty) = ty {
+            let _phase = self.trace.map(|trace| trace.phase("selector_members"));
             for member in resolver.visible_members_matching(package, &ty, |name| {
                 match_name(self.prefix, name).is_some()
             })? {
@@ -707,6 +727,7 @@ impl Collector<'_> {
         body: Node<'_>,
         mode: LiteralMode,
     ) -> Result<bool> {
+        let _phase = self.trace.map(|trace| trace.phase("struct_literal_fields"));
         let Some(ty) = literal_type(resolver, package, self.source, body)? else {
             return Ok(false);
         };

@@ -38,6 +38,7 @@ struct Stats {
     started_unix_ms: u64,
     total_ms: f64,
     phases_ms: BTreeMap<&'static str, f64>,
+    local_candidates: telemetry::CompletionStats,
     sdk_state: &'static str,
     sdk_at_import_search: &'static str,
     sdk: Option<InventoryStats>,
@@ -86,6 +87,7 @@ impl Trace {
                     started_unix_ms: unix_ms(),
                     total_ms: 0.0,
                     phases_ms: BTreeMap::new(),
+                    local_candidates: telemetry::CompletionStats::default(),
                     sdk_state: "not used",
                     sdk_at_import_search: "not used",
                     sdk: None,
@@ -144,6 +146,10 @@ impl Trace {
             .as_ref()
             .map(|profile| profile.lock().unwrap().stats.phases_ms.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn merge_completion_stats(&self, stats: telemetry::CompletionStats) {
+        self.update(|profile| profile.stats.local_candidates.merge(stats));
     }
 
     #[cfg(test)]
@@ -281,6 +287,27 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn profile_retains_counters_from_an_interrupted_attempt() {
+        let trace = Trace::for_test(Path::new("main.go"), Position::new(0, 0));
+        let (result, stats) = telemetry::capture_completion_stats(|| -> Result<(), ()> {
+            telemetry::metadata_path_stat(|| {});
+            telemetry::completion_symbol_memo_hit(false);
+            let _phase = trace.phase("selector_receiver");
+            Err(())?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!telemetry::completion_stats_active());
+        trace.merge_completion_stats(stats);
+        trace.update(|profile| {
+            let row = serde_json::to_value(&profile.stats).unwrap();
+            assert!(row["phases_ms"]["selector_receiver"].is_number());
+            assert_eq!(row["local_candidates"]["metadata_recheck"]["path_stats"], 1);
+            assert_eq!(row["local_candidates"]["symbol_memo_negative_hits"], 1);
+        });
+    }
 
     #[test]
     fn profile_accumulates_phases_and_serializes_hashed_paths() {

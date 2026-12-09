@@ -308,7 +308,7 @@ impl FileObservation {
     }
 
     pub(super) fn read(path: &Path) -> io::Result<Self> {
-        fs::metadata(path).map(Self::from_metadata)
+        telemetry::metadata_path_stat(|| fs::metadata(path)).map(Self::from_metadata)
     }
 
     pub(super) fn from_metadata(metadata: fs::Metadata) -> Self {
@@ -421,6 +421,10 @@ impl FileReadTicket {
     pub(super) fn matches_disk(&self, path: &Path) -> bool {
         FileObservation::read(path).ok() == Some(self.observation)
     }
+
+    fn matches_handle(&self, source: &persistent::SourceProbe<'_>) -> bool {
+        source.metadata().ok().map(FileObservation::from_metadata) == Some(self.observation)
+    }
 }
 
 impl NavigationText {
@@ -493,7 +497,7 @@ impl Files {
         }
         let weight = entry.weight();
         self.large_core
-            .insert(entry.key.path.clone(), entry, weight)
+            .insert_shared_declarations(entry.key.path.clone(), entry, weight)
     }
 
     fn path_is_current(&self, key: &Path, generation: u64) -> bool {
@@ -1502,8 +1506,7 @@ impl SharedDiskCache {
             .is_none_or(|(observed, _)| observed == ticket.observation);
         let verified = stable_observation
             && source.as_ref().is_some_and(|source| {
-                source.metadata().ok().map(FileObservation::from_metadata)
-                    == Some(ticket.observation)
+                ticket.matches_handle(source)
                     && matches!(
                         source.verify(revision, false),
                         Ok(persistent::Verification::StrongHit | persistent::Verification::WeakHit)
@@ -1591,10 +1594,10 @@ impl SharedDiskCache {
         let source = if ticket.persistent_revision.is_none() {
             let source = persistent::SourceProbe::open(path, &path_key).ok();
             ticket.persistent_revision = source.as_ref().zip(text).and_then(|(file, text)| {
-                (file.metadata().ok().map(FileObservation::from_metadata)
-                    == Some(ticket.observation))
-                .then(|| file.verify_bytes(text.as_bytes()).ok().flatten())
-                .flatten()
+                ticket
+                    .matches_handle(file)
+                    .then(|| file.verify_bytes(text.as_bytes()).ok().flatten())
+                    .flatten()
             });
             source
         } else {
@@ -2695,6 +2698,10 @@ impl<K: Eq + Hash, V> Lru<K, V> {
         self.len
     }
 
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = (&K, usize, &V)> + Clone {
         self.slots.iter().filter_map(|slot| match slot {
             LruCell::Occupied(entry) => Some((&entry.key, entry.bytes, &entry.value)),
@@ -2908,11 +2915,27 @@ impl<K: Eq + Hash, V> Lru<K, V> {
         self.insert_with_counts(key, value, bytes, telemetry::enabled())
     }
 
+    fn insert_shared_declarations(&mut self, key: K, value: V, bytes: usize) -> Retired<K, V> {
+        let count = telemetry::enabled() || telemetry::completion_stats_active();
+        let retired = self.insert_with_counts(key, value, bytes, count);
+        telemetry::completion_shared_declarations(|stats| {
+            stats.record_peak(self.len, self.bytes);
+            retired.record_completion_cache_removals(stats);
+        });
+        retired
+    }
+
     pub(super) fn insert_untracked(&mut self, key: K, value: V, bytes: usize) -> Retired<K, V> {
         self.insert_with_counts(key, value, bytes, false)
     }
 
-    fn insert_with_counts(&mut self, key: K, value: V, bytes: usize, count: bool) -> Retired<K, V> {
+    pub(super) fn insert_with_counts(
+        &mut self,
+        key: K,
+        value: V,
+        bytes: usize,
+        count: bool,
+    ) -> Retired<K, V> {
         let mut retired = Retired::empty();
         let hash = self.hasher.hash_one(&key);
         if self.len != 0

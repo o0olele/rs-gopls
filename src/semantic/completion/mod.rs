@@ -246,7 +246,7 @@ impl EngineSnapshot<'_> {
         let Some(generation) = generation else {
             let local_candidates = trace.map(|trace| trace.phase("local_candidates"));
             let candidates = candidates::collect(
-                &document, source, anchor, site, &probe, None, caps, cancelled,
+                &document, source, anchor, site, &probe, None, caps, cancelled, trace,
             )?
             .candidates;
             drop(local_candidates);
@@ -290,7 +290,7 @@ impl EngineSnapshot<'_> {
             let mut resolver = self.resolver_with_completion(workspace, Some(&mut request));
             let graph = package.map(|package| (&mut resolver, package));
             let collection = candidates::collect(
-                &document, source, anchor, site, &probe, graph, caps, cancelled,
+                &document, source, anchor, site, &probe, graph, caps, cancelled, trace,
             )?;
             (
                 collection.candidates,

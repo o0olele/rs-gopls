@@ -1537,6 +1537,7 @@ impl<'w> Resolver<'w, '_> {
             names.get(name)
         });
         if let Some(cached) = cached {
+            crate::telemetry::completion_symbol_memo_hit(cached.is_some());
             #[cfg(test)]
             {
                 self.symbol_memo_hits += 1;

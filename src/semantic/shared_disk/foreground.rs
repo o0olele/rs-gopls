@@ -389,7 +389,7 @@ impl<T> CacheLock<T> {
     }
 
     pub(super) fn lock(&self) -> LockResult<CacheGuard<'_, T>> {
-        let start = telemetry::now();
+        let start = telemetry::disk_stats_enabled().then(Instant::now);
         self.value
             .lock()
             .map(|guard| self.guard(guard, start))
@@ -402,7 +402,7 @@ impl<T> CacheLock<T> {
             .map(|guard| self.guard(guard, None))
             .map_err(|error| match error {
                 TryLockError::WouldBlock => {
-                    if telemetry::enabled() {
+                    if telemetry::disk_stats_enabled() {
                         telemetry::disk_mutex(None);
                     }
                     TryLockError::WouldBlock

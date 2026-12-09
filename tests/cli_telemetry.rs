@@ -271,6 +271,8 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
         .find(|row| row["event"] == "completion_profile" && row["req_id"] == id)
         .unwrap();
     for phase in [
+        "visible_bindings",
+        "unqualified_locals",
         "expected_type",
         "same_package",
         "imports",
@@ -286,6 +288,16 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
             profile["phases_ms"][phase].is_number(),
             "profile missing {phase}"
         );
+    }
+    for event in [worker, profile] {
+        let local = &event["local_candidates"];
+        assert!(local["metadata_recheck"]["elapsed_ms"].is_number());
+        assert!(local["metadata_recheck"]["path_stats"].is_u64());
+        assert!(local["metadata_recheck"]["handle_probes"].is_u64());
+        assert!(local["request_declarations"]["peak_entries"].is_u64());
+        assert!(local["shared_declarations"]["hits"].is_u64());
+        assert!(local["symbol_memo_negative_hits"].is_u64());
+        assert!(local["package_index_fallback_files"].is_u64());
     }
     let resolve = rows
         .iter()

@@ -18,6 +18,8 @@ use crate::workspace::Workspace;
 use super::cursor::{LiteralMode, Probe, Site};
 use super::*;
 
+mod perf_p0;
+
 fn marked(text: &str) -> (String, Position) {
     let (left, right) = text.split_once('¦').expect("source needs a cursor");
     let line = left.bytes().filter(|byte| *byte == b'\n').count();

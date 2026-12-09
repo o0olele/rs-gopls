@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select_biased, tick};
 use lsp_server::RequestId;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::go_environment::{EnvironmentOverrides, GoEnvironment};
@@ -41,7 +42,173 @@ static PATH_HASH_GENERATION: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static CONTEXT: Cell<Option<Context>> = const { Cell::new(None) };
     static SHARED_DISK_STATS: RefCell<Option<SharedDiskStats>> = const { RefCell::new(None) };
+    static COMPLETION_STATS: RefCell<Option<CompletionStats>> = const { RefCell::new(None) };
     static PATH_HASHES: RefCell<PathHashes> = RefCell::default();
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct CompletionStats {
+    metadata_recheck: MetadataRecheck,
+    pub(crate) request_declarations: CompletionCacheStats,
+    pub(crate) request_sources: CompletionCacheStats,
+    shared_declarations: CompletionCacheStats,
+    symbol_memo_positive_hits: usize,
+    symbol_memo_negative_hits: usize,
+    package_index_fallbacks: PackageIndexFallbacks,
+    package_index_fallback_files: usize,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct MetadataRecheck {
+    elapsed_ms: f64,
+    path_stats: usize,
+    handle_probes: usize,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct CompletionCacheStats {
+    pub(crate) hits: usize,
+    pub(crate) entry_evictions: usize,
+    pub(crate) byte_evictions: usize,
+    pub(crate) oversized: usize,
+    pub(crate) peak_entries: usize,
+    pub(crate) peak_bytes: usize,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct PackageIndexFallbacks {
+    disabled: usize,
+    incompatible_source_mode: usize,
+    missing_or_unverified: usize,
+}
+
+pub(crate) enum PackageIndexFallback {
+    Disabled,
+    IncompatibleSourceMode,
+    MissingOrUnverified,
+}
+
+impl CompletionCacheStats {
+    pub(crate) fn record_removal(&mut self, reason: Removal, count: usize) {
+        match reason {
+            Removal::Entries => self.entry_evictions += count,
+            Removal::Bytes => self.byte_evictions += count,
+            Removal::Both => {
+                self.entry_evictions += count;
+                self.byte_evictions += count;
+            }
+            Removal::OversizedReject => self.oversized += count,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn record_peak(&mut self, entries: usize, bytes: usize) {
+        self.peak_entries = self.peak_entries.max(entries);
+        self.peak_bytes = self.peak_bytes.max(bytes);
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.hits += other.hits;
+        self.entry_evictions += other.entry_evictions;
+        self.byte_evictions += other.byte_evictions;
+        self.oversized += other.oversized;
+        self.record_peak(other.peak_entries, other.peak_bytes);
+    }
+}
+
+impl CompletionStats {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.metadata_recheck.elapsed_ms += other.metadata_recheck.elapsed_ms;
+        self.metadata_recheck.path_stats += other.metadata_recheck.path_stats;
+        self.metadata_recheck.handle_probes += other.metadata_recheck.handle_probes;
+        self.request_declarations.merge(other.request_declarations);
+        self.request_sources.merge(other.request_sources);
+        self.shared_declarations.merge(other.shared_declarations);
+        self.symbol_memo_positive_hits += other.symbol_memo_positive_hits;
+        self.symbol_memo_negative_hits += other.symbol_memo_negative_hits;
+        self.package_index_fallbacks.disabled += other.package_index_fallbacks.disabled;
+        self.package_index_fallbacks.incompatible_source_mode +=
+            other.package_index_fallbacks.incompatible_source_mode;
+        self.package_index_fallbacks.missing_or_unverified +=
+            other.package_index_fallbacks.missing_or_unverified;
+        self.package_index_fallback_files += other.package_index_fallback_files;
+    }
+}
+
+struct CompletionStatsGuard(Option<CompletionStats>);
+
+impl Drop for CompletionStatsGuard {
+    fn drop(&mut self) {
+        COMPLETION_STATS.replace(self.0.take());
+    }
+}
+
+pub(crate) fn capture_completion_stats<T>(run: impl FnOnce() -> T) -> (T, CompletionStats) {
+    let _guard = CompletionStatsGuard(COMPLETION_STATS.replace(Some(CompletionStats::default())));
+    let result = run();
+    (result, COMPLETION_STATS.replace(None).unwrap_or_default())
+}
+
+pub(crate) fn completion_stats_active() -> bool {
+    COMPLETION_STATS.with_borrow(Option::is_some)
+}
+
+pub(crate) fn completion_stats(update: impl FnOnce(&mut CompletionStats)) {
+    COMPLETION_STATS.with_borrow_mut(|stats| {
+        if let Some(stats) = stats {
+            update(stats);
+        }
+    });
+}
+
+pub(crate) fn metadata_path_stat<T>(run: impl FnOnce() -> T) -> T {
+    metadata_probe(run, |counts| counts.path_stats += 1)
+}
+
+pub(crate) fn metadata_handle_probe<T>(run: impl FnOnce() -> T) -> T {
+    metadata_probe(run, |counts| counts.handle_probes += 1)
+}
+
+fn metadata_probe<T>(run: impl FnOnce() -> T, record: impl FnOnce(&mut MetadataRecheck)) -> T {
+    let started = completion_stats_active().then(Instant::now);
+    let result = run();
+    if let Some(started) = started {
+        let elapsed_ms = elapsed(started);
+        completion_stats(|stats| {
+            record(&mut stats.metadata_recheck);
+            stats.metadata_recheck.elapsed_ms += elapsed_ms;
+        });
+    }
+    result
+}
+
+pub(crate) fn completion_shared_declarations(update: impl FnOnce(&mut CompletionCacheStats)) {
+    completion_stats(|stats| update(&mut stats.shared_declarations));
+}
+
+pub(crate) fn completion_symbol_memo_hit(positive: bool) {
+    completion_stats(|stats| {
+        if positive {
+            stats.symbol_memo_positive_hits += 1;
+        } else {
+            stats.symbol_memo_negative_hits += 1;
+        }
+    });
+}
+
+pub(crate) fn completion_package_index_fallback(reason: PackageIndexFallback) {
+    completion_stats(|stats| {
+        let counts = &mut stats.package_index_fallbacks;
+        match reason {
+            PackageIndexFallback::Disabled => counts.disabled += 1,
+            PackageIndexFallback::IncompatibleSourceMode => counts.incompatible_source_mode += 1,
+            PackageIndexFallback::MissingOrUnverified => counts.missing_or_unverified += 1,
+        }
+    });
+}
+
+pub(crate) fn completion_package_index_fallback_file() {
+    completion_stats(|stats| stats.package_index_fallback_files += 1);
 }
 
 #[derive(Clone, Copy)]
@@ -155,12 +322,40 @@ fn update_shared_disk_stats(update: impl FnOnce(&mut SharedDiskStats)) {
 }
 
 pub(crate) fn disk_lookup(artifact: DiskArtifact, outcome: DiskLookup) {
-    if enabled() {
+    if disk_stats_enabled() {
         update_shared_disk_stats(|stats| stats.lookups[artifact as usize][outcome as usize] += 1);
         if let Some(summary) = cache_summary() {
             summary.lookup(artifact, outcome);
         }
     }
+    if matches!(
+        (artifact, outcome),
+        (DiskArtifact::Declarations, DiskLookup::Hit)
+    ) {
+        completion_shared_declarations(|stats| stats.hits += 1);
+    }
+}
+
+#[inline]
+pub(crate) fn disk_stats_enabled() -> bool {
+    #[cfg(test)]
+    if SHARED_DISK_STATS.with_borrow(Option::is_some) {
+        return true;
+    }
+    enabled()
+}
+
+#[cfg(test)]
+pub(crate) fn capture_shared_disk_stats<T>(run: impl FnOnce() -> T) -> (T, SharedDiskStats) {
+    struct Restore(Option<SharedDiskStats>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED_DISK_STATS.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(SHARED_DISK_STATS.replace(Some(SharedDiskStats::default())));
+    let result = run();
+    (result, take_shared_disk_stats())
 }
 
 pub(crate) fn presentation_memo(outcome: PresentationMemo) {

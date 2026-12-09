@@ -226,7 +226,9 @@ impl PackageLookupFiles<'_> {
         candidates
             .iter()
             .map(move |&ordinal| paths[ordinal as usize].as_path())
-            .chain(fallback.into_iter().flatten())
+            .chain(fallback.into_iter().flatten().inspect(|_| {
+                crate::telemetry::completion_package_index_fallback_file();
+            }))
     }
 }
 

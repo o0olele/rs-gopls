@@ -40,7 +40,7 @@ use super::source::{
     node_text,
 };
 use crate::symbols::{self, FileSymbols, TypeDetails};
-use crate::telemetry::{PresentationMemo, presentation_memo};
+use crate::telemetry::{self, PackageIndexFallback, PresentationMemo, presentation_memo};
 use crate::workspace::{DiagnosticFileObservation, Package, PackageFiles, Workspace, path_key};
 
 mod completion_metadata;
@@ -515,7 +515,9 @@ impl NavigationText {
         cancelled: &AtomicBool,
     ) -> Result<Option<Self>> {
         check_cancelled(cancelled)?;
-        let observation = file.metadata().ok().map(FileObservation::from_metadata);
+        let observation = telemetry::metadata_handle_probe(|| file.metadata())
+            .ok()
+            .map(FileObservation::from_metadata);
         if expected.is_some() && expected != observation {
             return Ok(None);
         }
@@ -1021,12 +1023,15 @@ impl RequestDeclarations {
     }
 
     fn get(&mut self, key: &Path) -> Option<&Rc<PreparedDeclarations>> {
-        self.oversized
+        let source = self
+            .oversized
             .as_ref()
             .filter(|(path, _)| path == key)
             .map(|(_, source)| source)
             .or_else(|| self.captured.as_mut()?.large.get(key))
-            .or_else(|| self.entries.get(key))
+            .or_else(|| self.entries.get(key))?;
+        telemetry::completion_stats(|stats| stats.request_declarations.hits += 1);
+        Some(source)
     }
 
     fn loaded(&self, key: &Path) -> &PreparedDeclarations {
@@ -1078,8 +1083,19 @@ impl RequestDeclarations {
         if weight > REQUEST_DECLARATION_BYTES {
             self.entries.remove(&key);
             self.oversized = Some((key, source));
+            telemetry::completion_stats(|stats| stats.request_declarations.oversized += 1);
         } else {
-            self.entries.insert_untracked(key, source, weight);
+            let retired = self.entries.insert_with_counts(
+                key,
+                source,
+                weight,
+                telemetry::completion_stats_active(),
+            );
+            telemetry::completion_stats(|stats| {
+                let stats = &mut stats.request_declarations;
+                retired.record_completion_cache_removals(stats);
+                stats.record_peak(self.entries.len(), self.entries.bytes());
+            });
         }
     }
 }
@@ -1385,6 +1401,7 @@ impl CompletionRead {
         })?;
         let (_, entry) = self.sources.remove(position)?;
         self.bytes -= entry.weight();
+        telemetry::completion_stats(|stats| stats.request_sources.hits += 1);
         let CompletionSource::Scanned(text) = entry else {
             unreachable!();
         };
@@ -1403,6 +1420,7 @@ impl CompletionRead {
         let entry = self.sources.remove(position).unwrap();
         let source = entry.1.clone();
         self.sources.push_back(entry);
+        telemetry::completion_stats(|stats| stats.request_sources.hits += 1);
         Some(source)
     }
 
@@ -1410,6 +1428,7 @@ impl CompletionRead {
         let len = source.weight();
         let doc_size = self.document.as_ref().map_or(0, |(doc, _)| doc.text.len());
         if len > BYTE_LIMIT - doc_size {
+            telemetry::completion_stats(|stats| stats.request_sources.oversized += 1);
             return;
         }
         if let Some(position) = self.sources.iter().position(|(path, entry)| {
@@ -1452,6 +1471,7 @@ impl CompletionRead {
                 .position(|(_, source)| source.is_scanned() == scanned)
                 .expect("completion source entry limit");
             self.bytes -= self.sources.remove(oldest).unwrap().1.weight();
+            telemetry::completion_stats(|stats| stats.request_sources.entry_evictions += 1);
         }
         while self.bytes + len > BYTE_LIMIT {
             let oldest = self
@@ -1460,15 +1480,15 @@ impl CompletionRead {
                 .position(|(_, source)| source.is_scanned())
                 .unwrap_or(0);
             self.bytes -= self.sources.remove(oldest).unwrap().1.weight();
+            telemetry::completion_stats(|stats| stats.request_sources.byte_evictions += 1);
         }
     }
 
     fn report_size(&self) {
+        let count = self.sources.len() + usize::from(self.document.is_some());
+        telemetry::completion_stats(|stats| stats.request_sources.record_peak(count, self.bytes));
         if let Some(trace) = &self.trace {
-            trace.cache_size(
-                self.sources.len() + usize::from(self.document.is_some()),
-                self.bytes,
-            );
+            trace.cache_size(count, self.bytes);
         }
     }
 
@@ -2407,6 +2427,17 @@ impl<'a> IndexReader<'a> {
             } else if let Some(index) = self.lookup_snapshot_package_index(package)? {
                 return Ok(PackageLookupFiles::Indexed(index));
             }
+            if self.completion.is_some() {
+                telemetry::completion_package_index_fallback(
+                    PackageIndexFallback::MissingOrUnverified,
+                );
+            }
+        } else if self.completion.is_some() {
+            telemetry::completion_package_index_fallback(if package_index::enabled() {
+                PackageIndexFallback::IncompatibleSourceMode
+            } else {
+                PackageIndexFallback::Disabled
+            });
         }
         Ok(PackageLookupFiles::All(self.files(package)))
     }

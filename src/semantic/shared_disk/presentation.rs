@@ -257,7 +257,7 @@ impl SharedDiskCache {
         let Ok(source) = persistent::SourceProbe::open(path, &ticket.key) else {
             return Ok(None);
         };
-        if source.metadata().ok().map(FileObservation::from_metadata) != Some(ticket.observation) {
+        if !ticket.matches_handle(&source) {
             return Err(changed_source(path));
         }
         let proof = if let Some(proof) = ticket.persistent_revision {
@@ -691,10 +691,8 @@ impl SharedDiskCache {
 impl FileReadTicket {
     pub(super) fn confirms_presentation(&self, path: &Path) -> bool {
         self.persistent_revision.is_some_and(|saved| {
-            persistent::SourceProbe::open(path, &self.key).is_ok_and(|source| {
-                source.metadata().ok().map(FileObservation::from_metadata) == Some(self.observation)
-                    && source.confirms_strong(saved)
-            })
+            persistent::SourceProbe::open(path, &self.key)
+                .is_ok_and(|source| self.matches_handle(&source) && source.confirms_strong(saved))
         })
     }
 }
