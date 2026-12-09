@@ -933,6 +933,14 @@ impl Scheduler {
         self.semantic_tokens.worker_stopped(connection)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_semantic_tokens_hook(
+        &mut self,
+        hook: Option<std::sync::Arc<dyn Fn(&Path, &CancelToken) + Send + Sync>>,
+    ) {
+        self.semantic_tokens.set_hook(hook);
+    }
+
     pub(super) fn complete_semantic_tokens(
         &mut self,
         engine: &Engine,

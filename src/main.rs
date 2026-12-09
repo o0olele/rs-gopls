@@ -24,7 +24,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use crossbeam_channel::{at, bounded, never, select_biased, unbounded};
+use crossbeam_channel::{Receiver, TryRecvError, at, bounded, never, select_biased, unbounded};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request};
 use lsp_types::{
     CancelParams, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
@@ -48,6 +48,9 @@ use protocol::{RequestResult, file_path, invalid_params, path_uri, send_response
 use scheduler::{DiagnosticConsumer, DiagnosticMode, Scheduler, WorkspaceResult};
 use semantic::Engine;
 use workspace::path_key;
+
+#[cfg(test)]
+mod main_event_loop_tests;
 
 #[cfg(test)]
 use lsp_server::{RequestId, Response};
@@ -292,6 +295,135 @@ fn serve_state(connection: &Connection, state: State) -> Result<()> {
     serve_state_with_times(connection, state, None)
 }
 
+const EVENTS_PER_FAIR_TURN: u8 = 8;
+
+type Received<T> = std::result::Result<T, crossbeam_channel::RecvError>;
+
+enum LoopEvent {
+    Client(Received<Message>),
+    Graph(Received<WorkspaceResult>),
+    WorkspaceTimer,
+    OpenParse(Received<semantic::OpenParseResult>),
+    Completion(Received<scheduler::CompletionResult>),
+    Highlight(Received<scheduler::HighlightCompletion>),
+    SemanticTokens(Received<scheduler::SemanticTokensCompletion>),
+    Diagnostics(Received<scheduler::DiagnosticCompletion>),
+    DiagnosticTimer,
+    SharedDiskWake,
+    ReferenceWake,
+    ImplementationWake,
+    ImplementationTimer,
+    Search(Received<()>),
+    IdleImplementation(Received<()>),
+}
+
+struct EventChannels<'a> {
+    client: &'a Receiver<Message>,
+    graph: &'a Receiver<WorkspaceResult>,
+    workspace_timer: &'a Receiver<Instant>,
+    open_parse: &'a Receiver<semantic::OpenParseResult>,
+    completion: &'a Receiver<scheduler::CompletionResult>,
+    highlight: &'a Receiver<scheduler::HighlightCompletion>,
+    semantic_tokens: &'a Receiver<scheduler::SemanticTokensCompletion>,
+    diagnostics: &'a Receiver<scheduler::DiagnosticCompletion>,
+    diagnostic_timer: &'a Receiver<Instant>,
+    shared_disk_wake: &'a Receiver<()>,
+    reference_wake: &'a Receiver<()>,
+    implementation_wake: &'a Receiver<()>,
+    implementation_timer: &'a Receiver<Instant>,
+    search: &'a Receiver<()>,
+    idle_implementation: &'a Receiver<()>,
+}
+
+impl EventChannels<'_> {
+    fn select(&self) -> LoopEvent {
+        select_biased! {
+            recv(self.client) -> value => LoopEvent::Client(value),
+            recv(self.graph) -> value => LoopEvent::Graph(value),
+            recv(self.workspace_timer) -> _ => LoopEvent::WorkspaceTimer,
+            recv(self.open_parse) -> value => LoopEvent::OpenParse(value),
+            recv(self.completion) -> value => LoopEvent::Completion(value),
+            recv(self.highlight) -> value => LoopEvent::Highlight(value),
+            recv(self.semantic_tokens) -> value => LoopEvent::SemanticTokens(value),
+            recv(self.diagnostics) -> value => LoopEvent::Diagnostics(value),
+            recv(self.diagnostic_timer) -> _ => LoopEvent::DiagnosticTimer,
+            recv(self.shared_disk_wake) -> _ => LoopEvent::SharedDiskWake,
+            recv(self.reference_wake) -> _ => LoopEvent::ReferenceWake,
+            recv(self.implementation_wake) -> _ => LoopEvent::ImplementationWake,
+            recv(self.implementation_timer) -> _ => LoopEvent::ImplementationTimer,
+            recv(self.search) -> value => LoopEvent::Search(value),
+            recv(self.idle_implementation) -> value => LoopEvent::IdleImplementation(value),
+        }
+    }
+
+    fn poll_background(&self, cursor: &mut usize) -> Option<LoopEvent> {
+        let sources: &[fn(&Self) -> Option<LoopEvent>] = &[
+            |ch| poll_event(ch.graph, LoopEvent::Graph),
+            |ch| poll_event(ch.workspace_timer, |_| LoopEvent::WorkspaceTimer),
+            |ch| poll_event(ch.open_parse, LoopEvent::OpenParse),
+            |ch| poll_event(ch.completion, LoopEvent::Completion),
+            |ch| poll_event(ch.highlight, LoopEvent::Highlight),
+            |ch| poll_event(ch.semantic_tokens, LoopEvent::SemanticTokens),
+            |ch| poll_event(ch.diagnostics, LoopEvent::Diagnostics),
+            |ch| poll_event(ch.diagnostic_timer, |_| LoopEvent::DiagnosticTimer),
+            |ch| poll_event(ch.shared_disk_wake, |_| LoopEvent::SharedDiskWake),
+            |ch| poll_event(ch.reference_wake, |_| LoopEvent::ReferenceWake),
+            |ch| poll_event(ch.implementation_wake, |_| LoopEvent::ImplementationWake),
+            |ch| poll_event(ch.implementation_timer, |_| LoopEvent::ImplementationTimer),
+            |ch| poll_event(ch.search, LoopEvent::Search),
+            |ch| poll_event(ch.idle_implementation, LoopEvent::IdleImplementation),
+        ];
+        for _ in 0..sources.len() {
+            let probe = sources[*cursor];
+            *cursor = (*cursor + 1) % sources.len();
+            if let Some(event) = probe(self) {
+                return Some(event);
+            }
+        }
+        None
+    }
+}
+
+fn poll_event<T>(
+    receiver: &Receiver<T>,
+    event: impl FnOnce(Received<T>) -> LoopEvent,
+) -> Option<LoopEvent> {
+    match receiver.try_recv() {
+        Ok(value) => Some(event(Ok(value))),
+        Err(TryRecvError::Disconnected) => Some(event(Err(crossbeam_channel::RecvError))),
+        Err(TryRecvError::Empty) => None,
+    }
+}
+
+#[derive(Default)]
+struct FairTurn {
+    ordinary_events: u8,
+    client_checked: bool,
+    background_cursor: usize,
+}
+
+impl FairTurn {
+    fn next(&mut self, channels: &EventChannels<'_>) -> LoopEvent {
+        if self.ordinary_events == EVENTS_PER_FAIR_TURN {
+            if !self.client_checked {
+                self.client_checked = true;
+                if let Some(event) = poll_event(channels.client, LoopEvent::Client) {
+                    // Run maintenance after the client event before deciding
+                    // which background sources are enabled for this turn.
+                    return event;
+                }
+            }
+            self.client_checked = false;
+            self.ordinary_events = 0;
+            if let Some(event) = channels.poll_background(&mut self.background_cursor) {
+                return event;
+            }
+        }
+        self.ordinary_events += 1;
+        channels.select()
+    }
+}
+
 fn serve_state_with_times(
     connection: &Connection,
     mut state: State,
@@ -306,6 +438,7 @@ fn serve_state_with_times(
     let highlight_idle = never();
     let semantic_tokens_idle = never();
     let open_parse_idle = never();
+    let mut fair_turn = FairTurn::default();
     search_token
         .send(())
         .context("scheduling navigation searches")?;
@@ -401,14 +534,32 @@ fn serve_state_with_times(
                 &semantic_tokens_idle,
             ),
         };
-        select_biased! {
-            recv(connection.receiver) -> message => {
+        let event = fair_turn.next(&EventChannels {
+            client: &connection.receiver,
+            graph: graph_updates,
+            workspace_timer: &workspace_timer,
+            open_parse: open_parse_wake,
+            completion: completion_receiver,
+            highlight: highlight_receiver,
+            semantic_tokens: semantic_tokens_receiver,
+            diagnostics: diagnostic_receiver,
+            diagnostic_timer: &diagnostic_timer,
+            shared_disk_wake: shared_disk_wake,
+            reference_wake: reference_wake,
+            implementation_wake: implementation_wake,
+            implementation_timer: &implementation_timer,
+            search: search_receiver,
+            idle_implementation: idle_implementation_receiver,
+        });
+        match event {
+            LoopEvent::Client(message) => {
                 let Ok(message) = message else {
                     break;
                 };
                 match message {
                     Message::Request(request) => {
-                        let initializing = matches!(state, State::Starting(..)) && request.method == Initialize::METHOD;
+                        let initializing = matches!(state, State::Starting(..))
+                            && request.method == Initialize::METHOD;
                         handle_request(connection, &mut state, request)?;
                         if initializing && let State::Running(running) = &state {
                             running.engine.prewarm_completion_sdk(false);
@@ -429,10 +580,16 @@ fn serve_state_with_times(
                             .map(telemetry::elapsed);
                         if let State::Running(running) = &mut state {
                             let Notification { method, params } = notification;
-                            if method == Initialized::METHOD && std::mem::take(&mut running.watch_files) {
+                            if method == Initialized::METHOD
+                                && std::mem::take(&mut running.watch_files)
+                            {
                                 register_file_watches(connection)?;
                             } else if let Err(error) = handle_notification_with_delay(
-                                connection, running, &method, params, dispatch_queue_ms,
+                                connection,
+                                running,
+                                &method,
+                                params,
+                                dispatch_queue_ms,
                             ) {
                                 eprintln!("rs-gopls: {method}: {error:#}");
                             }
@@ -450,62 +607,88 @@ fn serve_state_with_times(
                     }
                 }
             }
-            recv(graph_updates) -> update => {
+            LoopEvent::Graph(update) => {
                 if let State::Running(running) = &mut state {
-                    running.workspace_loaded(connection, update.context("receiving Go package metadata")?)?;
+                    running.workspace_loaded(
+                        connection,
+                        update.context("receiving Go package metadata")?,
+                    )?;
                 }
             }
-            recv(workspace_timer) -> _ => {}
-            recv(open_parse_wake) -> completed => {
+            LoopEvent::WorkspaceTimer
+            | LoopEvent::SharedDiskWake
+            | LoopEvent::ReferenceWake
+            | LoopEvent::ImplementationWake
+            | LoopEvent::ImplementationTimer => {}
+            LoopEvent::OpenParse(completed) => {
                 if let State::Running(running) = &mut state {
-                    running.large_document_parsed(connection, completed.context("receiving opened Go document syntax")?)?;
+                    running.large_document_parsed(
+                        connection,
+                        completed.context("receiving opened Go document syntax")?,
+                    )?;
                 }
             }
-            recv(diagnostic_receiver) -> completed => {
-                if let State::Running(running) = &mut state {
-                    let completed = completed.context("receiving Go diagnostics")?;
-                    running.scheduler.complete_diagnostics(&mut running.engine, connection, completed)?;
-                }
-            }
-            recv(diagnostic_timer) -> _ => {
-                if let State::Running(running) = &mut state {
-                    running.advance_diagnostics(connection, Instant::now())?;
-                }
-            }
-            recv(highlight_receiver) -> completed => {
-                if let State::Running(running) = &mut state {
-                    let completed = completed.context("receiving Go document highlights")?;
-                    running.scheduler.complete_highlight(&mut running.engine, connection, completed)?;
-                }
-            }
-            recv(completion_receiver) -> completed => {
+            LoopEvent::Completion(completed) => {
                 if let State::Running(running) = &mut state {
                     match completed {
-                        Ok(completed) => running.scheduler.complete_completion(&mut running.engine, connection, completed)?,
+                        Ok(completed) => running.scheduler.complete_completion(
+                            &mut running.engine,
+                            connection,
+                            completed,
+                        )?,
                         Err(_) => running.scheduler.completion_worker_stopped(connection)?,
                     }
                 }
             }
-            recv(semantic_tokens_receiver) -> completed => {
+            LoopEvent::Highlight(completed) => {
+                if let State::Running(running) = &mut state {
+                    let completed = completed.context("receiving Go document highlights")?;
+                    running.scheduler.complete_highlight(
+                        &mut running.engine,
+                        connection,
+                        completed,
+                    )?;
+                }
+            }
+            LoopEvent::SemanticTokens(completed) => {
                 if let State::Running(running) = &mut state {
                     match completed {
-                        Ok(completed) => running.scheduler.complete_semantic_tokens(&running.engine, connection, completed)?,
-                        Err(_) => running.scheduler.semantic_tokens_worker_stopped(connection)?,
+                        Ok(completed) => running.scheduler.complete_semantic_tokens(
+                            &running.engine,
+                            connection,
+                            completed,
+                        )?,
+                        Err(_) => running
+                            .scheduler
+                            .semantic_tokens_worker_stopped(connection)?,
                     }
                 }
             }
-            recv(shared_disk_wake) -> _ => {}
-            recv(reference_wake) -> _ => {}
-            recv(implementation_wake) -> _ => {}
-            recv(implementation_timer) -> _ => {}
-            recv(search_receiver) -> ready => {
+            LoopEvent::Diagnostics(completed) => {
+                if let State::Running(running) = &mut state {
+                    let completed = completed.context("receiving Go diagnostics")?;
+                    running.scheduler.complete_diagnostics(
+                        &mut running.engine,
+                        connection,
+                        completed,
+                    )?;
+                }
+            }
+            LoopEvent::DiagnosticTimer => {
+                if let State::Running(running) = &mut state {
+                    running.advance_diagnostics(connection, Instant::now())?;
+                }
+            }
+            LoopEvent::Search(ready) => {
                 ready.context("receiving navigation search work")?;
                 if let State::Running(running) = &mut state {
                     running.advance_search(connection)?;
                 }
-                search_token.send(()).context("scheduling further navigation searches")?;
+                search_token
+                    .send(())
+                    .context("scheduling further navigation searches")?;
             }
-            recv(idle_implementation_receiver) -> ready => {
+            LoopEvent::IdleImplementation(ready) => {
                 ready.context("receiving idle implementation indexing work")?;
                 // A worker can publish a shared load after select has chosen the idle branch.
                 if let State::Running(running) = &mut state
@@ -514,7 +697,9 @@ fn serve_state_with_times(
                 {
                     running.engine.advance_idle_implementation_index();
                 }
-                search_token.send(()).context("scheduling further navigation searches")?;
+                search_token
+                    .send(())
+                    .context("scheduling further navigation searches")?;
             }
         }
         if let State::Running(running) = &mut state {
