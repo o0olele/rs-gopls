@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use lsp_server::{Connection, ErrorCode, Notification, RequestId, Response};
-use lsp_types::{Location, Range, Uri};
+use lsp_types::{Location, Range, SemanticTokens, Uri};
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
@@ -126,7 +127,7 @@ pub(super) fn send_typed_response<T: Serialize>(
     rpc_telemetry::responding_typed(&id, count, body.len());
     if let Some(typed_responses) = typed_responses {
         typed_responses
-            .send(EncodedResponse { id, body })
+            .send(EncodedResponse::new(id, body))
             .context("sending LSP response")
     } else {
         // Connection::memory carries lsp_server::Message on its server-to-client channel.
@@ -136,6 +137,53 @@ pub(super) fn send_typed_response<T: Serialize>(
             .sender
             .send(response.into())
             .context("sending LSP response")
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum PreparedSemanticTokens {
+    Value(Value),
+    Encoded(Arc<[u8]>),
+}
+
+impl PreparedSemanticTokens {
+    pub(super) fn encode(
+        tokens: &SemanticTokens,
+        typed: bool,
+    ) -> std::result::Result<Self, (ErrorCode, String)> {
+        if typed {
+            serde_json::to_vec(tokens).map(|bytes| Self::Encoded(bytes.into()))
+        } else {
+            serde_json::to_value(tokens).map(Self::Value)
+        }
+        .map_err(|error| (ErrorCode::InternalError, error.to_string()))
+    }
+
+    pub(super) fn send(
+        &self,
+        connection: &Connection,
+        typed_responses: Option<&TypedResponses>,
+        id: RequestId,
+    ) -> Result<()> {
+        self.clone().send_owned(connection, typed_responses, id)
+    }
+
+    pub(super) fn send_owned(
+        self,
+        connection: &Connection,
+        typed_responses: Option<&TypedResponses>,
+        id: RequestId,
+    ) -> Result<()> {
+        match self {
+            Self::Value(value) => send_response(connection, id, Ok(value)),
+            Self::Encoded(result) => {
+                let transport =
+                    typed_responses.context("missing typed semantic tokens transport")?;
+                let frame = EncodedResponse::shared_result(id.clone(), result)?;
+                rpc_telemetry::responding_typed(&id, 1, frame.body_len());
+                transport.send(frame).context("sending LSP response")
+            }
+        }
     }
 }
 

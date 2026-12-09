@@ -451,6 +451,14 @@ pub(super) fn responding_typed(id: &RequestId, result_count: usize, response_byt
     record_response(id, None, || Some(result_count), Some(response_bytes));
 }
 
+pub(super) fn semantic_tokens_worker(id: &RequestId, fields: Value) {
+    REQUESTS.with_borrow_mut(|requests| {
+        if let Some(trace) = requests.entries.get_mut(id) {
+            trace.fields["semantic_tokens_worker"] = fields;
+        }
+    });
+}
+
 fn record_response(
     id: &RequestId,
     error_code: Option<i32>,

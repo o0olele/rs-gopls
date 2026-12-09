@@ -2,6 +2,7 @@ mod completion;
 mod diagnostics;
 mod highlights;
 pub(super) mod semantic_refresh;
+mod semantic_tokens;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use crate::semantic::{
     Engine, ImplementationRevision, LoadedWorkspace, QueryProgress, QueryReadMemo,
     SharedLoadPending,
 };
+use crate::transport::TypedResponses;
 use crate::workspace::{CancelToken, LoadTrace, Workspace, WorkspaceLoad, path_key};
 use crate::{rpc_telemetry, telemetry};
 
@@ -31,6 +33,8 @@ pub(super) use self::diagnostics::{
 };
 pub(super) use self::highlights::Completed as HighlightCompletion;
 use self::highlights::Highlights;
+pub(super) use self::semantic_tokens::Completed as SemanticTokensCompletion;
+use self::semantic_tokens::SemanticTokens;
 
 const WORKSPACE_CHANGED: &str = "the workspace changed during search";
 const SHUTTING_DOWN: &str = "the server is shutting down";
@@ -61,8 +65,6 @@ pub(super) trait DeferredQuery {
     fn respond(&self, connection: &Connection, id: RequestId, result: RequestResult) -> Result<()> {
         send_response(connection, id, result)
     }
-
-    fn delivered(&self, _engine: &Engine, _scheduler: &mut Scheduler) {}
 
     fn blocks_test_prewarm(&self) -> bool {
         false
@@ -281,6 +283,7 @@ pub(super) struct Scheduler {
     completion: Completions,
     diagnostics: Diagnostics,
     highlights: Highlights,
+    semantic_tokens: SemanticTokens,
     pub(super) semantic_refresh: Option<semantic_refresh::SemanticRefresh>,
     open_requests: Vec<(Request, OpenRequestScope)>,
 }
@@ -296,18 +299,31 @@ impl Scheduler {
         self.open_requests.push((request, scope));
     }
 
-    pub(super) fn take_ready_open_requests(&mut self, engine: &Engine) -> Vec<Request> {
+    pub(super) fn take_ready_open_requests(
+        &mut self,
+        engine: &Engine,
+        semantic_tokens_only: bool,
+    ) -> Vec<Request> {
         if self.watching_files() {
             return Vec::new();
         }
         self.open_requests
-            .extract_if(.., |(_, scope)| !scope.waiting(engine))
+            .extract_if(.., |(_, scope)| match scope {
+                OpenRequestScope::SemanticTokens(path) => {
+                    !self.semantic_tokens.before_watch_pending(path)
+                }
+                _ => !semantic_tokens_only && !scope.waiting(engine),
+            })
             .map(|(request, _)| request)
             .collect()
     }
 
     pub(super) fn watching_files(&self) -> bool {
         self.watched_files.deadline.is_some()
+    }
+
+    pub(super) fn semantic_tokens_started_before_watch(&self, path: &Path) -> bool {
+        self.semantic_tokens.before_watch_pending(path)
     }
 
     pub(super) fn workspace_deadline(&self) -> Option<Instant> {
@@ -326,6 +342,9 @@ impl Scheduler {
         now: Instant,
     ) {
         self.record_watched_file_event(engine, &path, change);
+        if !self.watching_files() {
+            self.semantic_tokens.begin_watch();
+        }
         self.watched_files
             .deadline
             .get_or_insert(now + WATCH_WINDOW);
@@ -572,6 +591,7 @@ impl Scheduler {
                 job.test_prewarm == Some(TestPrewarm::Background) && !job.cancel.is_cancelled()
             })
             && (self.completion.blocks_test_prewarm()
+                || self.semantic_tokens.blocks_test_prewarm()
                 || self
                     .searches
                     .iter()
@@ -889,6 +909,77 @@ impl Scheduler {
         self.highlights.complete(engine, connection, completed)
     }
 
+    pub(super) fn submit_semantic_tokens(
+        &mut self,
+        engine: &mut Engine,
+        connection: &Connection,
+        id: RequestId,
+        path: PathBuf,
+        typed_responses: Option<&TypedResponses>,
+    ) -> Result<()> {
+        engine.note_semantic_tokens_document(&path);
+        self.semantic_tokens
+            .submit(engine, connection, id, path, typed_responses)
+    }
+
+    pub(super) fn semantic_tokens_results(&self) -> Option<&Receiver<SemanticTokensCompletion>> {
+        if self.watching_files() {
+            return None;
+        }
+        self.semantic_tokens.receiver()
+    }
+
+    pub(super) fn semantic_tokens_worker_stopped(&mut self, connection: &Connection) -> Result<()> {
+        self.semantic_tokens.worker_stopped(connection)
+    }
+
+    pub(super) fn complete_semantic_tokens(
+        &mut self,
+        engine: &Engine,
+        connection: &Connection,
+        completed: SemanticTokensCompletion,
+    ) -> Result<()> {
+        debug_assert!(!self.watching_files());
+        if let Some((path, pending)) = self
+            .semantic_tokens
+            .complete(engine, connection, completed)?
+        {
+            if let Some(load) = pending {
+                self.request_workspace_from(load, "semantic_tokens");
+            }
+            if let Some(refresh) = &mut self.semantic_refresh {
+                refresh.delivered(engine, &path, pending);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn advance_semantic_tokens(
+        &mut self,
+        engine: &Engine,
+        connection: &Connection,
+    ) -> Result<()> {
+        let paused = self.watching_files();
+        self.semantic_tokens.advance(engine, connection, paused)
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_semantic_tokens(&mut self, engine: &Engine, connection: &Connection) {
+        let deadline = crossbeam_channel::after(Duration::from_secs(10));
+        while self.semantic_tokens.blocks_test_prewarm() {
+            self.advance_semantic_tokens(engine, connection).unwrap();
+            if !self.semantic_tokens.blocks_test_prewarm() {
+                break;
+            }
+            let results = self.semantic_tokens_results().unwrap();
+            crossbeam_channel::select! {
+                recv(results) -> completed => self.complete_semantic_tokens(engine, connection, completed.unwrap()).unwrap(),
+                recv(engine.shared_disk_wake()) -> wake => wake.unwrap(),
+                recv(deadline) -> _ => panic!("semantic token requests did not finish"),
+            }
+        }
+    }
+
     pub(super) fn complete_diagnostics(
         &mut self,
         engine: &mut Engine,
@@ -953,9 +1044,6 @@ impl Scheduler {
             run_query(&query, engine)
         };
         if let Ok(QueryProgress::Ready(result)) = progress {
-            if result.is_ok() {
-                query.delivered(engine, self);
-            }
             return query.respond(connection, id, result);
         }
         let request = Pending {
@@ -993,12 +1081,7 @@ impl Scheduler {
                 });
                 return Ok(());
             }
-            Ok(QueryProgress::Ready(result)) => {
-                if result.is_ok() {
-                    request.query.delivered(engine, self);
-                }
-                result
-            }
+            Ok(QueryProgress::Ready(result)) => result,
             Err(error) => match error.downcast::<SharedLoadPending>() {
                 Ok(pending) => {
                     rpc_telemetry::wait_shared_source();
@@ -1168,6 +1251,7 @@ impl Scheduler {
 
     pub(super) fn cancel(&mut self, connection: &Connection, id: &RequestId) -> Result<()> {
         rpc_telemetry::cancelled(id);
+        self.semantic_tokens.cancel(connection, id)?;
         self.completion.cancel(
             connection,
             |active| active == id,
@@ -1201,13 +1285,14 @@ impl Scheduler {
     }
 
     fn invalidate_document_queries(&mut self, connection: &Connection, path: &Path) -> Result<()> {
+        self.semantic_tokens.document_modified(connection, path)?;
         self.cancel_open_requests(
             connection,
             |_, scope| scope.concerns(path),
             ErrorCode::ContentModified,
             "the document changed while parsing Go syntax",
         )?;
-        self.watched_document_modified(connection, path)
+        self.invalidate_path_queries(connection, path)
     }
 
     pub(super) fn watched_document_modified(
@@ -1215,6 +1300,11 @@ impl Scheduler {
         connection: &Connection,
         path: &Path,
     ) -> Result<()> {
+        self.semantic_tokens.document_modified(connection, path)?;
+        self.invalidate_path_queries(connection, path)
+    }
+
+    fn invalidate_path_queries(&mut self, connection: &Connection, path: &Path) -> Result<()> {
         self.highlights.document_modified(connection, path)?;
         let key = path_key(path);
         if !self.pending.is_empty() {
@@ -1251,6 +1341,11 @@ impl Scheduler {
         load: WorkspaceLoad,
         trigger: &'static str,
     ) -> Result<()> {
+        self.semantic_tokens.cancel_all(
+            connection,
+            ErrorCode::ContentModified,
+            WORKSPACE_CHANGED,
+        )?;
         self.completion
             .workspace_invalidated(connection, WORKSPACE_CHANGED)?;
         self.cancel_pending(
@@ -1299,6 +1394,7 @@ impl Scheduler {
         code: ErrorCode,
         message: &str,
     ) -> Result<()> {
+        self.semantic_tokens.cancel_all(connection, code, message)?;
         self.completion
             .cancel(connection, |_| true, code, message)?;
         self.cancel_open_requests(connection, |_, _| true, code, message)?;
@@ -1381,6 +1477,7 @@ mod tests {
     mod diagnostic_protocol;
     mod foreground_navigation;
     mod semantic_refresh;
+    mod semantic_tokens_lifecycle;
     mod workspace_reload;
 
     use std::cell::Cell;
@@ -1616,6 +1713,15 @@ mod tests {
                 unreachable!()
             };
             finish_searches(running, &self.server);
+        }
+
+        fn finish_semantic_tokens(&mut self) {
+            let State::Running(running) = &mut self.state else {
+                unreachable!();
+            };
+            running
+                .scheduler
+                .finish_semantic_tokens(&running.engine, &self.server);
         }
 
         fn expect_next(&mut self, id: impl Into<RequestId>) {
@@ -2974,7 +3080,9 @@ mod tests {
             if method == SemanticTokensFullRequest::METHOD
                 && let State::Running(running) = state
             {
-                finish_searches(running, session.server());
+                running
+                    .scheduler
+                    .finish_semantic_tokens(&running.engine, session.server());
             }
             if method == DocumentHighlightRequest::METHOD
                 && let State::Running(running) = state

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 
 use lsp_types::{InlayHint, Position, Range, SemanticTokens};
 use tree_sitter::Node;
@@ -33,8 +34,9 @@ pub(crate) struct EditorFoldingOptions {
 pub(super) fn semantic_tokens_full<'w>(
     document: &DocumentSnapshot<'_>,
     context: Option<(&'w crate::workspace::Package, super::Resolver<'w, '_>)>,
+    cancelled: Option<&AtomicBool>,
 ) -> anyhow::Result<SemanticTokens> {
-    semantic_tokens::tokens(&Editor::new(document), context)
+    semantic_tokens::tokens(&Editor::new(document), context, cancelled)
 }
 
 pub(super) fn inlay_hints(

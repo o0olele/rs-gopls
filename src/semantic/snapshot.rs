@@ -5,21 +5,23 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
-use lsp_types::{Position, Range};
+use lsp_types::{Position, Range, SemanticTokens};
 use tree_sitter::{Node, Parser};
 
 use super::completion::{InferredMemo, prefilter::FileNames};
 use super::diagnostics::DiagnosticKeys;
 use super::index::{
     CachedNavigationText, CompletionRead, DiskIndex, FileIndex, IndexReader, IndexedSource,
-    PackageViewInputs, active_package, draft_files,
+    IndexedSourceRevision, PackageViewInputs, active_package, draft_files,
 };
 use super::navigation_trace::{NavigationProbe, record};
 use super::open_overlay::PendingOpen;
 use super::query::QueryProgress;
 use super::resolver::{Resolver, TypeIdentity};
-use super::shared_disk::{FileReadTicket, QueryReadMemo, SharedDiskCache};
-use super::source::{EditorNames, Import, Source, is_test_source, node_text};
+use super::shared_disk::{FileReadTicket, QueryReadMemo, SharedDiskCache, SharedLoadPending};
+use super::source::{
+    EditorNames, Import, Source, check_optional_cancelled, is_test_source, node_text,
+};
 use super::{Engine, EngineState, GraphChanges};
 use crate::go_environment::GoEnvironment;
 use crate::scope::{Binding, lexical_binding};
@@ -29,6 +31,213 @@ use crate::workspace::{
 };
 
 static UNCANCELLED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn pending_open_dependency(
+    path: &Path,
+    workspace: Option<&Workspace>,
+    documents: &HashMap<PathBuf, IndexedSource>,
+    pending_documents: &HashMap<PathBuf, PendingOpen>,
+    new_documents: &HashSet<PathBuf>,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<SharedLoadPending>> {
+    if pending_documents.is_empty() {
+        return Ok(None);
+    }
+    let key = path_key(path);
+    let source = documents.get(&key);
+    let package = workspace.and_then(|graph| {
+        source.map_or_else(
+            || graph.package_of_file(path),
+            |source| active_package(graph, source, new_documents),
+        )
+    });
+    for (pending, open) in pending_documents {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        if pending == &key || pending.parent() == key.parent() {
+            return Ok(Some(open.ready.pending()));
+        }
+        let Some((graph, package)) = workspace.zip(package) else {
+            continue;
+        };
+        let Some(affected) = graph.affected_packages_cancellable(pending, cancel)? else {
+            continue;
+        };
+        if affected.contains(package.id()) {
+            return Ok(Some(open.ready.pending()));
+        }
+        for import in source
+            .into_iter()
+            .flat_map(|source| source.diagnostic_imports.iter())
+        {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
+            if import
+                .path
+                .as_deref()
+                .or(import.decoded_path.as_deref())
+                .and_then(|path| graph.resolve_import(package, path))
+                .is_some_and(|dependency| affected.contains(dependency.id()))
+            {
+                return Ok(Some(open.ready.pending()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SemanticTokensStamp {
+    workspace: u64,
+    graph: u64,
+    origin: Option<(u64, u64)>,
+}
+
+pub(crate) struct SemanticTokensInput {
+    path: PathBuf,
+    load: WorkspaceLoad,
+    roots: Vec<PathBuf>,
+    environment: GoEnvironment,
+    workspace: Option<Arc<Workspace>>,
+    graph_generation: u64,
+    graph_changes: GraphChanges,
+    source_changes: u64,
+    documents: HashMap<PathBuf, IndexedSourceRevision>,
+    pending_documents: HashMap<PathBuf, PendingOpen>,
+    disk_package_selections: HashMap<PathBuf, super::disk_selection::DiskPackageSelection>,
+    new_documents: HashSet<PathBuf>,
+    diagnostic_file_changes: Arc<HashMap<PathBuf, DiagnosticFileObservation>>,
+    pending_package_watches: HashSet<PathBuf>,
+    package_view_epoch: Option<u64>,
+    shared_disk: Arc<SharedDiskCache>,
+}
+
+/// Query-local indexes and parser are private to a semantic token worker slot.
+#[derive(Default)]
+pub(crate) struct SemanticTokensWorker {
+    scratch: Option<EngineState>,
+}
+
+impl Engine {
+    pub(crate) fn semantic_tokens_stamp(&self, path: &Path) -> SemanticTokensStamp {
+        let state = &self.state;
+        SemanticTokensStamp {
+            workspace: state.generation,
+            graph: state.completion_graph_generation,
+            origin: super::index::overlay_revision(
+                &path_key(path),
+                &state.documents,
+                Some(&state.pending_documents),
+            ),
+        }
+    }
+
+    pub(crate) fn capture_semantic_tokens(&self, path: &Path) -> SemanticTokensInput {
+        let state = &self.state;
+        SemanticTokensInput {
+            path: path.to_owned(),
+            load: self.workspace_load(),
+            roots: state.roots.clone(),
+            environment: state.environment.clone(),
+            workspace: state.workspace.clone(),
+            graph_generation: state.completion_graph_generation,
+            graph_changes: state.graph_changes.clone(),
+            source_changes: state.completion_change_generation,
+            documents: state
+                .documents
+                .iter()
+                .map(|(key, source)| (key.clone(), source.revision()))
+                .collect(),
+            pending_documents: state
+                .pending_documents
+                .iter()
+                .map(|(key, open)| (key.clone(), open.read_snapshot()))
+                .collect(),
+            disk_package_selections: state
+                .documents
+                .keys()
+                .filter_map(|key| {
+                    state
+                        .disk_package_selections
+                        .get(key)
+                        .map(|selection| (key.clone(), selection.clone()))
+                })
+                .collect(),
+            new_documents: state.new_documents.clone(),
+            diagnostic_file_changes: state.diagnostic_file_changes.clone(),
+            pending_package_watches: state.pending_package_watches.clone(),
+            package_view_epoch: state.shared_disk.package_view_epoch(),
+            shared_disk: state.shared_disk.clone(),
+        }
+    }
+
+    pub(crate) fn semantic_tokens_current(
+        &self,
+        path: &Path,
+        stamp: SemanticTokensStamp,
+        memo: &QueryReadMemo,
+    ) -> bool {
+        let state = &self.state;
+        self.semantic_tokens_stamp(path) == stamp
+            && self.query_overlays_current(memo)
+            && memo.semantic_token_packages_current(
+                state.completion_change_generation,
+                &state.completion_source_changes,
+            )
+    }
+}
+
+impl SemanticTokensInput {
+    pub(crate) fn validate_disk(&self, memo: &QueryReadMemo, cancel: &CancelToken) -> Result<bool> {
+        memo.validate_semantic_token_disk(&self.shared_disk, cancel)
+    }
+}
+
+impl SemanticTokensWorker {
+    pub(crate) fn run(
+        &mut self,
+        input: &SemanticTokensInput,
+        memo: &QueryReadMemo,
+        cancel: &CancelToken,
+    ) -> Result<(SemanticTokens, Option<WorkspaceLoad>, bool)> {
+        cancel.check()?;
+        memo.begin_semantic_token_read(input.source_changes);
+        let scratch = self.scratch.get_or_insert_with(|| {
+            EngineState::new(
+                Vec::new(),
+                input.environment.clone(),
+                input.shared_disk.clone(),
+            )
+        });
+        let mut documents = HashMap::with_capacity(input.documents.len());
+        for (key, revision) in &input.documents {
+            cancel.check()?;
+            documents.insert(key.clone(), revision.clone().into_indexed());
+        }
+        let mut snapshot = EngineSnapshot {
+            roots: &input.roots,
+            environment: &input.environment,
+            workspace: input.workspace.as_deref(),
+            graph_changes: &input.graph_changes,
+            documents: &documents,
+            pending_documents: &input.pending_documents,
+            disk_package_selections: &input.disk_package_selections,
+            new_documents: &input.new_documents,
+            shared_disk: &input.shared_disk,
+            load: input.load,
+            installed_graph_generation: input.graph_generation,
+            diagnostic_file_changes: &input.diagnostic_file_changes,
+            pending_package_watches: &input.pending_package_watches,
+            ..scratch.snapshot(input.load.include_tests)
+        }
+        .with_package_view_epoch(input.package_view_epoch)
+        .with_foreground(memo)
+        .with_completion_cancel_token(cancel);
+        snapshot.semantic_tokens(&input.path)
+    }
+}
 
 /// A query's view of the open documents and the installed package graph.
 /// The parser and disk indexes are borrowed for lazy reads.
@@ -178,6 +387,44 @@ impl<'a> EngineSnapshot<'a> {
         'a: 'd,
     {
         self.navigation_document(path, None)
+    }
+
+    pub(super) fn semantic_tokens(
+        &mut self,
+        path: &Path,
+    ) -> Result<(SemanticTokens, Option<WorkspaceLoad>, bool)> {
+        let cancelled = self.completion_cancelled();
+        check_optional_cancelled(cancelled)?;
+        if self.foreground.is_some()
+            && let Some(pending) = pending_open_dependency(
+                path,
+                self.workspace,
+                self.documents,
+                self.pending_documents,
+                self.new_documents,
+                self.completion_cancel_token(),
+            )?
+        {
+            return Err(pending.into());
+        }
+        let Some(document) = self.document(path)? else {
+            return Ok((SemanticTokens::default(), None, false));
+        };
+        let typed = self.uses_large_file_memory(&document);
+        let (context, load) = match self.package_for(&document, is_test_source(path)) {
+            QueryProgress::Ready(Some(package)) => {
+                let workspace = self.workspace.expect("a package belongs to a workspace");
+                (Some((package, self.resolver(workspace))), None)
+            }
+            QueryProgress::Ready(None) => (None, None),
+            QueryProgress::Pending(load) => (None, Some(load)),
+            QueryProgress::Searching(task) => match task {},
+        };
+        Ok((
+            super::editor::semantic_tokens_full(&document, context, cancelled)?,
+            load,
+            typed,
+        ))
     }
 
     pub(super) fn uses_large_file_memory(&self, document: &DocumentSnapshot<'_>) -> bool {

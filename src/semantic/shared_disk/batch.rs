@@ -95,9 +95,6 @@ impl BatchReader<'_> {
         {
             return Err(pending.into());
         }
-        if let Some(error) = memo.batch.borrow().failures.get(file) {
-            return Err(clone_load_error(error.clone()));
-        }
         // The request owns the prefix it actually traverses. A changed
         // speculative suffix matters only if ordered lookup reaches it.
         let overlay = self.overlay(key);
@@ -111,6 +108,9 @@ impl BatchReader<'_> {
             return Err(changed_source(file));
         }
         track_overlay(memo, key, self.documents, self.pending_documents);
+        if let Some(error) = memo.batch.borrow().failures.get(file) {
+            return Err(clone_load_error(error.clone()));
+        }
         let first = memo.collect_batch_inputs(|| self.poll_file(file, key, memo, probe));
         let Some(pending) = first
             .as_ref()

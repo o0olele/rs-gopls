@@ -87,11 +87,18 @@ impl Running {
             self.scheduler
                 .revalidate_diagnostics(&mut self.engine, connection)?;
         }
-        self.replay_open_requests(connection)
+        self.replay_open_requests(connection, false)
     }
 
-    fn replay_open_requests(&mut self, connection: &Connection) -> Result<()> {
-        for request in self.scheduler.take_ready_open_requests(&self.engine) {
+    fn replay_open_requests(
+        &mut self,
+        connection: &Connection,
+        semantic_tokens_only: bool,
+    ) -> Result<()> {
+        for request in self
+            .scheduler
+            .take_ready_open_requests(&self.engine, semantic_tokens_only)
+        {
             let _trace = rpc_telemetry::step(&request.id, false);
             dispatch::handle(
                 connection,
@@ -155,7 +162,7 @@ impl Running {
         }
         self.scheduler
             .revalidate_diagnostics(&mut self.engine, connection)?;
-        self.replay_open_requests(connection)?;
+        self.replay_open_requests(connection, false)?;
         self.publish_open_documents(connection)
     }
 
@@ -297,6 +304,7 @@ fn serve_state_with_times(
     let completion_idle = never();
     let diagnostic_idle = never();
     let highlight_idle = never();
+    let semantic_tokens_idle = never();
     let open_parse_idle = never();
     search_token
         .send(())
@@ -346,6 +354,7 @@ fn serve_state_with_times(
             open_parse_wake,
             diagnostic_receiver,
             highlight_receiver,
+            semantic_tokens_receiver,
         ) = match &state {
             State::Running(running) => (
                 if watching {
@@ -376,6 +385,10 @@ fn serve_state_with_times(
                         .highlight_completions()
                         .unwrap_or(&highlight_idle)
                 },
+                running
+                    .scheduler
+                    .semantic_tokens_results()
+                    .unwrap_or(&semantic_tokens_idle),
             ),
             _ => (
                 &completion_idle,
@@ -385,6 +398,7 @@ fn serve_state_with_times(
                 &open_parse_idle,
                 &diagnostic_idle,
                 &highlight_idle,
+                &semantic_tokens_idle,
             ),
         };
         select_biased! {
@@ -472,6 +486,14 @@ fn serve_state_with_times(
                     }
                 }
             }
+            recv(semantic_tokens_receiver) -> completed => {
+                if let State::Running(running) = &mut state {
+                    match completed {
+                        Ok(completed) => running.scheduler.complete_semantic_tokens(&running.engine, connection, completed)?,
+                        Err(_) => running.scheduler.semantic_tokens_worker_stopped(connection)?,
+                    }
+                }
+            }
             recv(shared_disk_wake) -> _ => {}
             recv(reference_wake) -> _ => {}
             recv(implementation_wake) -> _ => {}
@@ -510,6 +532,10 @@ fn serve_state_with_times(
             running
                 .scheduler
                 .advance_completion(&running.engine, connection)?;
+            running
+                .scheduler
+                .advance_semantic_tokens(&running.engine, connection)?;
+            running.replay_open_requests(connection, true)?;
             running
                 .scheduler
                 .start_workspace_load(&mut running.engine, &load_sender)?;
@@ -857,7 +883,7 @@ fn handle_notification_with_delay(
             running
                 .scheduler
                 .revalidate_diagnostics(&mut running.engine, connection)?;
-            running.replay_open_requests(connection)?;
+            running.replay_open_requests(connection, false)?;
             running.publish_document(connection, &path, document.uri)
         }
         DidChangeTextDocument::METHOD => {
@@ -936,7 +962,7 @@ fn handle_notification_with_delay(
             running
                 .scheduler
                 .revalidate_diagnostics(&mut running.engine, connection)?;
-            running.replay_open_requests(connection)?;
+            running.replay_open_requests(connection, false)?;
             if was_open && matches!(running.diagnostic_mode, DiagnosticMode::Push { .. }) {
                 rpc_telemetry::diagnostic_push(
                     connection,

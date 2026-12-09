@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -21,8 +22,9 @@ pub(super) struct NotificationTimes(Receiver<Instant>);
 pub(super) struct TypedResponses(Sender<EncodedResponse>);
 
 pub(super) struct EncodedResponse {
-    pub(super) id: RequestId,
-    pub(super) body: Vec<u8>,
+    id: RequestId,
+    body: Vec<u8>,
+    shared_result: Option<Arc<[u8]>>,
 }
 
 impl TypedResponses {
@@ -34,10 +36,41 @@ impl TypedResponses {
 }
 
 impl EncodedResponse {
+    pub(super) fn new(id: RequestId, body: Vec<u8>) -> Self {
+        Self {
+            id,
+            body,
+            shared_result: None,
+        }
+    }
+
+    pub(super) fn shared_result(id: RequestId, result: Arc<[u8]>) -> serde_json::Result<Self> {
+        let mut body = b"{\"jsonrpc\":\"2.0\",\"id\":".to_vec();
+        serde_json::to_writer(&mut body, &id)?;
+        body.extend_from_slice(b",\"result\":");
+        Ok(Self {
+            id,
+            body,
+            shared_result: Some(result),
+        })
+    }
+
+    pub(super) fn body_len(&self) -> usize {
+        self.body.len()
+            + self
+                .shared_result
+                .as_ref()
+                .map_or(0, |result| result.len() + 1)
+    }
+
     fn write(&self, output: &mut impl Write) -> io::Result<()> {
         rpc_telemetry::write_encoded_response(&self.id, output, |output| {
-            write!(output, "Content-Length: {}\r\n\r\n", self.body.len())?;
+            write!(output, "Content-Length: {}\r\n\r\n", self.body_len())?;
             output.write_all(&self.body)?;
+            if let Some(result) = &self.shared_result {
+                output.write_all(result)?;
+                output.write_all(b"}")?;
+            }
             output.flush()
         })
     }
@@ -428,16 +461,25 @@ mod tests {
                     request.clone(),
                 )
                 .unwrap();
+                scheduler.finish_semantic_tokens(&engine, &server);
                 if use_typed {
                     let frame = encoded.try_recv().unwrap();
                     assert_eq!(frame.id, request.id);
+                    let mut bytes = Vec::new();
+                    frame.write(&mut bytes).unwrap();
+                    let body_start = bytes
+                        .windows(4)
+                        .position(|part| part == b"\r\n\r\n")
+                        .unwrap()
+                        + 4;
                     assert_eq!(
-                        serde_json::from_slice::<Value>(&frame.body).unwrap(),
+                        serde_json::from_slice::<Value>(&bytes[body_start..]).unwrap(),
                         json!({"jsonrpc": "2.0", "id": id, "result": expected}),
                     );
                     assert!(client.receiver.is_empty());
                     dispatch::handle(&server, None, &mut engine, &mut scheduler, caps, request)
                         .unwrap();
+                    scheduler.finish_semantic_tokens(&engine, &server);
                 } else {
                     assert!(encoded.is_empty());
                 }

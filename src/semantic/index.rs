@@ -1977,6 +1977,9 @@ impl<'a> IndexReader<'a> {
     }
 
     fn observe_completion_package(&self, package: &Package) {
+        if let Some(memo) = self.foreground {
+            memo.track_semantic_token_package(package.directory_and_name().0);
+        }
         if let Some(request) = self.completion.as_deref() {
             request
                 .dependencies
