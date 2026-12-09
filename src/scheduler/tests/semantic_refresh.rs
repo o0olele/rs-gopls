@@ -14,6 +14,7 @@ fn cold_semantic_tokens_schedule_a_workspace_load_without_diagnostics() {
             "textDocument": { "uri": path_uri(&path).unwrap() }
         }),
     );
+    session.finish_semantic_tokens();
     assert!(
         session.reply(1).result.as_ref().unwrap()["data"]
             .as_array()
@@ -127,7 +128,7 @@ fn pull(session: &mut Session, id: i32, path: &Path) {
         SemanticTokensFullRequest::METHOD,
         json!({ "textDocument": { "uri": path_uri(path).unwrap() } }),
     );
-    session.finish_searches();
+    session.finish_semantic_tokens();
     assert!(session.reply(id).result.as_ref().unwrap()["data"].is_array());
 }
 

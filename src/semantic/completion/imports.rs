@@ -1210,7 +1210,7 @@ impl Search {
         let caller = self.caller.as_deref().and_then(|id| workspace.package(id));
         let root = snapshot.root();
         let environment = snapshot.environment();
-        let mut resolver = snapshot.resolver_with_completion(workspace, Some(request));
+        let mut resolver = snapshot.completion_resolver(workspace, request);
         {
             let trace = resolver.indexes.trace().cloned();
             let _phase = trace.as_ref().map(|trace| trace.phase("import_catalog"));

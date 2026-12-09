@@ -271,6 +271,8 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
         .find(|row| row["event"] == "completion_profile" && row["req_id"] == id)
         .unwrap();
     for phase in [
+        "visible_bindings",
+        "unqualified_locals",
         "expected_type",
         "same_package",
         "imports",
@@ -287,6 +289,43 @@ fn stdio_redacts_completion_and_measures_ignored_and_applied_changes() {
             "profile missing {phase}"
         );
     }
+    for event in [worker, profile] {
+        let local = &event["local_candidates"];
+        assert!(local["metadata_recheck"]["elapsed_ms"].is_number());
+        assert!(local["metadata_recheck"]["path_stats"].is_u64());
+        assert!(local["metadata_recheck"]["handle_probes"].is_u64());
+        assert!(local["request_declarations"]["peak_entries"].is_u64());
+        assert!(local["shared_declarations"]["hits"].is_u64());
+        assert!(local["symbol_memo_negative_hits"].is_u64());
+        assert!(local["package_index_fallback_files"].is_u64());
+        let weight = &event["expected_weight"];
+        for field in [
+            "scoring_ms",
+            "memo_key_ms",
+            "type_key_ms",
+            "method_traversal_ms",
+            "signature_ms",
+            "single_result_ms",
+        ] {
+            assert!(weight[field].is_number(), "expected_weight missing {field}");
+        }
+        for field in [
+            "memo_keys_built",
+            "type_keys_built",
+            "method_traversals",
+            "signatures_built",
+            "unrelated_signatures_built",
+            "single_results",
+            "request_cache_hits",
+            "shared_cache_hits",
+            "full_scores",
+            "expensive_misses",
+            "budget_triggers",
+        ] {
+            assert!(weight[field].is_u64(), "expected_weight missing {field}");
+        }
+    }
+    assert!(profile["expected_weight_hits"].is_u64());
     let resolve = rows
         .iter()
         .find(|row| row["event"] == "rpc_done" && row["req_id"] == 3)

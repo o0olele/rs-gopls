@@ -31,7 +31,7 @@ use crate::workspace::{Package, Workspace, path_key};
 use super::SemanticTask;
 use super::{
     Engine, QueryProgress, QueryReadMemo,
-    index::CompletionRead,
+    index::{CompletionDiskReads, CompletionRead},
     snapshot::{DocumentSnapshot, EngineSnapshot},
     source::{check_optional_cancelled, is_test_source},
 };
@@ -48,6 +48,11 @@ use render::{
     nonoverlapping, package_name, response,
 };
 pub(crate) use worker::{CompletionInput, CompletionOutcome, CompletionStamp, CompletionWorker};
+
+type PreparedCompletion = (
+    CompletionResponse,
+    (CompletionDependencyProof, CompletionDiskReads),
+);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CompletionClientCapabilities {
@@ -191,9 +196,11 @@ impl EngineSnapshot<'_> {
         caps: &CompletionClientCapabilities,
         generation: Option<u64>,
         trace: Option<&Trace>,
-    ) -> Result<QueryProgress<(CompletionResponse, CompletionDependencyProof), CompletionTask>>
-    {
+    ) -> Result<QueryProgress<PreparedCompletion, CompletionTask>> {
         let mut request = CompletionRead::new(trace.cloned());
+        if let Some(ticket) = document.read_ticket() {
+            request.observe_document(document.path(), ticket)?;
+        }
         let cancelled = self.completion_cancelled();
         let document = if document.indexed().scalar_hole_at(position) {
             document.with_full_tree(self.parser(), cancelled)?
@@ -246,7 +253,7 @@ impl EngineSnapshot<'_> {
         let Some(generation) = generation else {
             let local_candidates = trace.map(|trace| trace.phase("local_candidates"));
             let candidates = candidates::collect(
-                &document, source, anchor, site, &probe, None, caps, cancelled,
+                &document, source, anchor, site, &probe, None, caps, cancelled, trace,
             )?
             .candidates;
             drop(local_candidates);
@@ -287,10 +294,10 @@ impl EngineSnapshot<'_> {
                 trace.checkpoint("local_candidates", cancelled);
             }
             check_optional_cancelled(cancelled)?;
-            let mut resolver = self.resolver_with_completion(workspace, Some(&mut request));
+            let mut resolver = self.completion_resolver(workspace, &mut request);
             let graph = package.map(|package| (&mut resolver, package));
             let collection = candidates::collect(
-                &document, source, anchor, site, &probe, graph, caps, cancelled,
+                &document, source, anchor, site, &probe, graph, caps, cancelled, trace,
             )?;
             (
                 collection.candidates,
@@ -634,7 +641,7 @@ impl CompletionTask {
         Ok(true)
     }
 
-    fn into_response(self) -> (CompletionResponse, CompletionDependencyProof) {
+    fn into_response(self) -> PreparedCompletion {
         (
             self.result
                 .expect("completion task must finish its last batch"),

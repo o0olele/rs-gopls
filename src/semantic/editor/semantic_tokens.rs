@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 use lsp_types::{
@@ -10,7 +11,9 @@ use tree_sitter::Node;
 
 use super::{Editor, Occurrence, SymbolKind, descendants, document_highlight::access};
 use crate::semantic::{
-    ResolvedSymbol, Resolver, index::unreadable_candidate_source, source::implicit_import_name,
+    ResolvedSymbol, Resolver,
+    index::unreadable_candidate_source,
+    source::{check_optional_cancelled, implicit_import_name},
 };
 use crate::symbols::SymbolKind as IndexedKind;
 use crate::workspace::Package;
@@ -85,10 +88,16 @@ struct WorkspaceRoles<'w, 'idx> {
 }
 
 impl<'w, 'idx> WorkspaceRoles<'w, 'idx> {
-    fn new(editor: &Editor<'_>, package: &'w Package, mut resolver: Resolver<'w, 'idx>) -> Self {
+    fn new(
+        editor: &Editor<'_>,
+        package: &'w Package,
+        mut resolver: Resolver<'w, 'idx>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self> {
         resolver.memoize_symbols();
         let mut imports = HashMap::new();
         for import in &editor.document.indexed().editor_names.raw_imports {
+            check_optional_cancelled(cancelled)?;
             let target = resolver.workspace.resolve_import(package, &import.path);
             let name = import
                 .alias
@@ -105,11 +114,11 @@ impl<'w, 'idx> WorkspaceRoles<'w, 'idx> {
                     });
             }
         }
-        Self {
+        Ok(Self {
             package,
             resolver,
             imports,
-        }
+        })
     }
 
     fn role<'tree>(
@@ -262,11 +271,15 @@ impl<'w, 'idx> WorkspaceRoles<'w, 'idx> {
 pub(super) fn tokens<'w>(
     editor: &Editor<'_>,
     context: Option<(&'w Package, Resolver<'w, '_>)>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<SemanticTokens> {
-    let mut workspace =
-        context.map(|(package, resolver)| WorkspaceRoles::new(editor, package, resolver));
+    check_optional_cancelled(cancelled)?;
+    let mut workspace = context
+        .map(|(package, resolver)| WorkspaceRoles::new(editor, package, resolver, cancelled))
+        .transpose()?;
     let mut data = Vec::new();
     for node in descendants(editor.root()) {
+        check_optional_cancelled(cancelled)?;
         let local = editor.symbol(node).map(Role::from);
         let role = match &mut workspace {
             Some(workspace) => match workspace.role(editor, node, local) {
@@ -308,18 +321,23 @@ pub(super) fn tokens<'w>(
             offset += line.len();
         }
     }
-    encode_deltas(&mut data);
+    encode_deltas(&mut data, cancelled)?;
     Ok(SemanticTokens {
         result_id: None,
         data,
     })
 }
 
-fn encode_deltas(data: &mut Vec<SemanticToken>) {
+fn encode_deltas(data: &mut Vec<SemanticToken>, cancelled: Option<&AtomicBool>) -> Result<()> {
+    check_optional_cancelled(cancelled)?;
     data.sort_by_key(|token| (token.delta_line, token.delta_start));
+    check_optional_cancelled(cancelled)?;
     let (mut previous_line, mut previous_start, mut previous_end) = (0, 0, 0);
     let mut write = 0;
     for read in 0..data.len() {
+        if read % 256 == 0 {
+            check_optional_cancelled(cancelled)?;
+        }
         let token = data[read];
         let (line, start) = (token.delta_line, token.delta_start);
         let delta_line = line - previous_line;
@@ -340,16 +358,106 @@ fn encode_deltas(data: &mut Vec<SemanticToken>) {
         (previous_line, previous_start, previous_end) = (line, start, start + token.length);
     }
     data.truncate(write);
+    check_optional_cancelled(cancelled)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::semantic::Engine;
     use crate::semantic::large_file::FILE_BYTES;
+    use crate::semantic::{
+        Engine, QueryReadMemo, SemanticTokensInput, SemanticTokensWorker, SharedLoadPending,
+    };
     use crate::test_support::TestProject;
+    use crate::workspace::{CancelToken, path_key};
+
+    fn run_semantic_tokens(
+        engine: &Engine,
+        path: &Path,
+        worker: &mut SemanticTokensWorker,
+    ) -> (SemanticTokensInput, QueryReadMemo, SemanticTokens) {
+        let memo = QueryReadMemo::default();
+        let cancel = CancelToken::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let input = engine.capture_semantic_tokens(path);
+            match worker.run(&input, &memo, &cancel) {
+                Ok((tokens, load, _)) => {
+                    assert!(load.is_none());
+                    return (input, memo, tokens);
+                }
+                Err(error) if error.is::<SharedLoadPending>() => {
+                    let pending = error.downcast::<SharedLoadPending>().unwrap();
+                    while !pending.ready() {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(
+                            !remaining.is_zero(),
+                            "semantic token dependency never became ready"
+                        );
+                        let _ = engine
+                            .shared_disk_wake()
+                            .recv_timeout(remaining.min(Duration::from_millis(10)));
+                    }
+                    assert!(Instant::now() < deadline, "semantic tokens never finished");
+                }
+                Err(error) => panic!("semantic token worker failed: {error:#}"),
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_tokens_verify_disk_declarations_before_delivery() {
+        let project = TestProject::new();
+        let text = "package sample\nvar _ = Dependency\n";
+        let path = project.write("a.go", text);
+        let dependency = project.write("b.go", "package sample\nconst Dependency = 1\n");
+        let mut engine = Engine::new(project.root.clone());
+        let workspace = project.workspace(&["a.go", "b.go"], false);
+        assert!(engine.install_workspace(engine.workspace_load(), workspace));
+        engine.open(path.clone(), text.into(), 1).unwrap();
+        let mut worker = SemanticTokensWorker::default();
+        let cancel = CancelToken::default();
+        let (input, memo, before) = run_semantic_tokens(&engine, &path, &mut worker);
+        assert!(input.validate_disk(&memo, &cancel).unwrap());
+        assert_eq!(before, engine.semantic_tokens_full(&path).unwrap());
+
+        fs::write(&dependency, "package sample\nvar Dependency = 100\n").unwrap();
+        assert!(!input.validate_disk(&memo, &cancel).unwrap());
+
+        let (input, memo, after) = run_semantic_tokens(&engine, &path, &mut worker);
+        assert!(input.validate_disk(&memo, &cancel).unwrap());
+        assert_ne!(after, before);
+        fs::remove_file(dependency).unwrap();
+        assert!(!input.validate_disk(&memo, &cancel).unwrap());
+    }
+
+    #[test]
+    fn semantic_tokens_recheck_a_missing_selected_candidate() {
+        let project = TestProject::new();
+        let text = "package sample\nvar _ = Dependency\n";
+        let path = project.write("a.go", text);
+        let missing = project.write("b.go", "package sample\nconst Dependency = 1\n");
+        let mut engine = Engine::new(project.root.clone());
+        let workspace = project.workspace(&["a.go", "b.go"], false);
+        assert!(engine.install_workspace(engine.workspace_load(), workspace));
+        engine.open(path.clone(), text.into(), 1).unwrap();
+        fs::remove_file(&missing).unwrap();
+
+        let mut worker = SemanticTokensWorker::default();
+        let (input, memo, before) = run_semantic_tokens(&engine, &path, &mut worker);
+        let cancel = CancelToken::default();
+        assert!(memo.touched_overlay(&path_key(&missing)));
+        assert!(input.validate_disk(&memo, &cancel).unwrap());
+        fs::write(&missing, "package sample\nconst Dependency = 987\n").unwrap();
+        assert!(!input.validate_disk(&memo, &cancel).unwrap());
+
+        let (_input, _memo, after) = run_semantic_tokens(&engine, &path, &mut worker);
+        assert_ne!(before, after);
+    }
 
     #[test]
     fn delta_encoding_compacts_in_place_and_keeps_the_first_equal_start() {
@@ -371,7 +479,7 @@ mod tests {
         ];
         let allocation = data.as_ptr();
 
-        encode_deltas(&mut data);
+        encode_deltas(&mut data, None).unwrap();
 
         assert_eq!(data.as_ptr(), allocation);
         assert_eq!(
@@ -426,8 +534,8 @@ mod tests {
         let cropped = on_snapshot.document(&path).unwrap().unwrap();
         assert_eq!(cropped.indexed().scalar_holes().len(), 1);
 
-        let expected = tokens(&Editor::new(&full), None).unwrap();
-        let actual = tokens(&Editor::new(&cropped), None).unwrap();
+        let expected = tokens(&Editor::new(&full), None, None).unwrap();
+        let actual = tokens(&Editor::new(&cropped), None, None).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(actual.result_id, None);
         for modifier in [DECLARATION, READONLY, DEFAULT_LIBRARY, MODIFICATION] {

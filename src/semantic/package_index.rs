@@ -226,7 +226,9 @@ impl PackageLookupFiles<'_> {
         candidates
             .iter()
             .map(move |&ordinal| paths[ordinal as usize].as_path())
-            .chain(fallback.into_iter().flatten())
+            .chain(fallback.into_iter().flatten().inspect(|_| {
+                crate::telemetry::completion_package_index_fallback_file();
+            }))
     }
 }
 
@@ -439,6 +441,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::semantic::index::CompletionRead;
     use crate::semantic::navigation_trace::NavigationProbe;
     use crate::semantic::shared_disk::{DiagnosticIo, LivePackageKey};
     use crate::semantic::{DefinitionKind, Engine, QueryProgress, QueryReadMemo};
@@ -581,6 +584,59 @@ mod tests {
                 .0,
             builtin
         );
+    }
+
+    #[test]
+    fn completion_indexes_a_full_fallback_without_preloading_after_an_early_match() {
+        let project = TestProject::new();
+        let first = project.write(
+            "a.go",
+            "package sample\ntype Shape struct{}\nfunc (Shape) First() {}\n",
+        );
+        let second = project.write("b.go", "package sample\nfunc (Shape) Second() {}\n");
+        let mut engine = Engine::new(project.root.clone());
+        let workspace = project.workspace(&["a.go", "b.go"], false);
+        assert!(engine.install_workspace(engine.workspace_load(), workspace));
+        let mut snapshot = engine.snapshot();
+        let workspace = snapshot.workspace().unwrap();
+        let package = workspace.package_of_file(&first).unwrap();
+        let mut request = CompletionRead::new(None);
+        let mut resolver = snapshot.resolver_with_completion(workspace, Some(&mut request));
+        resolver.memoize_completion_lookups();
+
+        assert!(
+            resolver
+                .find_symbol(package, "First", Some("Shape"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolver
+                .indexes
+                .declaration_ticket(&crate::workspace::path_key(&second))
+                .is_none()
+        );
+        assert!(matches!(
+            resolver.indexes.lookup_files(package, None).unwrap(),
+            PackageLookupFiles::All(_)
+        ));
+        assert!(
+            resolver
+                .find_symbol(package, "Missing", Some("Shape"))
+                .unwrap()
+                .is_none()
+        );
+        let lookup = PackageLookup::Symbol("Second", Some("Shape"));
+        let files = resolver
+            .indexes
+            .lookup_files(package, Some(lookup))
+            .unwrap();
+        let PackageLookupFiles::Indexed(index) = &files else {
+            panic!("the full fallback should supply a private package index");
+        };
+        assert_eq!(index.files, [first, second.clone()]);
+        assert!(!index.persistent_eligible);
+        assert_eq!(files.iter(lookup).collect::<Vec<_>>(), [second.as_path()]);
     }
 
     #[test]

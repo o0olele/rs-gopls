@@ -18,6 +18,11 @@ use crate::workspace::Workspace;
 use super::cursor::{LiteralMode, Probe, Site};
 use super::*;
 
+mod perf_p0;
+mod perf_p1;
+mod perf_p1_imports;
+mod perf_p1_snapshot;
+
 fn marked(text: &str) -> (String, Position) {
     let (left, right) = text.split_once('¦').expect("source needs a cursor");
     let line = left.bytes().filter(|byte| *byte == b'\n').count();
@@ -2221,6 +2226,7 @@ fn completion_worker_preserves_order_and_edits_for_current_snapshots() {
         false,
     );
     let caps = CompletionClientCapabilities {
+        label_details_support: true,
         resolve_documentation: true,
         resolve_detail: true,
         resolve_additional_text_edits: true,
@@ -2230,6 +2236,14 @@ fn completion_worker_preserves_order_and_edits_for_current_snapshots() {
     for (version, input) in [
         (1, "package sample\r\nfunc f() { _ = \"😀\"; Ma¦rshal }\r\n"),
         (2, "package sample\r\nvar Sample int\r\nvar _ = Sa¦\r\n"),
+        (
+            3,
+            "package sample\r\nimport . \"example.test/codec\"\r\nfunc f() { _ = \"😀\"; Ma¦rshal }\r\n",
+        ),
+        (
+            4,
+            "package sample\r\nimport . \"example.test/codec\"\r\nfunc f() { Marshal := 1; _ = \"😀\"; _ = Ma¦rshal }\r\n",
+        ),
     ] {
         let (text, position) = open(&mut engine, &path, input, version);
         let expected = items(&mut engine, &path, position, &caps);
@@ -2262,8 +2276,37 @@ fn completion_worker_preserves_order_and_edits_for_current_snapshots() {
             let accepted = apply(&text, &produced);
             assert!(accepted.contains("import \"example.test/codec\""));
             assert!(accepted.contains("codec.Marshal()"));
-        } else {
+        } else if version == 2 {
             assert_labels(&produced, &["Sample"], &[]);
+        } else {
+            let proposal = &produced[0];
+            assert_eq!(proposal.label, "Marshal");
+            assert_eq!(
+                produced
+                    .iter()
+                    .filter(|item| item.label == "Marshal")
+                    .count(),
+                1
+            );
+            let data = ItemData::deserialize(proposal.data.as_ref().unwrap()).unwrap();
+            let (kind, new_text, target) = if version == 3 {
+                (Kind::FUNCTION, "Marshal()", &dep)
+            } else {
+                (Kind::VARIABLE, "Marshal", &path)
+            };
+            assert_eq!(proposal.kind, Some(kind));
+            let replacement = edit(proposal);
+            assert_eq!(replacement.new_text, new_text);
+            assert_eq!(
+                replacement.range.start,
+                Position::new(position.line, position.character - 2)
+            );
+            assert_eq!(
+                replacement.range.end,
+                Position::new(position.line, position.character + 5)
+            );
+            assert_eq!(path_key(&data.target.unwrap().file), path_key(target));
+            assert!(data.pending_import.is_none());
         }
     }
 }

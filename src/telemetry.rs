@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select_biased, tick};
 use lsp_server::RequestId;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::go_environment::{EnvironmentOverrides, GoEnvironment};
@@ -30,6 +31,8 @@ pub(crate) const FILE_ENV: &str = "RS_GOPLS_LOG_FILE";
 pub(crate) const REDACT_ENV: &str = "RS_GOPLS_LOG_REDACT";
 pub(crate) const VERBOSE_ENV: &str = "RS_GOPLS_LOG_VERBOSE";
 const COMPLETION_PROFILE_ENV: &str = "RS_GOPLS_COMPLETION_PROFILE";
+const EXPECTED_WEIGHT_BUDGET_MS: f64 = 20.0;
+const EXPECTED_WEIGHT_BUDGET_MISSES: usize = 128;
 const CAPACITY: usize = 4096;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -41,7 +44,310 @@ static PATH_HASH_GENERATION: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static CONTEXT: Cell<Option<Context>> = const { Cell::new(None) };
     static SHARED_DISK_STATS: RefCell<Option<SharedDiskStats>> = const { RefCell::new(None) };
+    static COMPLETION_STATS: RefCell<Option<CompletionStats>> = const { RefCell::new(None) };
     static PATH_HASHES: RefCell<PathHashes> = RefCell::default();
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct CompletionStats {
+    #[serde(skip)]
+    pub(crate) expected_weight: ExpectedWeightStats,
+    metadata_recheck: MetadataRecheck,
+    pub(crate) delivery_disk_reads: usize,
+    pub(crate) declaration_read_reuses: usize,
+    pub(crate) private_package_index_builds: usize,
+    pub(crate) request_declarations: CompletionCacheStats,
+    pub(crate) request_sources: CompletionCacheStats,
+    shared_declarations: CompletionCacheStats,
+    symbol_memo_positive_hits: usize,
+    symbol_memo_negative_hits: usize,
+    package_index_fallbacks: PackageIndexFallbacks,
+    package_index_fallback_files: usize,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct ExpectedWeightStats {
+    pub(crate) scoring_ms: f64,
+    memo_key_ms: f64,
+    memo_keys_built: usize,
+    type_key_ms: f64,
+    pub(crate) type_keys_built: usize,
+    method_traversal_ms: f64,
+    pub(crate) method_traversals: usize,
+    signature_ms: f64,
+    pub(crate) signatures_built: usize,
+    pub(crate) unrelated_signatures_built: usize,
+    single_result_ms: f64,
+    pub(crate) single_results: usize,
+    pub(crate) request_cache_hits: usize,
+    pub(crate) shared_cache_hits: usize,
+    pub(crate) type_key_cache_hits: usize,
+    pub(crate) underlying_key_cache_hits: usize,
+    pub(crate) signature_cache_hits: usize,
+    pub(crate) full_scores: usize,
+    pub(crate) expensive_misses: usize,
+    pub(crate) budget_triggers: usize,
+    #[serde(skip)]
+    scoring_active: bool,
+}
+
+pub(crate) enum ExpectedWeightPhase {
+    Scoring,
+    MemoKey,
+    TypeKey,
+    MethodTraversal,
+    Signature,
+    UnrelatedSignature,
+    SingleResult,
+}
+
+pub(crate) struct ExpectedWeightTimer(ExpectedWeightPhase, Option<Instant>);
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct MetadataRecheck {
+    elapsed_ms: f64,
+    path_stats: usize,
+    handle_probes: usize,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct CompletionCacheStats {
+    pub(crate) hits: usize,
+    pub(crate) entry_evictions: usize,
+    pub(crate) byte_evictions: usize,
+    pub(crate) oversized: usize,
+    pub(crate) peak_entries: usize,
+    pub(crate) peak_bytes: usize,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct PackageIndexFallbacks {
+    disabled: usize,
+    incompatible_source_mode: usize,
+    missing_or_unverified: usize,
+}
+
+pub(crate) enum PackageIndexFallback {
+    Disabled,
+    IncompatibleSourceMode,
+    MissingOrUnverified,
+}
+
+impl CompletionCacheStats {
+    pub(crate) fn record_removal(&mut self, reason: Removal, count: usize) {
+        match reason {
+            Removal::Entries => self.entry_evictions += count,
+            Removal::Bytes => self.byte_evictions += count,
+            Removal::Both => {
+                self.entry_evictions += count;
+                self.byte_evictions += count;
+            }
+            Removal::OversizedReject => self.oversized += count,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn record_peak(&mut self, entries: usize, bytes: usize) {
+        self.peak_entries = self.peak_entries.max(entries);
+        self.peak_bytes = self.peak_bytes.max(bytes);
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.hits += other.hits;
+        self.entry_evictions += other.entry_evictions;
+        self.byte_evictions += other.byte_evictions;
+        self.oversized += other.oversized;
+        self.record_peak(other.peak_entries, other.peak_bytes);
+    }
+}
+
+impl CompletionStats {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.expected_weight.merge(other.expected_weight);
+        self.metadata_recheck.elapsed_ms += other.metadata_recheck.elapsed_ms;
+        self.metadata_recheck.path_stats += other.metadata_recheck.path_stats;
+        self.metadata_recheck.handle_probes += other.metadata_recheck.handle_probes;
+        self.delivery_disk_reads += other.delivery_disk_reads;
+        self.declaration_read_reuses += other.declaration_read_reuses;
+        self.private_package_index_builds += other.private_package_index_builds;
+        self.request_declarations.merge(other.request_declarations);
+        self.request_sources.merge(other.request_sources);
+        self.shared_declarations.merge(other.shared_declarations);
+        self.symbol_memo_positive_hits += other.symbol_memo_positive_hits;
+        self.symbol_memo_negative_hits += other.symbol_memo_negative_hits;
+        self.package_index_fallbacks.disabled += other.package_index_fallbacks.disabled;
+        self.package_index_fallbacks.incompatible_source_mode +=
+            other.package_index_fallbacks.incompatible_source_mode;
+        self.package_index_fallbacks.missing_or_unverified +=
+            other.package_index_fallbacks.missing_or_unverified;
+        self.package_index_fallback_files += other.package_index_fallback_files;
+    }
+}
+
+impl ExpectedWeightStats {
+    fn observe_budget(&mut self) {
+        self.budget_triggers = usize::from(
+            self.scoring_ms >= EXPECTED_WEIGHT_BUDGET_MS
+                || self.expensive_misses >= EXPECTED_WEIGHT_BUDGET_MISSES,
+        );
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.scoring_ms += other.scoring_ms;
+        self.memo_key_ms += other.memo_key_ms;
+        self.memo_keys_built += other.memo_keys_built;
+        self.type_key_ms += other.type_key_ms;
+        self.type_keys_built += other.type_keys_built;
+        self.method_traversal_ms += other.method_traversal_ms;
+        self.method_traversals += other.method_traversals;
+        self.signature_ms += other.signature_ms;
+        self.signatures_built += other.signatures_built;
+        self.unrelated_signatures_built += other.unrelated_signatures_built;
+        self.single_result_ms += other.single_result_ms;
+        self.single_results += other.single_results;
+        self.request_cache_hits += other.request_cache_hits;
+        self.shared_cache_hits += other.shared_cache_hits;
+        self.type_key_cache_hits += other.type_key_cache_hits;
+        self.underlying_key_cache_hits += other.underlying_key_cache_hits;
+        self.signature_cache_hits += other.signature_cache_hits;
+        self.full_scores += other.full_scores;
+        self.expensive_misses += other.expensive_misses;
+        self.observe_budget();
+    }
+}
+
+struct CompletionStatsGuard(Option<CompletionStats>);
+
+impl Drop for CompletionStatsGuard {
+    fn drop(&mut self) {
+        COMPLETION_STATS.replace(self.0.take());
+    }
+}
+
+pub(crate) fn capture_completion_stats<T>(run: impl FnOnce() -> T) -> (T, CompletionStats) {
+    let _guard = CompletionStatsGuard(COMPLETION_STATS.replace(Some(CompletionStats::default())));
+    let result = run();
+    let mut stats = COMPLETION_STATS.replace(None).unwrap_or_default();
+    stats.expected_weight.observe_budget();
+    (result, stats)
+}
+
+pub(crate) fn completion_stats_active() -> bool {
+    COMPLETION_STATS.with_borrow(Option::is_some)
+}
+
+pub(crate) fn completion_stats(update: impl FnOnce(&mut CompletionStats)) {
+    COMPLETION_STATS.with_borrow_mut(|stats| {
+        if let Some(stats) = stats {
+            update(stats);
+        }
+    });
+}
+
+pub(crate) fn expected_weight_stats(update: impl FnOnce(&mut ExpectedWeightStats)) {
+    completion_stats(|stats| update(&mut stats.expected_weight));
+}
+
+pub(crate) fn expected_weight_phase(phase: ExpectedWeightPhase) -> ExpectedWeightTimer {
+    let active = if matches!(phase, ExpectedWeightPhase::Scoring) {
+        let mut active = false;
+        // A candidate can score a function and its single result, or resolve and
+        // score an inferred variable. Measure enclosing scoring work only once.
+        expected_weight_stats(|stats| {
+            active = !std::mem::replace(&mut stats.scoring_active, true);
+        });
+        active
+    } else {
+        completion_stats_active()
+    };
+    ExpectedWeightTimer(phase, active.then(Instant::now))
+}
+
+impl Drop for ExpectedWeightTimer {
+    fn drop(&mut self) {
+        let Some(started) = self.1 else {
+            return;
+        };
+        let duration = elapsed(started);
+        expected_weight_stats(|stats| match self.0 {
+            ExpectedWeightPhase::Scoring => {
+                stats.scoring_active = false;
+                stats.scoring_ms += duration;
+            }
+            ExpectedWeightPhase::MemoKey => {
+                stats.memo_key_ms += duration;
+                stats.memo_keys_built += 1;
+            }
+            ExpectedWeightPhase::TypeKey => {
+                stats.type_key_ms += duration;
+                stats.type_keys_built += 1;
+            }
+            ExpectedWeightPhase::MethodTraversal => {
+                stats.method_traversal_ms += duration;
+                stats.method_traversals += 1;
+            }
+            ExpectedWeightPhase::Signature | ExpectedWeightPhase::UnrelatedSignature => {
+                stats.signature_ms += duration;
+                stats.signatures_built += 1;
+                stats.unrelated_signatures_built +=
+                    usize::from(matches!(self.0, ExpectedWeightPhase::UnrelatedSignature));
+            }
+            ExpectedWeightPhase::SingleResult => {
+                stats.single_result_ms += duration;
+                stats.single_results += 1;
+            }
+        });
+    }
+}
+
+pub(crate) fn metadata_path_stat<T>(run: impl FnOnce() -> T) -> T {
+    metadata_probe(run, |counts| counts.path_stats += 1)
+}
+
+pub(crate) fn metadata_handle_probe<T>(run: impl FnOnce() -> T) -> T {
+    metadata_probe(run, |counts| counts.handle_probes += 1)
+}
+
+fn metadata_probe<T>(run: impl FnOnce() -> T, record: impl FnOnce(&mut MetadataRecheck)) -> T {
+    let started = completion_stats_active().then(Instant::now);
+    let result = run();
+    if let Some(started) = started {
+        let elapsed_ms = elapsed(started);
+        completion_stats(|stats| {
+            record(&mut stats.metadata_recheck);
+            stats.metadata_recheck.elapsed_ms += elapsed_ms;
+        });
+    }
+    result
+}
+
+pub(crate) fn completion_shared_declarations(update: impl FnOnce(&mut CompletionCacheStats)) {
+    completion_stats(|stats| update(&mut stats.shared_declarations));
+}
+
+pub(crate) fn completion_symbol_memo_hit(positive: bool) {
+    completion_stats(|stats| {
+        if positive {
+            stats.symbol_memo_positive_hits += 1;
+        } else {
+            stats.symbol_memo_negative_hits += 1;
+        }
+    });
+}
+
+pub(crate) fn completion_package_index_fallback(reason: PackageIndexFallback) {
+    completion_stats(|stats| {
+        let counts = &mut stats.package_index_fallbacks;
+        match reason {
+            PackageIndexFallback::Disabled => counts.disabled += 1,
+            PackageIndexFallback::IncompatibleSourceMode => counts.incompatible_source_mode += 1,
+            PackageIndexFallback::MissingOrUnverified => counts.missing_or_unverified += 1,
+        }
+    });
+}
+
+pub(crate) fn completion_package_index_fallback_file() {
+    completion_stats(|stats| stats.package_index_fallback_files += 1);
 }
 
 #[derive(Clone, Copy)]
@@ -155,12 +461,40 @@ fn update_shared_disk_stats(update: impl FnOnce(&mut SharedDiskStats)) {
 }
 
 pub(crate) fn disk_lookup(artifact: DiskArtifact, outcome: DiskLookup) {
-    if enabled() {
+    if disk_stats_enabled() {
         update_shared_disk_stats(|stats| stats.lookups[artifact as usize][outcome as usize] += 1);
         if let Some(summary) = cache_summary() {
             summary.lookup(artifact, outcome);
         }
     }
+    if matches!(
+        (artifact, outcome),
+        (DiskArtifact::Declarations, DiskLookup::Hit)
+    ) {
+        completion_shared_declarations(|stats| stats.hits += 1);
+    }
+}
+
+#[inline]
+pub(crate) fn disk_stats_enabled() -> bool {
+    #[cfg(test)]
+    if SHARED_DISK_STATS.with_borrow(Option::is_some) {
+        return true;
+    }
+    enabled()
+}
+
+#[cfg(test)]
+pub(crate) fn capture_shared_disk_stats<T>(run: impl FnOnce() -> T) -> (T, SharedDiskStats) {
+    struct Restore(Option<SharedDiskStats>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED_DISK_STATS.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(SHARED_DISK_STATS.replace(Some(SharedDiskStats::default())));
+    let result = run();
+    (result, take_shared_disk_stats())
 }
 
 pub(crate) fn presentation_memo(outcome: PresentationMemo) {

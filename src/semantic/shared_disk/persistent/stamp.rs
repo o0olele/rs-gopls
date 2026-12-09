@@ -4,6 +4,8 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use crate::telemetry;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -79,7 +81,7 @@ impl<'a> SourceProbe<'a> {
 
     fn open_with_journal(path: &'a Path, key: &'a Path, use_journal: bool) -> io::Result<Self> {
         let file = open_source(path)?;
-        let metadata = file.metadata()?;
+        let metadata = telemetry::metadata_handle_probe(|| file.metadata())?;
         if !metadata.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -110,7 +112,7 @@ impl<'a> SourceProbe<'a> {
     }
 
     pub fn metadata(&self) -> io::Result<fs::Metadata> {
-        self.file.metadata()
+        telemetry::metadata_handle_probe(|| self.file.metadata())
     }
 
     pub fn loaded_file(&self) -> &File {
@@ -230,7 +232,7 @@ impl<'a> SourceProbe<'a> {
 
     fn check_unchanged(&self) -> io::Result<()> {
         let current = open_source(self.path)?;
-        let metadata = current.metadata()?;
+        let metadata = telemetry::metadata_handle_probe(|| current.metadata())?;
         if metadata.is_file() && metadata_stamp(&current, self.key, &metadata).0 == self.stamp {
             return Ok(());
         }
@@ -247,7 +249,7 @@ fn open_source(path: &Path) -> io::Result<File> {
 
     #[cfg(not(windows))]
     {
-        if !fs::metadata(path)?.is_file() {
+        if !telemetry::metadata_path_stat(|| fs::metadata(path))?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a regular file",

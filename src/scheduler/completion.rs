@@ -88,6 +88,7 @@ struct Timing {
     finished: Instant,
     published: Instant,
     phases_ms: BTreeMap<&'static str, f64>,
+    local_candidates: telemetry::CompletionStats,
     shared_disk: telemetry::SharedDiskStats,
 }
 
@@ -115,14 +116,16 @@ impl Job {
         let (outcome, timing) = if let Some(telemetry) = self.telemetry {
             let dequeued = Instant::now();
             let before = telemetry.trace.as_ref().map(Trace::phases);
-            let (outcome, started, finished, shared_disk) =
+            let (outcome, started, finished, local_candidates, shared_disk) =
                 telemetry::with_context(Some(telemetry.context), || {
                     let started = Instant::now();
-                    let outcome = worker.run(self.input);
+                    let (outcome, local_candidates) =
+                        telemetry::capture_completion_stats(|| worker.run(self.input));
                     (
                         outcome,
                         started,
                         Instant::now(),
+                        local_candidates,
                         telemetry::take_shared_disk_stats(),
                     )
                 });
@@ -136,6 +139,9 @@ impl Job {
                     *elapsed > 0.0
                 });
             }
+            if let Some(trace) = &telemetry.trace {
+                trace.merge_completion_stats(local_candidates);
+            }
             drop(telemetry.trace);
             let timing = Timing {
                 context: telemetry.context,
@@ -146,6 +152,7 @@ impl Job {
                 finished,
                 published: Instant::now(),
                 phases_ms,
+                local_candidates,
                 shared_disk,
             };
             (outcome, Some(timing))
@@ -540,6 +547,8 @@ impl Completed {
                     .and_then(|interrupted| timing.finished.checked_duration_since(interrupted))
                     .map(telemetry::millis),
                 "phases_ms": timing.phases_ms,
+                "local_candidates": timing.local_candidates,
+                "expected_weight": timing.local_candidates.expected_weight,
                 "outcome": outcome,
             });
             timing.shared_disk.add_fields(&mut fields);

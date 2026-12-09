@@ -38,6 +38,7 @@ struct Stats {
     started_unix_ms: u64,
     total_ms: f64,
     phases_ms: BTreeMap<&'static str, f64>,
+    local_candidates: telemetry::CompletionStats,
     sdk_state: &'static str,
     sdk_at_import_search: &'static str,
     sdk: Option<InventoryStats>,
@@ -58,6 +59,14 @@ struct Stats {
     request_cache_released: bool,
     outcome: &'static str,
     slow_indexes: Vec<IndexSample>,
+}
+
+impl Stats {
+    fn fields(&self) -> serde_json::Value {
+        let mut fields = serde_json::json!(self);
+        fields["expected_weight"] = serde_json::json!(self.local_candidates.expected_weight);
+        fields
+    }
 }
 
 #[derive(Serialize)]
@@ -86,6 +95,7 @@ impl Trace {
                     started_unix_ms: unix_ms(),
                     total_ms: 0.0,
                     phases_ms: BTreeMap::new(),
+                    local_candidates: telemetry::CompletionStats::default(),
                     sdk_state: "not used",
                     sdk_at_import_search: "not used",
                     sdk: None,
@@ -144,6 +154,10 @@ impl Trace {
             .as_ref()
             .map(|profile| profile.lock().unwrap().stats.phases_ms.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn merge_completion_stats(&self, stats: telemetry::CompletionStats) {
+        self.update(|profile| profile.stats.local_candidates.merge(stats));
     }
 
     #[cfg(test)]
@@ -270,7 +284,7 @@ impl Drop for Profile {
         if telemetry::enabled() {
             self.stats.total_ms = telemetry::elapsed(self.started);
             telemetry::with_context(self.context, || {
-                telemetry::emit("completion_profile", serde_json::json!(&self.stats));
+                telemetry::emit("completion_profile", self.stats.fields());
             });
         }
     }
@@ -281,6 +295,82 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn profile_retains_counters_from_an_interrupted_attempt() {
+        let trace = Trace::for_test(Path::new("main.go"), Position::new(0, 0));
+        let (result, stats) = telemetry::capture_completion_stats(|| -> Result<(), ()> {
+            telemetry::metadata_path_stat(|| {});
+            telemetry::completion_symbol_memo_hit(false);
+            let _phase = trace.phase("selector_receiver");
+            let _score = telemetry::expected_weight_phase(telemetry::ExpectedWeightPhase::Scoring);
+            telemetry::expected_weight_stats(|stats| stats.expensive_misses += 128);
+            let _signature = telemetry::expected_weight_phase(
+                telemetry::ExpectedWeightPhase::UnrelatedSignature,
+            );
+            Err(())?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!telemetry::completion_stats_active());
+        trace.merge_completion_stats(stats);
+        trace.update(|profile| {
+            let row = profile.stats.fields();
+            assert!(row["phases_ms"]["selector_receiver"].is_number());
+            assert_eq!(row["local_candidates"]["metadata_recheck"]["path_stats"], 1);
+            assert_eq!(row["local_candidates"]["symbol_memo_negative_hits"], 1);
+            assert!(row["expected_weight"]["scoring_ms"].is_number());
+            assert_eq!(row["expected_weight"]["signatures_built"], 1);
+            assert_eq!(row["expected_weight"]["unrelated_signatures_built"], 1);
+            assert_eq!(row["expected_weight"]["budget_triggers"], 1);
+            assert_eq!(row["expected_weight_hits"], 0);
+        });
+    }
+
+    #[test]
+    fn profile_observes_either_expected_weight_budget_threshold() {
+        for (elapsed_ms, misses, triggers) in [
+            (19.0, 127, 0),
+            (20.0, 127, 1),
+            (19.0, 128, 1),
+            (20.0, 128, 1),
+        ] {
+            let (_, stats) = telemetry::capture_completion_stats(|| {
+                telemetry::expected_weight_stats(|stats| {
+                    stats.scoring_ms = elapsed_ms;
+                    stats.expensive_misses = misses;
+                });
+            });
+            assert_eq!(stats.expected_weight.budget_triggers, triggers);
+        }
+
+        let trace = Trace::for_test(Path::new("main.go"), Position::new(0, 0));
+        for _ in 0..2 {
+            let (_, stats) = telemetry::capture_completion_stats(|| {
+                telemetry::expected_weight_stats(|stats| stats.expensive_misses = 64);
+            });
+            assert_eq!(stats.expected_weight.budget_triggers, 0);
+            trace.merge_completion_stats(stats);
+        }
+        trace.update(|profile| {
+            let row = profile.stats.fields();
+            assert_eq!(row["expected_weight"]["expensive_misses"], 128);
+            assert_eq!(row["expected_weight"]["budget_triggers"], 1);
+        });
+    }
+
+    #[test]
+    fn profile_times_enclosing_expected_weight_work_once() {
+        telemetry::capture_completion_stats(|| {
+            let scoring = telemetry::ExpectedWeightPhase::Scoring;
+            let outer = telemetry::expected_weight_phase(scoring);
+            drop(telemetry::expected_weight_phase(
+                telemetry::ExpectedWeightPhase::Scoring,
+            ));
+            telemetry::expected_weight_stats(|stats| assert_eq!(stats.scoring_ms, 0.0));
+            drop(outer);
+        });
+    }
 
     #[test]
     fn profile_accumulates_phases_and_serializes_hashed_paths() {

@@ -223,6 +223,14 @@ pub(in crate::semantic) struct Retired<K, V> {
 }
 
 impl<K, V> Retired<K, V> {
+    const LRU_REASONS: [Removal; 5] = [
+        Removal::Entries,
+        Removal::Bytes,
+        Removal::Both,
+        Removal::OversizedReject,
+        Removal::Replacement,
+    ];
+
     pub(super) fn empty() -> Self {
         Self {
             entries: Vec::new(),
@@ -232,14 +240,7 @@ impl<K, V> Retired<K, V> {
 
     pub(super) fn report(self, cache: CacheKind) {
         if telemetry::enabled() {
-            let reasons = [
-                Removal::Entries,
-                Removal::Bytes,
-                Removal::Both,
-                Removal::OversizedReject,
-                Removal::Replacement,
-            ];
-            for (reason, count) in reasons.into_iter().zip(self.counts) {
+            for (reason, count) in Self::LRU_REASONS.into_iter().zip(self.counts) {
                 reason.report(cache, count);
             }
         }
@@ -248,5 +249,14 @@ impl<K, V> Retired<K, V> {
 
     pub(super) fn record(&mut self, reason: Removal, count: usize) {
         self.counts[reason as usize] += count;
+    }
+
+    pub(in crate::semantic) fn record_completion_cache_removals(
+        &self,
+        stats: &mut telemetry::CompletionCacheStats,
+    ) {
+        for (reason, count) in Self::LRU_REASONS.into_iter().zip(self.counts) {
+            stats.record_removal(reason, count);
+        }
     }
 }

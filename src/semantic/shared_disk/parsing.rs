@@ -711,6 +711,7 @@ impl SharedDiskCache {
         limit: usize,
         trace: Option<FlightTrace>,
     ) {
+        telemetry::completion_shared_declarations(|stats| stats.oversized += 1);
         if !telemetry::enabled() {
             return;
         }
@@ -852,7 +853,7 @@ impl Parsed {
                         &mut self.declarations.ordinary,
                     )
                 };
-                retired = destination.insert(key.clone(), projection, weight);
+                retired = destination.insert_shared_declarations(key.clone(), projection, weight);
                 retired.entries.extend(other.remove_entry(key));
             } else {
                 retired.entries.extend(self.declarations.remove_entry(key));

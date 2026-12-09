@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -208,6 +209,7 @@ pub(super) struct Resolver<'w, 'idx> {
     pub(super) indexes: IndexReader<'idx>,
     pub(super) inference_memo: InferenceMemo<'w>,
     symbols: Option<SymbolMemo<'w>>,
+    completion_members: Option<CompletionMembers<'w>>,
     pub(super) implementation_methods: Option<super::implementation::method_sets::MethodMemo>,
     #[cfg(test)]
     symbol_memo_hits: usize,
@@ -217,6 +219,13 @@ pub(super) struct Resolver<'w, 'idx> {
 
 type SymbolMemo<'w> = HashMap<&'w str, PackageSymbols<'w>>;
 type SymbolNames<'w> = HashMap<String, Option<ResolvedSymbol<'w>>>;
+type CompletionMembers<'w> = HashMap<&'w str, HashMap<String, Rc<[RawMemberFile]>>>;
+
+struct RawMemberFile {
+    file: PathBuf,
+    members: Vec<(String, Symbol)>,
+    revision: Option<SourceRev>,
+}
 
 #[derive(Default)]
 struct PackageSymbols<'w> {
@@ -236,6 +245,7 @@ impl<'w, 'idx> Resolver<'w, 'idx> {
             indexes,
             inference_memo: InferenceMemo::new(),
             symbols: memoize_symbols.then(HashMap::new),
+            completion_members: None,
             implementation_methods: None,
             #[cfg(test)]
             symbol_memo_hits: 0,
@@ -246,6 +256,11 @@ impl<'w, 'idx> Resolver<'w, 'idx> {
 
     pub(super) fn memoize_symbols(&mut self) {
         self.symbols.get_or_insert_with(HashMap::new);
+    }
+
+    pub(super) fn memoize_completion_lookups(&mut self) {
+        self.memoize_symbols();
+        self.completion_members.get_or_insert_with(HashMap::new);
     }
 
     pub(super) fn memoize_implementation(&mut self) {
@@ -986,7 +1001,12 @@ impl<'w> Resolver<'w, '_> {
             && package_identity(from) == package_identity(target);
         let project = self.workspace.is_project_package(target);
         let can_prefilter = self.indexes.completion.is_some() && !target.load_error;
-        for file in self.indexes.files(target).iter() {
+        let files = self.indexes.files(target);
+        let mut scan = self.completion_members.as_ref().and_then(|_| {
+            self.indexes
+                .begin_completion_declaration_scan(target, files.len())
+        });
+        for file in files.iter() {
             self.check_cancelled()?;
             let cancelled = self.indexes.cancelled;
             let index = match &mut selection {
@@ -1001,6 +1021,7 @@ impl<'w> Resolver<'w, '_> {
                 _ => Some(self.indexes.file_index(file)?),
             };
             let Some(index) = index else {
+                self.indexes.scan_completion_package_file(&mut scan, file)?;
                 continue;
             };
             let mut symbols = Vec::new();
@@ -1014,6 +1035,7 @@ impl<'w> Resolver<'w, '_> {
                     symbols.push((name.to_owned(), symbol.clone()));
                 }
             }
+            self.indexes.scan_completion_package_file(&mut scan, file)?;
             let completion_revision = self.indexes.completion_revision(file);
             for (name, symbol) in symbols {
                 self.check_cancelled()?;
@@ -1030,6 +1052,7 @@ impl<'w> Resolver<'w, '_> {
                 );
             }
         }
+        self.indexes.finish_completion_package_scan(scan);
         Ok(declarations.into_iter().collect())
     }
 
@@ -1203,6 +1226,7 @@ impl<'w> Resolver<'w, '_> {
             )?;
 
             let cancelled = self.indexes.cancelled;
+            let completion = self.indexes.completion.is_some();
             let imports = &self.indexes.file_index(&file)?.imports;
             let resolve = |reference| {
                 materialize_type(
@@ -1219,6 +1243,9 @@ impl<'w> Resolver<'w, '_> {
                 details.underlying
             }) {
                 let Some(mut target) = resolve(base) else {
+                    if completion {
+                        self.inference_memo.transient();
+                    }
                     break;
                 };
                 // A defined pointer permits field selectors through one
@@ -1237,6 +1264,9 @@ impl<'w> Resolver<'w, '_> {
                 let mut member_path = embedded_path.clone();
                 member_path.push(named.name.clone());
                 let Some(mut target) = resolve(embedded) else {
+                    if completion {
+                        self.inference_memo.transient();
+                    }
                     continue;
                 };
                 target.type_expression = owner.type_expression;
@@ -1292,6 +1322,7 @@ impl<'w> Resolver<'w, '_> {
                 embedded,
                 &substitutions,
             ) else {
+                self.mark_incomplete_completion_type();
                 continue;
             };
             self.interface_members(embedded, ancestors, embedded_path, members, matches)?;
@@ -1333,6 +1364,23 @@ impl<'w> Resolver<'w, '_> {
                 .or_insert((member, pointer_allowed));
         };
         match &owner.kind {
+            TypeKind::Named { name, .. } if self.completion_members.is_some() => {
+                let files = self.raw_completion_members(owner.package, name)?;
+                for file in files.iter() {
+                    self.check_cancelled()?;
+                    for (name, symbol) in &file.members {
+                        self.check_cancelled()?;
+                        if keep(name, symbol) {
+                            add(
+                                &file.file,
+                                name.clone(),
+                                symbol.clone(),
+                                file.revision.clone(),
+                            );
+                        }
+                    }
+                }
+            }
             TypeKind::Named { name, .. } => {
                 let lookup = PackageLookup::Receiver(name.as_str());
                 let files = self.indexes.lookup_files(owner.package, Some(lookup))?;
@@ -1370,6 +1418,58 @@ impl<'w> Resolver<'w, '_> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn raw_completion_members(
+        &mut self,
+        package: &'w Package,
+        receiver: &str,
+    ) -> Result<Rc<[RawMemberFile]>> {
+        self.check_cancelled()?;
+        let id = package.id();
+        let memo = self.completion_members.as_ref().unwrap();
+        if let Some(files) = memo.get(id).and_then(|receivers| receivers.get(receiver)) {
+            return Ok(files.clone());
+        }
+
+        let lookup = PackageLookup::Receiver(receiver);
+        let files = self.indexes.lookup_files(package, Some(lookup))?;
+        let mut scan = self.indexes.begin_completion_package_scan(package, &files);
+        let mut complete = !package.load_error;
+        let mut raw_files = Vec::new();
+        for (ordinal, file) in files.iter(lookup).enumerate() {
+            self.check_cancelled()?;
+            let cancelled = self.indexes.cancelled;
+            let index = self.indexes.lookup_file_index(&files, ordinal, file)?;
+            let mut members = Vec::new();
+            for (name, symbol) in index.symbols.members_of(receiver) {
+                check_optional_cancelled(cancelled)?;
+                members.push((name.to_owned(), symbol.clone()));
+            }
+            self.indexes.scan_completion_package_file(&mut scan, file)?;
+            complete = complete && self.indexes.completion_symbol_file_is_proven(file);
+            if !members.is_empty() {
+                raw_files.push(RawMemberFile {
+                    file: file.to_owned(),
+                    members,
+                    revision: self.indexes.completion_revision(file),
+                });
+            }
+        }
+        self.indexes.finish_completion_package_scan(scan);
+        self.check_cancelled()?;
+        let raw_files: Rc<[RawMemberFile]> = raw_files.into();
+        if complete {
+            self.completion_members
+                .as_mut()
+                .unwrap()
+                .entry(id)
+                .or_default()
+                .insert(receiver.to_owned(), raw_files.clone());
+        } else {
+            self.mark_incomplete_completion_type();
+        }
+        Ok(raw_files)
     }
 
     pub(super) fn direct_member(
@@ -1454,6 +1554,19 @@ impl<'w> Resolver<'w, '_> {
             .type_details(package, name, self.workspace.is_project_package(package))
     }
 
+    pub(super) fn type_resolution_epoch(&self) -> (u64, u64) {
+        (
+            self.inference_memo.transient_epoch(),
+            self.indexes.incomplete_type_lookups(),
+        )
+    }
+
+    pub(super) fn mark_incomplete_completion_type(&mut self) {
+        if self.indexes.completion.is_some() {
+            self.inference_memo.transient();
+        }
+    }
+
     pub(super) fn container(
         &mut self,
         ty: TypeIdentity<'w>,
@@ -1511,7 +1624,9 @@ impl<'w> Resolver<'w, '_> {
         receiver: Option<&str>,
     ) -> Result<Option<ResolvedSymbol<'w>>> {
         if self.symbols.is_none() {
-            return self.find_symbol_in_files(package, name, receiver);
+            return self
+                .find_symbol_in_files(package, name, receiver)
+                .map(|result| result.0);
         }
         self.project_symbol(package, name, receiver, |symbol| symbol.cloned())
     }
@@ -1537,15 +1652,20 @@ impl<'w> Resolver<'w, '_> {
             names.get(name)
         });
         if let Some(cached) = cached {
+            self.check_cancelled()?;
+            crate::telemetry::completion_symbol_memo_hit(cached.is_some());
             #[cfg(test)]
             {
                 self.symbol_memo_hits += 1;
             }
             return Ok(project(cached.as_ref()));
         }
-        let result = self.find_symbol_in_files(package, name, receiver)?;
+        let (result, complete) = self.find_symbol_in_files(package, name, receiver)?;
         let projected = project(result.as_ref());
-        if let Some(symbols) = &mut self.symbols {
+        if (result.is_some() || self.completion_members.is_none() || complete)
+            && let Some(symbols) = &mut self.symbols
+        {
+            check_optional_cancelled(self.indexes.cancelled)?;
             let package = symbols.entry(id).or_default();
             let names = match receiver {
                 Some(owner) => package.members.entry(owner.to_owned()).or_default(),
@@ -1561,7 +1681,7 @@ impl<'w> Resolver<'w, '_> {
         package: &'w Package,
         name: &str,
         receiver: Option<&str>,
-    ) -> Result<Option<ResolvedSymbol<'w>>> {
+    ) -> Result<(Option<ResolvedSymbol<'w>>, bool)> {
         let lookup = PackageLookup::Symbol(name, receiver);
         if self.indexes.reference_dependencies.is_some() {
             let match_ = self
@@ -1573,16 +1693,21 @@ impl<'w> Resolver<'w, '_> {
                     }
                     .cloned()
                 })?;
-            return Ok(match_.map(|(file, symbol)| ResolvedSymbol {
-                package,
-                file,
-                symbol,
-                receiver: None,
-                method_receiver: None,
-                completion_revision: None,
-            }));
+            return Ok((
+                match_.map(|(file, symbol)| ResolvedSymbol {
+                    package,
+                    file,
+                    symbol,
+                    receiver: None,
+                    method_receiver: None,
+                    completion_revision: None,
+                }),
+                false,
+            ));
         }
         let files = self.indexes.lookup_files(package, Some(lookup))?;
+        let mut scan = self.indexes.begin_completion_package_scan(package, &files);
+        let mut complete = self.completion_members.is_some() && !package.load_error;
         let candidates = files.iter(lookup);
         if self.indexes.navigation.is_some()
             && receiver.is_none()
@@ -1606,26 +1731,31 @@ impl<'w> Resolver<'w, '_> {
                     self.indexes
                         .lookup_readable_file_index(&files, ordinal, file)?
                 };
-            let Some(index) = index.map(|index| &index.symbols) else {
-                continue;
-            };
-            let symbol = match receiver {
-                Some(ty) => index.member(ty, name),
-                None => index.declaration(name),
-            };
+            let symbol = index
+                .and_then(|index| match receiver {
+                    Some(ty) => index.symbols.member(ty, name),
+                    None => index.symbols.declaration(name),
+                })
+                .cloned();
+            self.indexes.scan_completion_package_file(&mut scan, file)?;
             if let Some(symbol) = symbol {
-                let symbol = symbol.clone();
-                return Ok(Some(ResolvedSymbol {
-                    package,
-                    file: file.to_owned(),
-                    symbol,
-                    receiver: None,
-                    method_receiver: None,
-                    completion_revision: self.indexes.completion_revision(file),
-                }));
+                self.indexes.finish_completion_package_scan(scan);
+                return Ok((
+                    Some(ResolvedSymbol {
+                        package,
+                        file: file.to_owned(),
+                        symbol,
+                        receiver: None,
+                        method_receiver: None,
+                        completion_revision: self.indexes.completion_revision(file),
+                    }),
+                    false,
+                ));
             }
+            complete = complete && self.indexes.completion_symbol_file_is_proven(file);
         }
-        Ok(None)
+        self.indexes.finish_completion_package_scan(scan);
+        Ok((None, complete))
     }
 
     pub(super) fn infer_type(
@@ -3429,12 +3559,13 @@ mod enumeration_tests {
 
     use super::*;
     use crate::semantic::Engine;
+    use crate::semantic::index::CompletionRead;
     use crate::semantic::snapshot::DocumentSnapshot;
     use crate::test_support::TestProject;
 
     fn with_resolver(
         text: &str,
-        test: impl for<'w> FnOnce(&mut Resolver<'w, '_>, &'w Package, &DocumentSnapshot<'_>),
+        test: impl for<'w> Fn(&mut Resolver<'w, '_>, &'w Package, &DocumentSnapshot<'_>),
     ) {
         let project = TestProject::new();
         let path = project.write("types.go", text);
@@ -3448,6 +3579,12 @@ mod enumeration_tests {
         let package = workspace.package_of_file(&path).unwrap();
         let document = snapshot.document(&path).unwrap().unwrap();
         test(&mut snapshot.resolver(workspace), package, &document);
+        let mut request = CompletionRead::new(None);
+        test(
+            &mut snapshot.completion_resolver(workspace, &mut request),
+            package,
+            &document,
+        );
     }
 
     fn names<'a>(members: &'a [VisibleMember<'_>]) -> Vec<&'a str> {
@@ -3503,6 +3640,119 @@ mod enumeration_tests {
         assert_eq!(resolver.symbol_memo_hits, 2);
         let types = resolver.indexes.diagnostic_types.as_ref().unwrap();
         assert!(types[package.id()]["Node"].as_ref().unwrap().1.interface);
+    }
+
+    #[test]
+    fn completion_symbol_memo_keeps_test_variants_overlay_and_cancellation_separate() {
+        let project = TestProject::new();
+        let regular = project.write("sample.go", "package sample\nvar Ordinary int\n");
+        let test = project.write("sample_test.go", "package sample\nvar Choice bool\n");
+        let listing = [
+            json!({"Dir": project.root, "Name": "sample", "ImportPath": "example.test/sample", "GoFiles": ["sample.go"]}),
+            json!({"Dir": project.root, "Name": "sample", "ImportPath": "example.test/sample [example.test/sample.test]", "ForTest": "example.test/sample", "GoFiles": ["sample.go", "sample_test.go"]}),
+        ]
+        .map(|entry| entry.to_string())
+        .join("\n");
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, true),
+        ));
+        {
+            let cancelled = AtomicBool::new(false);
+            let mut snapshot = engine.snapshot().with_completion_cancelled(&cancelled);
+            let workspace = snapshot.workspace().unwrap();
+            let ordinary = workspace.package_of_file(&regular).unwrap();
+            let with_tests = workspace.package_of_file(&test).unwrap();
+            assert_ne!(ordinary.id(), with_tests.id());
+            let mut request = CompletionRead::new(None);
+            let mut resolver = snapshot.completion_resolver(workspace, &mut request);
+
+            for _ in 0..2 {
+                assert!(
+                    resolver
+                        .find_symbol(ordinary, "Choice", None)
+                        .unwrap()
+                        .is_none()
+                );
+                let choice = resolver
+                    .find_symbol(with_tests, "Choice", None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(choice.file, test);
+            }
+            assert_eq!(resolver.symbol_memo_hits, 2);
+            cancelled.store(true, Ordering::Relaxed);
+            assert!(resolver.find_symbol(ordinary, "Choice", None).is_err());
+            assert!(resolver.find_symbol(with_tests, "Choice", None).is_err());
+            assert_eq!(resolver.symbol_memo_hits, 2);
+        }
+
+        engine
+            .open(
+                regular.clone(),
+                "package sample\nvar Choice string\n".into(),
+                2,
+            )
+            .unwrap();
+        let mut snapshot = engine.snapshot();
+        let workspace = snapshot.workspace().unwrap();
+        let ordinary = workspace.package_of_file(&regular).unwrap();
+        let mut request = CompletionRead::new(None);
+        let mut resolver = snapshot.completion_resolver(workspace, &mut request);
+        let choice = resolver
+            .find_symbol(ordinary, "Choice", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(choice.file, regular);
+        assert!(matches!(
+            choice.completion_revision,
+            Some(SourceRev::Overlay { .. })
+        ));
+    }
+
+    #[test]
+    fn completion_symbol_memo_does_not_store_pending_or_missing_sources() {
+        let project = TestProject::new();
+        let main = project.write("sample.go", "package sample\nvar Ordinary int\n");
+        let pending = project.write("pending.go", "package sample\nvar OnDisk int\n");
+        let mut engine = Engine::new(project.root.clone());
+        assert!(engine.install_workspace(
+            engine.workspace_load(),
+            project.workspace(&["sample.go", "pending.go"], false),
+        ));
+        let text = format!(
+            "package sample\nvar OverlayOnly int\n/*{}*/\n",
+            "x".repeat(crate::semantic::source::LARGE_OPEN_BYTES),
+        );
+        engine.open(pending.clone(), text, 1).unwrap();
+        assert!(engine.document_parse_pending(&pending));
+        {
+            let mut snapshot = engine.snapshot();
+            let workspace = snapshot.workspace().unwrap();
+            let package = workspace.package_of_file(&main).unwrap();
+            let mut request = CompletionRead::new(None);
+            let mut resolver = snapshot.completion_resolver(workspace, &mut request);
+            for _ in 0..2 {
+                let result = resolver.find_symbol(package, "NotAvailable", None);
+                assert!(
+                    result.is_err_and(|error| error.is::<crate::semantic::SharedLoadPending>())
+                );
+            }
+            assert!(resolver.symbols.as_ref().unwrap().is_empty());
+        }
+
+        engine.close(&pending);
+        std::fs::remove_file(&pending).unwrap();
+        let mut snapshot = engine.snapshot();
+        let workspace = snapshot.workspace().unwrap();
+        let package = workspace.package_of_file(&main).unwrap();
+        let mut request = CompletionRead::new(None);
+        let mut resolver = snapshot.completion_resolver(workspace, &mut request);
+        for _ in 0..2 {
+            assert!(resolver.find_symbol(package, "NotAvailable", None).is_err());
+        }
+        assert!(resolver.symbols.as_ref().unwrap().is_empty());
     }
 
     #[test]

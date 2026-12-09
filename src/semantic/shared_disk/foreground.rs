@@ -116,6 +116,13 @@ pub(crate) struct QueryReadMemo {
     validated: RefCell<HashMap<ValidationKey, ReadState<()>>>,
     retention: Retention,
     pub(in crate::semantic) overlays: RefCell<HashMap<PathBuf, Option<(u64, u64)>>>,
+    semantic_tokens: RefCell<Option<SemanticTokenReads>>,
+}
+
+struct SemanticTokenReads {
+    capture: u64,
+    first_package_capture: Option<u64>,
+    directories: HashMap<PathBuf, (u64, Option<FileObservation>)>,
 }
 
 pub(super) type InlineDeclarations = Arc<OnceLock<InlineDeclaration>>;
@@ -209,6 +216,164 @@ impl<T: Clone> ReadState<T> {
 }
 
 impl QueryReadMemo {
+    pub(in crate::semantic) fn begin_semantic_token_read(&self, capture: u64) {
+        let mut reads = self.semantic_tokens.borrow_mut();
+        let reads = reads.get_or_insert_with(|| SemanticTokenReads {
+            capture,
+            first_package_capture: None,
+            directories: HashMap::new(),
+        });
+        reads.capture = capture;
+    }
+
+    pub(in crate::semantic) fn track_semantic_token_package(&self, directory: &Path) {
+        if let Some(reads) = self.semantic_tokens.borrow_mut().as_mut()
+            && !reads.directories.contains_key(directory)
+        {
+            // Workspace package directories are already path keys.
+            let capture = reads.capture;
+            reads.first_package_capture.get_or_insert(capture);
+            reads.directories.insert(
+                directory.to_owned(),
+                (capture, FileObservation::read(directory).ok()),
+            );
+        }
+    }
+
+    pub(in crate::semantic) fn semantic_token_packages_current(
+        &self,
+        changes: u64,
+        history: &VecDeque<Option<PathBuf>>,
+    ) -> bool {
+        let reads = self.semantic_tokens.borrow();
+        let Some(reads) = reads.as_ref() else {
+            return true;
+        };
+        let Some(first) = reads.first_package_capture else {
+            return true;
+        };
+        let count = changes.saturating_sub(first) as usize;
+        let Some(start) = history.len().checked_sub(count) else {
+            return false;
+        };
+        history.range(start..).enumerate().all(|(offset, path)| {
+            let Some(path) = path.as_deref() else {
+                return false;
+            };
+            let change = first + offset as u64 + 1;
+            path.parent()
+                .and_then(|dir| reads.directories.get(dir))
+                .is_none_or(|(capture, _)| change <= *capture)
+                // Open parser publication keeps the same content revision.
+                || self.overlays.borrow().get(path).is_some_and(Option::is_some)
+        })
+    }
+
+    pub(in crate::semantic) fn validate_semantic_token_disk(
+        &self,
+        cache: &SharedDiskCache,
+        cancel: &CancelToken,
+    ) -> Result<bool> {
+        cancel.check()?;
+        if !self.disk_generation_current(cache) {
+            return Ok(false);
+        }
+        let mut sources = HashMap::new();
+        let mut record = |key: &Path, observation| {
+            if let Some(previous) = sources.get(key) {
+                return *previous == observation;
+            }
+            sources.insert(key.to_owned(), observation);
+            true
+        };
+        let text = self.text.borrow();
+        let verified = self.verified.borrow();
+        let persistent = self.persistent.borrow();
+        let large = self.large_cores.borrow();
+        for (key, overlay) in self.overlays.borrow().iter() {
+            cancel.check()?;
+            if overlay.is_some() {
+                continue;
+            }
+            for state in [text.get(key), verified.get(key)].into_iter().flatten() {
+                let observation = match state {
+                    ReadState::Ready {
+                        value: Some(text), ..
+                    } => Some(text.observation),
+                    ReadState::Failed(error)
+                        if error.downcast_ref::<io::Error>().is_some_and(|error| {
+                            matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            )
+                        }) =>
+                    {
+                        None
+                    }
+                    _ => continue,
+                };
+                if !record(key, observation) {
+                    return Ok(false);
+                }
+            }
+            for state in [persistent.get(key), large.get(key)].into_iter().flatten() {
+                if let ReadState::Ready {
+                    value: Some(source),
+                    ..
+                } = state
+                    && let Some(ticket) = &source.ticket
+                    && !record(key, Some(ticket.observation))
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        for view in self.package_views.borrow().values() {
+            for (key, observation) in view.disk_observations() {
+                cancel.check()?;
+                if !record(key, Some(observation)) {
+                    return Ok(false);
+                }
+            }
+        }
+        for (key, observation) in sources {
+            cancel.check()?;
+            let current = FileObservation::read(&key);
+            let matches = match observation {
+                Some(observation) => current.ok() == Some(observation),
+                None => current.is_err_and(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    )
+                }),
+            };
+            if !matches {
+                // Retire only the stale artifact so a later request can observe
+                // an unreported disk edit without waiting for a watcher event.
+                if let Some(observation) = observation {
+                    cache.invalidate_key_if(&key, false, Removal::Modified, |files| {
+                        files
+                            .cached
+                            .peek(&key)
+                            .is_none_or(|cached| cached.observation == observation)
+                    });
+                }
+                return Ok(false);
+            }
+        }
+        if let Some(reads) = self.semantic_tokens.borrow().as_ref() {
+            for (directory, (_, observation)) in &reads.directories {
+                cancel.check()?;
+                if FileObservation::read(directory).ok() != *observation {
+                    return Ok(false);
+                }
+            }
+        }
+        cancel.check()?;
+        Ok(self.disk_generation_current(cache))
+    }
+
     pub(in crate::semantic) fn disk_generation_current(&self, cache: &SharedDiskCache) -> bool {
         self.generation
             .get()
@@ -389,7 +554,7 @@ impl<T> CacheLock<T> {
     }
 
     pub(super) fn lock(&self) -> LockResult<CacheGuard<'_, T>> {
-        let start = telemetry::now();
+        let start = telemetry::disk_stats_enabled().then(Instant::now);
         self.value
             .lock()
             .map(|guard| self.guard(guard, start))
@@ -402,7 +567,7 @@ impl<T> CacheLock<T> {
             .map(|guard| self.guard(guard, None))
             .map_err(|error| match error {
                 TryLockError::WouldBlock => {
-                    if telemetry::enabled() {
+                    if telemetry::disk_stats_enabled() {
                         telemetry::disk_mutex(None);
                     }
                     TryLockError::WouldBlock

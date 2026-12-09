@@ -11,10 +11,10 @@ use lsp_types::{
     DiagnosticServerCapabilities, DocumentDiagnosticParams, DocumentFormattingParams,
     DocumentSymbolParams, DocumentSymbolResponse, FoldingRangeParams,
     FoldingRangeProviderCapability, HoverProviderCapability, InitializeParams, InlayHintParams,
-    OneOf, Position, ReferenceParams, RenameOptions, RenameParams, SemanticTokens,
-    SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, ServerCapabilities,
-    SignatureHelpOptions, TextDocumentPositionParams, TypeHierarchySubtypesParams,
-    TypeHierarchySupertypesParams, Uri, WorkspaceSymbolParams,
+    OneOf, Position, ReferenceParams, RenameOptions, RenameParams, SemanticTokensFullOptions,
+    SemanticTokensOptions, SemanticTokensParams, ServerCapabilities, SignatureHelpOptions,
+    TextDocumentPositionParams, TypeHierarchySubtypesParams, TypeHierarchySupertypesParams, Uri,
+    WorkspaceSymbolParams,
     request::{
         CallHierarchyIncomingCalls, CallHierarchyOutgoingCalls, CallHierarchyPrepare,
         CodeActionRequest, Completion, DocumentDiagnosticRequest, DocumentHighlightRequest,
@@ -278,12 +278,14 @@ pub(super) fn handle(
     request: Request,
 ) -> Result<()> {
     if request.method != Completion::METHOD
-        && (scheduler.watching_files() || engine.has_pending_open_parses())
+        && (scheduler.watching_files()
+            || engine.has_pending_open_parses()
+            || request.method == SemanticTokensFullRequest::METHOD)
         && client.supports(&request.method)
         && telemetry_method(&request.method).is_some()
         && let Some(scope) = OpenRequestScope::for_request(&request)
     {
-        let reason = if scheduler.watching_files() {
+        let reason = if scheduler.watching_files() || scope.waits_for_prior_tokens(scheduler) {
             Some("watched_files")
         } else if request.method != DocumentDiagnosticRequest::METHOD && scope.waiting(engine) {
             Some("open_document_parse")
@@ -333,6 +335,7 @@ pub(super) enum OpenRequestScope {
     Dependencies(PathBuf),
     References(PathBuf),
     Workspace(Option<PathBuf>),
+    SemanticTokens(PathBuf),
 }
 
 impl OpenRequestScope {
@@ -361,6 +364,7 @@ impl OpenRequestScope {
             | CodeActionRequest::METHOD
             | Formatting::METHOD => Self::Document(path?),
             References::METHOD => Self::References(path?),
+            SemanticTokensFullRequest::METHOD => Self::SemanticTokens(path?),
             _ => Self::Dependencies(path?),
         })
     }
@@ -371,14 +375,20 @@ impl OpenRequestScope {
             Self::Dependencies(path) => engine.pending_document_affects(path),
             Self::References(path) => engine.pending_reference_document_affects(path),
             Self::Workspace(_) => engine.has_pending_open_parses(),
+            Self::SemanticTokens(_) => false,
         }
+    }
+
+    fn waits_for_prior_tokens(&self, scheduler: &Scheduler) -> bool {
+        matches!(self, Self::SemanticTokens(path) if scheduler.semantic_tokens_started_before_watch(path))
     }
 
     pub(super) fn concerns(&self, path: &Path) -> bool {
         let document = match self {
             Self::Document(document)
             | Self::Dependencies(document)
-            | Self::References(document) => Some(document),
+            | Self::References(document)
+            | Self::SemanticTokens(document) => Some(document),
             Self::Workspace(document) => document.as_ref(),
         };
         document.is_some_and(|document| {
@@ -923,58 +933,13 @@ fn semantic_tokens_full(
         Ok(path) => path,
         Err(error) => return context.respond(id, Err(invalid_params(error))),
     };
-    context.scheduler.submit(
+    context.scheduler.submit_semantic_tokens(
         context.engine,
         context.connection,
         id,
-        SemanticTokensQuery {
-            path,
-            memo: QueryReadMemo::default(),
-            missing_workspace: Cell::default(),
-            response: DocumentResponse::new(context.typed_responses, |_| 1),
-        },
+        path,
+        context.typed_responses,
     )
-}
-
-struct SemanticTokensQuery {
-    path: PathBuf,
-    memo: QueryReadMemo,
-    missing_workspace: Cell<Option<crate::workspace::WorkspaceLoad>>,
-    response: DocumentResponse<SemanticTokens>,
-}
-
-impl DeferredQuery for SemanticTokensQuery {
-    fn blocks_test_prewarm(&self) -> bool {
-        true
-    }
-
-    fn document_path(&self) -> Option<&Path> {
-        Some(&self.path)
-    }
-
-    fn read_memo(&self) -> Option<&QueryReadMemo> {
-        Some(&self.memo)
-    }
-
-    fn run(&self, engine: &mut Engine) -> Result<RequestProgress> {
-        let (tokens, pending, typed) = engine.semantic_tokens_foreground(&self.path, &self.memo)?;
-        self.missing_workspace.set(pending);
-        Ok(QueryProgress::Ready(self.response.prepare(tokens, typed)))
-    }
-
-    fn respond(&self, connection: &Connection, id: RequestId, result: RequestResult) -> Result<()> {
-        self.response.send(connection, id, result)
-    }
-
-    fn delivered(&self, engine: &Engine, scheduler: &mut Scheduler) {
-        let pending = self.missing_workspace.get();
-        if let Some(load) = pending {
-            scheduler.request_workspace_from(load, "semantic_tokens");
-        }
-        if let Some(refresh) = &mut scheduler.semantic_refresh {
-            refresh.delivered(engine, &self.path, pending);
-        }
-    }
 }
 
 fn document_highlight(

@@ -292,6 +292,83 @@ fn completion_survives_unrelated_edits_but_rejects_a_previous_negative_lookup() 
 }
 
 #[test]
+fn completion_worker_rejects_direct_disk_rewrites_of_positive_and_negative_dependencies() {
+    for rewrite_positive in [true, false] {
+        let project = TestProject::new();
+        let text = "package sample\nimport \"example.test/dep\"\nvar _ = dep.Ne\n";
+        let origin = project.write("api.go", text);
+        let positive = project.write("dep/api.go", "package dep\nvar Nest int\n");
+        let negative = project.write("dep/negative.go", "package dep\nvar Other int\n");
+        let listing = [
+            json!({
+                "Dir": project.root, "ImportPath": "example.test/sample", "Name": "sample",
+                "GoFiles": ["api.go"], "Imports": ["example.test/dep"]
+            }),
+            json!({
+                "Dir": positive.parent().unwrap(), "ImportPath": "example.test/dep", "Name": "dep",
+                "GoFiles": ["api.go", "negative.go"]
+            }),
+        ]
+        .map(|package| package.to_string())
+        .join("\n");
+        let mut session = Session::start(&project);
+        session.open(&origin, text);
+        let load = session.running().engine.workspace_load();
+        session.deliver(
+            load,
+            Ok(Workspace::from_test_listing(
+                std::slice::from_ref(&project.root),
+                &listing,
+                false,
+            )),
+        );
+        session.running().engine.use_empty_completion_sdk();
+
+        let complete = |session: &mut Session, id| {
+            session.request(id, Completion::METHOD, position(&origin, 2, 14));
+            session.step_completion();
+        };
+        complete(&mut session, 1);
+        let contains = |response: &Response, name| {
+            response
+                .result
+                .as_ref()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == name)
+        };
+        assert!(contains(session.reply(1), "Nest"));
+        assert!(!contains(session.reply(1), "NewlyAdded"));
+        let path = if rewrite_positive { positive } else { negative };
+        let touched = Arc::new(AtomicBool::new(false));
+        let wrote = touched.clone();
+        session
+            .running()
+            .engine
+            .set_completion_hook(Some(Arc::new(move |_, phase, _| {
+                if phase == "validate_disk" {
+                    std::fs::write(&path, "package dep\nvar NewlyAdded string\n").unwrap();
+                    wrote.store(true, Ordering::Relaxed);
+                }
+            })));
+        complete(&mut session, 2);
+        assert!(touched.load(Ordering::Relaxed));
+        assert_eq!(
+            session.reply(2).error.as_ref().unwrap().code,
+            ErrorCode::ContentModified as i32,
+            "rewrite_positive={rewrite_positive}"
+        );
+        session.running().engine.set_completion_hook(None);
+        complete(&mut session, 3);
+        assert!(contains(session.reply(3), "NewlyAdded"));
+        assert_eq!(contains(session.reply(3), "Nest"), !rewrite_positive);
+        session.count(4);
+    }
+}
+
+#[test]
 fn latest_completion_replaces_the_only_pending_request_and_worker_cancels_once() {
     let project = TestProject::new();
     let text = "package sample\nvar Exported int\nvar _ = Ex\n";

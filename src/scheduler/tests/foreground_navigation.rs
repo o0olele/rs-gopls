@@ -171,6 +171,7 @@ fn semantic_tokens_wait_for_a_shared_declaration_read_and_other_requests_still_f
     assert!(session.reply(3).result.is_some());
     release.send(()).unwrap();
     session.finish_searches();
+    session.finish_semantic_tokens();
     assert!(session.reply(1).result.is_some());
     let tokens = &session.reply(2).result.as_ref().unwrap()["data"];
     assert!(
@@ -214,6 +215,7 @@ fn query_during_idle_test_view_install(
     session.deliver(load, Ok(project.workspace(&files, true)));
     release.send(()).unwrap();
     session.finish_searches();
+    session.finish_semantic_tokens();
     let reply = session.reply(1);
     assert!(
         reply.error.is_none(),

@@ -91,6 +91,13 @@ impl LivePackageView {
     pub(super) fn contains(&self, key: &Path) -> bool {
         self.files.iter().any(|file| file.key == key)
     }
+
+    pub(super) fn disk_observations(&self) -> impl Iterator<Item = (&Path, FileObservation)> {
+        self.files.iter().filter_map(|file| {
+            file.disk
+                .map(|(observation, _)| (file.key.as_path(), observation))
+        })
+    }
 }
 
 pub(in crate::semantic) enum PackageViewStart {
