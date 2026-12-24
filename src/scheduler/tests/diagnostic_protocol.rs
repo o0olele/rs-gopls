@@ -8,6 +8,8 @@ use crate::semantic::diagnostics::{DiagnosticFixData, DiagnosticStage};
 const CHANGED: &str = "package sample\nfunc f() { _ = Missing }\nfunc g() { unused := 1 }\n";
 const EQUIVALENT: &str = "package sample\nfunc f() { _ = Missing }\n";
 const CLEAN: &str = "package sample\nfunc f() {}\n";
+const MISSING_COMMA: &str =
+    "package sample\ntype S struct{ val int }\nfunc f() {\n\ta := S{\n\t\tval: 1\n\t}\n}\n";
 
 fn pull_capabilities(refresh: bool, push: bool) -> Value {
     let mut caps = json!({
@@ -574,6 +576,68 @@ fn terminal_reports_within_budget_and_equivalent_promotions_need_no_refresh() {
         assert!(session.running().diagnostic_deadline().is_none());
         session.count(3);
     }
+}
+
+#[test]
+fn same_version_push_keeps_the_missing_comma_when_adding_unused_variable() {
+    let project = TestProject::new();
+    let path = project.write("api.go", MISSING_COMMA);
+    let mut session = loaded(&project, &["api.go"], push_capabilities(true));
+    session.open(&path, MISSING_COMMA);
+    finish_stage1(&mut session);
+    delivery_deadline(&mut session);
+    let preview = publication(&session, &path, Some(1));
+    assert_eq!(codes(&preview), ["syntax.error"]);
+    assert_eq!(
+        preview[0]["message"],
+        "Missing ',' before newline in composite literal"
+    );
+
+    session.finish_diagnostic_job();
+    let full = publication(&session, &path, Some(1));
+    assert_eq!(codes(&full), ["syntax.error", "var.unused"]);
+    assert_eq!(full[1], preview[0]);
+    assert!(session.client.receiver.is_empty());
+}
+
+#[test]
+fn late_stage2_cannot_revert_a_comma_repair_or_its_undo() {
+    let project = TestProject::new();
+    let broken = MISSING_COMMA.replace("a :=", "_ =");
+    let fixed = broken.replace("val: 1", "val: 1,");
+    let path = project.write("api.go", &broken);
+    let mut session = loaded(&project, &["api.go"], push_capabilities(true));
+    session.open(&path, &broken);
+    finish_stage1(&mut session);
+    delivery_deadline(&mut session);
+    let original = publication(&session, &path, Some(1));
+    assert_eq!(codes(&original), ["syntax.error"]);
+    assert_eq!(
+        original[0]["message"],
+        "Missing ',' before newline in composite literal"
+    );
+
+    // Hold each completed job until the next version's preview has been published.
+    for (version, text, expected) in [(2, &fixed, json!([])), (3, &broken, original)] {
+        let stale_key = session.running().engine.diagnostic_key(&path).unwrap();
+        let stale = session.take_diagnostic_completion();
+        assert_eq!(stale.stage(), DiagnosticStage::Stage2);
+        session.edit(&path, version, text);
+        finish_edited_preview(&mut session);
+        assert_eq!(publication(&session, &path, Some(version)), expected);
+        session.complete_diagnostic(stale);
+        assert!(session.client.receiver.is_empty());
+        assert!(
+            session
+                .running()
+                .engine
+                .diagnostic_report_for_key(&stale_key)
+                .is_none()
+        );
+        delivery_deadline(&mut session);
+    }
+    session.finish_diagnostic_job();
+    assert!(session.client.receiver.is_empty());
 }
 
 #[test]

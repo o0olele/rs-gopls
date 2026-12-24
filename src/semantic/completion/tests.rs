@@ -2631,6 +2631,45 @@ fn promoted_selectors_keep_the_shallowest_unambiguous_visible_member() {
 }
 
 #[test]
+fn multiline_literal_diagnostics_preserve_key_and_value_edits() {
+    let (_project, mut engine, path) = engine();
+    let header =
+        "package sample\ntype S struct{ val uint32 }\nvar value uint32\nfunc f(){ _ = S{\n\t";
+    for (i, (input, label, start, expected)) in [
+        ("va¦", "val", 1, "val: "),
+        ("va¦: 1", "val", 1, "val: 1"),
+        ("val: va¦", "value", 6, "val: value"),
+        ("val: ¦", "value", 6, "val: value"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (text, cursor) = open(
+            &mut engine,
+            &path,
+            &format!("{header}{input}\n}} }}\n"),
+            i as i32 + 1,
+        );
+        let report = engine.diagnostics_report(&path).unwrap().0;
+        assert!(
+            report
+                .items
+                .iter()
+                .any(|d| d.code.as_str() == "syntax.error")
+        );
+        let candidates = items(&mut engine, &path, cursor, &Default::default());
+        let completion = item(&candidates, label);
+        let range = edit(completion).range;
+        assert_eq!(range.start, Position::new(4, start));
+        assert_eq!(range.end, cursor);
+        assert_eq!(
+            apply(&text, completion),
+            format!("{header}{expected}\n}} }}\n")
+        );
+    }
+}
+
+#[test]
 fn struct_literals_distinguish_keys_values_and_mixed_states_and_apply_legal_edits() {
     let (_project, mut engine, path) = engine();
     let header = concat!(

@@ -10,6 +10,8 @@ use super::{
 };
 use crate::symbols::package_identifier;
 
+pub(super) mod lists;
+
 pub(in crate::semantic) fn has_reliable_declarations(
     root: Node<'_>,
     cancelled: Option<&AtomicBool>,
@@ -225,7 +227,8 @@ pub(super) fn collect_syntax_diagnostics(
     cancelled: Option<&AtomicBool>,
 ) -> Result<SyntaxDiagnostics> {
     let root = document.root_node();
-    let (structure, recovered_header) = file_structure(root, document, cancelled)?;
+    let (mut structure, recovered_header) = file_structure(root, document, cancelled)?;
+    lists::collect(document, &mut structure, cancelled, |_| {})?;
     if !root.has_error() {
         return Ok(SyntaxDiagnostics {
             structure,
