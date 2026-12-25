@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -37,14 +38,17 @@ impl OpenText {
     }
 
     pub(super) fn edit(&mut self, changes: &[TextDocumentContentChangeEvent]) -> Result<()> {
-        let mut text = self.text.as_ref().clone();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut text = Cow::Borrowed(self.text.as_str());
         let mut lines = self.lines.clone();
         for change in changes {
             let (start, end) = edit_offsets(&text, &lines, change)?;
             lines.edit(start, end, &change.text);
-            text.replace_range(start..end, &change.text);
+            replace_edit(&mut text, start, end, &change.text);
         }
-        self.text = Arc::new(text);
+        self.text = Arc::new(text.into_owned());
         self.lines = lines;
         Ok(())
     }
@@ -74,6 +78,19 @@ impl OpenText {
             cancelled,
         )
     }
+}
+
+// 首次编辑直接构造目标文本，避免复制旧文档后再扩容和搬移尾部。
+fn replace_edit(text: &mut Cow<'_, str>, start: usize, end: usize, inserted: &str) {
+    if let Cow::Owned(buffer) = text {
+        buffer.replace_range(start..end, inserted);
+        return;
+    }
+    let mut next = String::with_capacity(text.len() - (end - start) + inserted.len());
+    next.push_str(&text[..start]);
+    next.push_str(inserted);
+    next.push_str(&text[end..]);
+    *text = Cow::Owned(next);
 }
 
 fn edit_offsets(
@@ -733,7 +750,10 @@ impl Source {
         changes: &[TextDocumentContentChangeEvent],
         mut observe: Option<&mut dyn FnMut(TextEditDelta<'_>) -> bool>,
     ) -> Result<()> {
-        let mut text = self.text.as_ref().clone();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut text = Cow::Borrowed(self.text.as_str());
         let mut tree = self.tree.clone();
         let mut lines = self.lines.clone();
         for change in changes {
@@ -781,7 +801,7 @@ impl Source {
                 new_end_position,
             });
             lines.edit(start, end, inserted);
-            text.replace_range(start..end, inserted);
+            replace_edit(&mut text, start, end, inserted);
         }
 
         // Reuse requires compatible parsing modes and, for a cropped tree,
@@ -789,7 +809,7 @@ impl Source {
         *self = Self::parse_open_text(
             parser,
             self.path.clone(),
-            Arc::new(text),
+            Arc::new(text.into_owned()),
             lines,
             self.large_file_memory,
             Some(EditedTree {
@@ -1439,7 +1459,7 @@ impl LineIndex {
         let content = &text[start..end];
         let content = content.strip_suffix('\r').unwrap_or(content);
         let character = position.character as usize;
-        if content.is_ascii() {
+        if content.as_bytes()[..character.min(content.len())].is_ascii() {
             return Some(start + character.min(content.len()));
         }
         let mut units = 0;
@@ -1465,9 +1485,16 @@ impl LineIndex {
     }
 
     pub(super) fn edit(&mut self, start: usize, end: usize, inserted: &str) {
+        let first = self.starts.partition_point(|offset| *offset <= start);
+        let last = self.starts.partition_point(|offset| *offset <= end);
+        // 不改变行首偏移时，共享已有的行索引。
+        if first == last
+            && (end - start == inserted.len() || last == self.starts.len())
+            && !inserted.contains('\n')
+        {
+            return;
+        }
         let starts = Arc::make_mut(&mut self.starts);
-        let first = starts.partition_point(|offset| *offset <= start);
-        let last = starts.partition_point(|offset| *offset <= end);
         for offset in &mut starts[last..] {
             *offset = *offset - (end - start) + inserted.len();
         }
@@ -1662,6 +1689,100 @@ mod tests {
             ],
         );
         assert!(source.lines.offset(text, Position::new(2, 17)).is_none());
+    }
+
+    #[test]
+    fn batched_edits_keep_utf16_offsets_and_the_original_snapshot() {
+        let original = OpenText::new("abc😀尾\r\nend".into(), LargeFileMemoryOpt::default());
+        let mut edited = original.clone();
+        let range = |start, end| Some(Range::new(Position::new(0, start), Position::new(0, end)));
+        edited
+            .edit(&[
+                change(range(1, 2), "z"),
+                change(range(3, 5), "😀!"),
+                change(range(6, 7), "x\ny"),
+            ])
+            .unwrap();
+        assert_eq!(edited.text.as_str(), "azc😀!x\ny\r\nend");
+        assert_eq!(edited.lines.starts, LineIndex::new(&edited.text).starts);
+        assert_eq!(original.text.as_str(), "abc😀尾\r\nend");
+        assert_eq!(original.lines.starts, LineIndex::new(&original.text).starts);
+        assert!(edited.edit(&[change(range(4, 4), "!")]).is_err());
+    }
+
+    #[test]
+    fn empty_edits_reuse_text_and_tree() {
+        let mut parser = parser();
+        let mut open = OpenText::new("package p\n".into(), LargeFileMemoryOpt::default());
+        let text = open.text.clone();
+        open.edit(&[]).unwrap();
+        assert!(Arc::ptr_eq(&open.text, &text));
+        let mut source = open
+            .parse_with_cancellation(&mut parser, PathBuf::new(), None)
+            .unwrap();
+        let root = source.tree.root_node().id();
+        source
+            .edit(&mut parser, &[], Some(&mut |_| panic!("unexpected edit")))
+            .unwrap();
+        assert!(Arc::ptr_eq(&source.text, &text));
+        assert_eq!(source.tree.root_node().id(), root);
+    }
+
+    #[test]
+    fn replacement_then_ranged_edit_matches_fresh_parse_when_literal_ranges_change() {
+        let mut parser = parser();
+        let config = LargeFileMemoryOpt::with_thresholds(1, 8);
+        let initial = "package p\nvar A = []byte{1,2,3,4,5,6}\n";
+        let replacement = "package p\r\nvar A = []byte{1,2,3,4,5,6}\r\nvar B = []byte{7,8,9,0,1,2}\r\nvar S = \"😀x\"\r\n";
+        let changes = [
+            change(None, replacement),
+            change(
+                Some(Range::new(Position::new(3, 11), Position::new(3, 12))),
+                "尾",
+            ),
+        ];
+        let mut open = OpenText::new(initial.into(), config);
+        let mut source = open
+            .clone()
+            .parse_with_cancellation(&mut parser, PathBuf::new(), None)
+            .unwrap();
+        assert_eq!(source.scalar_holes().len(), 1);
+        open.edit(&changes).unwrap();
+        source.edit(&mut parser, &changes, None).unwrap();
+        let fresh = OpenText::new(replacement.replace("😀x", "😀尾"), config)
+            .parse_with_cancellation(&mut parser, PathBuf::new(), None)
+            .unwrap();
+        assert_eq!(source.scalar_holes().len(), 2);
+        assert_eq!(source.scalar_holes(), fresh.scalar_holes());
+        assert_eq!(source.tree.included_ranges(), fresh.tree.included_ranges());
+        assert_eq!(
+            source.tree.root_node().to_sexp(),
+            fresh.tree.root_node().to_sexp()
+        );
+        for (text, lines) in [(&open.text, &open.lines), (&source.text, &source.lines)] {
+            assert_eq!(text, &fresh.text);
+            assert_eq!(lines.starts, fresh.lines.starts);
+            for (byte, _) in text.char_indices() {
+                let position = fresh.lines.position(&fresh.text, byte);
+                assert_eq!(lines.position(text, byte), position);
+                assert_eq!(
+                    lines.offset(text, position),
+                    fresh.lines.offset(&fresh.text, position)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edits_share_unchanged_line_offsets() {
+        let original = LineIndex::new("abc\ndef");
+        let mut lines = original.clone();
+        lines.edit(0, 1, "x");
+        lines.edit(7, 7, "😀");
+        assert!(Arc::ptr_eq(&lines.starts, &original.starts));
+        lines.edit(0, 1, "\n");
+        assert_eq!(*lines.starts, [0, 1, 4]);
+        assert_eq!(*original.starts, [0, 4]);
     }
 
     #[test]
