@@ -269,6 +269,39 @@ fn folding_compacts_single_statement_clauses_within_the_right_margin() {
 }
 
 #[test]
+fn semantic_tokens_resolve_range_over_func_with_the_workspace() {
+    let source = r#"package sample
+type Item struct{ Name string }
+type T struct{ Wrong int }
+func seq[T any](yield func(T) bool) {}
+func f() {
+    for x := range seq[Item] { _ = x.Name }
+    for y := range seq { _ = y.Wrong }
+}
+"#;
+    let (project, path, mut engine) = open_fixture(source);
+    let name = span(source, "x.Name", "Name");
+    let wrong = span(source, "y.Wrong", "Wrong");
+    let local = decode(source, engine.semantic_tokens_full(&path).unwrap());
+    assert!(!local.iter().any(|(r, _, _)| *r == name || *r == wrong));
+
+    // 仅凭单文件语法不推断泛型。工作区解析可以在模块升级前提供导航和着色。
+    project.write("go.mod", "module example.test/sample\n\ngo 1.22\n");
+    assert!(engine.install_workspace(
+        engine.workspace_load(),
+        project.workspace(&["editor.go"], false)
+    ));
+    let tokens = decode(source, engine.semantic_tokens_full(&path).unwrap());
+    let legend = legend();
+    assert!(
+        tokens
+            .iter()
+            .any(|(r, i, _)| *r == name && legend.token_types[*i as usize].as_str() == "property")
+    );
+    assert!(!tokens.iter().any(|(r, _, _)| *r == wrong));
+}
+
+#[test]
 fn semantic_tokens_resolve_workspace_declarations_and_overlay_changes() {
     use crate::workspace::Workspace;
     use serde_json::json;

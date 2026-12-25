@@ -395,6 +395,7 @@ impl PartialEq for ExactType<'_, '_> {
             || a.pointers != b.pointers
             || a.addressable != b.addressable
             || a.type_expression != b.type_expression
+            || a.locally_defined != b.locally_defined
             || a.type_parameter_name != b.type_parameter_name
         {
             return false;
@@ -463,6 +464,7 @@ impl Hash for ExactType<'_, '_> {
         ty.pointers.hash(state);
         ty.addressable.hash(state);
         ty.type_expression.hash(state);
+        ty.locally_defined.hash(state);
         ty.type_parameter_name.hash(state);
         std::mem::discriminant(&ty.kind).hash(state);
         match &ty.kind {
@@ -771,6 +773,9 @@ mod tests {
         let pointer_t = vec![("T".to_owned(), Some(TypeIdentity { pointers: 1, ..int }))];
         let absent_u = id(&file, &signature, &only_t);
         assert_eq!(id(&file, &signature, &only_t_cloned), absent_u);
+        let mut defined = only_t.clone();
+        defined[0].1.as_mut().unwrap().locally_defined = true;
+        assert_ne!(absent_u, id(&file, &signature, &defined));
         let unbound = id(&file, &signature, &unbound_u);
         assert_ne!(unbound, absent_u);
         assert_ne!(unbound, id(&file, &signature, &reordered));

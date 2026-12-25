@@ -103,6 +103,7 @@ struct MemoType {
     pointers: u8,
     addressable: bool,
     expression: bool,
+    locally_defined: bool,
     type_parameter_name: Option<Arc<str>>,
     kind: MemoKind,
 }
@@ -214,6 +215,7 @@ impl MemoType {
             pointers: ty.pointers,
             addressable: ty.addressable,
             expression: ty.type_expression,
+            locally_defined: ty.locally_defined,
             type_parameter_name: ty.type_parameter_name.clone(),
             kind,
         }
