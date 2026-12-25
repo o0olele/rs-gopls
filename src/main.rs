@@ -57,6 +57,8 @@ use lsp_server::{RequestId, Response};
 #[cfg(test)]
 use lsp_types::request::{DocumentSymbolRequest, WorkspaceSymbolRequest};
 
+const PREWARM_TESTS: &str = "RS_GOPLS_PREWARM_TESTS";
+
 enum State {
     Starting(GoEnvironment, Option<transport::TypedResponses>),
     Running(Box<Running>),
@@ -837,7 +839,13 @@ fn initialize(
         },
         (false, None) => DiagnosticMode::None,
     };
-    if let Some(overrides) = overrides {
+    let mut disable_prewarm = environment
+        .get(PREWARM_TESTS)
+        .is_some_and(|value| value == "0");
+    if let Some(mut overrides) = overrides {
+        if let Some(value) = overrides.remove(PREWARM_TESTS) {
+            disable_prewarm = value == "0";
+        }
         environment = environment.with_overrides(overrides);
     }
     let roots = workspace_roots(params)?;
@@ -872,6 +880,7 @@ fn initialize(
         })
     });
     let mut scheduler = Scheduler::with_diagnostic_mode(diagnostic_mode);
+    scheduler.test_prewarm_disabled = disable_prewarm;
     scheduler.semantic_refresh = semantic_refresh.then(Default::default);
     Ok((
         Running {
@@ -985,6 +994,11 @@ fn handle_notification_with_delay(
                 .and_then(environment_overrides)
                 .and_then(|mut overrides| {
                     let explicit_empty = overrides.is_empty();
+                    if let Some(value) = overrides.remove(PREWARM_TESTS) {
+                        running
+                            .scheduler
+                            .set_test_prewarm_disabled(&running.engine, value == "0");
+                    }
                     overrides.remove(telemetry::FILE_ENV);
                     overrides.remove(telemetry::REDACT_ENV);
                     (explicit_empty || !overrides.is_empty()).then_some(overrides)

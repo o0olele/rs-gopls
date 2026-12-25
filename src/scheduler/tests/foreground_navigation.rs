@@ -192,7 +192,7 @@ fn query_during_idle_test_view_install(
     let origin = project.write("a.go", text);
     let dep = project.write("dep.go", "package sample\nfunc Target() {}\n");
     let files = ["a.go", "dep.go"];
-    let mut session = Session::start(&project);
+    let mut session = Session::with_prewarm(&project, "1");
     session.open(&origin, text);
     let production = session.running().engine.workspace_load();
     session.deliver(production, Ok(project.workspace(&files, false)));

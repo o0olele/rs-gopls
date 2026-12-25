@@ -161,4 +161,6 @@ language-servers = ["rs-gopls"]
 
 **日志。** 在服务端启动环境中将 `RS_GOPLS_LOG_FILE` 指向可写路径。设置 `RS_GOPLS_LOG_VERBOSE=1` 可增加日志详情。
 
+**测试包预热。** 默认在后台预热测试包，仅 `0` 关闭。可在启动时设置 `RS_GOPLS_PREWARM_TESTS=0`，也可在 `initializationOptions.env` 或 `workspace/didChangeConfiguration` 的 `settings.env` 中将同名变量设为字符串 `"0"`，传 `"1"` 重新启用。未传此项时沿用当前设置。关闭后可减少后台工作，首次查找引用或访问测试文件可能需要等待加载。单独切换此项不会重载工作区或中断前台查询。
+
 **大文件内存。** 在服务端启动环境中设置 `RS_GOPLS_LARGE_FILE_MEMORY_OPT=1`。默认关闭，只有 `1` 会启用。该选项可减少处理至少 512 KiB 的 Go 文件时的内存占用，例如省略符合条件且主体至少 256 KiB 的标量数组或切片字面量内部的语法节点，适合生成的字节表等数据。

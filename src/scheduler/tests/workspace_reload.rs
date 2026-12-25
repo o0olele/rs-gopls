@@ -59,7 +59,7 @@ fn workspace_references_join_one_test_view_prewarm_or_use_its_installed_view() {
     let api = project.write("api.go", "package sample\nfunc Find() {}\n");
     let test = project.write("api_test.go", "package sample\nfunc test() { Find() }\n");
     for in_flight in [true, false] {
-        let mut session = Session::start(&project);
+        let mut session = Session::with_prewarm(&project, "1");
         let (load, cancel) = start_prewarm(&mut session, &project);
         if !in_flight {
             session.deliver(load, Ok(test_graph(&project)));
@@ -74,6 +74,7 @@ fn workspace_references_join_one_test_view_prewarm_or_use_its_installed_view() {
                 scheduler.workspace_job.as_ref().unwrap().test_prewarm
                     == Some(TestPrewarm::Promoted)
             );
+            session.configure_prewarm("0");
             assert!(!cancel.is_cancelled());
             session.deliver(load, Ok(test_graph(&project)));
         }
@@ -97,10 +98,121 @@ fn workspace_references_join_one_test_view_prewarm_or_use_its_installed_view() {
 }
 
 #[test]
+fn disabling_test_prewarm_still_loads_test_references_on_demand() {
+    let project = TestProject::new();
+    let api = project.write("api.go", "package sample\nfunc Find() {}\n");
+    let test = project.write("api_test.go", "package sample\nfunc test() { Find() }\n");
+    let mut session = Session::with_prewarm(&project, "0");
+    let production = session.running().engine.workspace_load();
+    assert!(!production.include_tests);
+    session.deliver(production, Ok(project.workspace(&["api.go"], false)));
+    assert!(session.scheduler().prewarm.is_none());
+    assert!(session.scheduler().requested.is_none());
+    session.request(1, References::METHOD, reference(&api, 1, 5));
+    let load = session.begin_load();
+    assert!(load.include_tests);
+    session.deliver(load, Ok(test_graph(&project)));
+    session.finish_searches();
+    let rows = session
+        .reply(1)
+        .result
+        .as_ref()
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|row| row["uri"] == json!(path_uri(&test).unwrap()))
+    );
+}
+
+#[test]
+fn toggling_test_prewarm_preserves_the_production_graph() {
+    let project = TestProject::new();
+    project.write("api.go", "package sample\n");
+    let mut session = Session::with_prewarm(&project, "1");
+    let (load, cancel) = start_prewarm(&mut session, &project);
+    let production = session.running().engine.workspace_load();
+    session.configure_prewarm("0");
+    assert!(cancel.is_cancelled());
+    session.deliver(load, Ok(test_graph(&project)));
+    session.configure_prewarm("0");
+    assert!(session.scheduler().requested.is_none());
+    assert!(session.scheduler().prewarm.is_none());
+    assert_eq!(session.running().engine.workspace_load(), production);
+    session.configure_prewarm("1");
+    let scheduled = session.scheduler().prewarm.unwrap();
+    assert_eq!(scheduled.0, load);
+    session.configure_prewarm("1");
+    assert_eq!(session.scheduler().prewarm, Some(scheduled));
+    session.configure_prewarm("0");
+    assert!(session.scheduler().prewarm.is_none());
+    assert!(session.scheduler().requested.is_none());
+    assert_eq!(session.running().engine.workspace_load(), production);
+}
+
+#[test]
+fn reenabled_prewarm_replaces_a_cancelled_deferred_result() {
+    let project = TestProject::new();
+    let text = "package sample\nvar Exported int\nvar _ = Ex\n";
+    let path = project.write("api.go", text);
+    project.write("api_test.go", "package sample\n");
+    let mut session = Session::with_prewarm(&project, "1");
+    session.open(&path, text);
+    let (load, cancel) = start_prewarm(&mut session, &project);
+    session.running().engine.use_empty_completion_sdk();
+    session.request(1, Completion::METHOD, position(&path, 2, 10));
+    session.deliver(load, Ok(test_graph(&project)));
+    assert!(session.scheduler().deferred_test_view.is_some());
+    session.configure_prewarm("0");
+    session.configure_prewarm("1");
+    assert!(cancel.is_cancelled());
+    let State::Running(running) = &mut session.state else {
+        unreachable!()
+    };
+    let stale = running
+        .scheduler
+        .take_deferred_test_view(&running.engine)
+        .unwrap();
+    running.workspace_loaded(&session.server, stale).unwrap();
+    assert_eq!(running.scheduler.prewarm.unwrap().0, load);
+    assert!(matches!(
+        running.engine.snapshot().active_graph(true),
+        QueryProgress::Pending(_)
+    ));
+    session.step_completion();
+    assert!(session.reply(1).error.is_none());
+}
+
+#[test]
+fn a_test_file_request_does_not_join_a_cancelled_prewarm() {
+    let project = TestProject::new();
+    let api = project.write("api.go", "package sample\nfunc Find() {}\n");
+    let text = "package sample\nfunc test() { Find() }\n";
+    let test = project.write("api_test.go", text);
+    let mut session = Session::with_prewarm(&project, "1");
+    let (old, cancel) = start_prewarm(&mut session, &project);
+    session.configure_prewarm("0");
+    assert!(cancel.is_cancelled());
+    session.open(&test, text);
+    session.request(1, GotoDefinition::METHOD, position(&test, 1, 15));
+    session.deliver(old, Ok(test_graph(&project)));
+    let demand = session.begin_load();
+    assert!(demand.include_tests);
+    session.deliver(demand, Ok(test_graph(&project)));
+    session.finish_searches();
+    assert_eq!(
+        session.reply(1).result.as_ref().unwrap()["uri"],
+        json!(path_uri(&api).unwrap())
+    );
+}
+
+#[test]
 fn workspace_configuration_change_cancels_the_old_test_view_prewarm() {
     let project = TestProject::new();
     project.write("api.go", "package sample\n");
-    let mut session = Session::start(&project);
+    let mut session = Session::with_prewarm(&project, "1");
     let (old, cancel) = start_prewarm(&mut session, &project);
     session.notify(
         DidChangeConfiguration::METHOD,
@@ -509,7 +621,7 @@ fn partial_test_view_prewarm_keeps_both_production_groups() {
         good.parent().unwrap().to_owned(),
         flaky.parent().unwrap().to_owned(),
     ];
-    let mut session = Session::start(&project);
+    let mut session = Session::with_prewarm(&project, "1");
     session.running().engine.update_roots(folders.clone());
     let production = session.running().engine.workspace_load();
     session.deliver(production, Workspace::load_roots(&folders, false));
@@ -546,7 +658,7 @@ fn completed_test_view_prewarm_waits_for_interactive_completion() {
     let text = "package sample\nvar Exported int\nvar _ = Ex\n";
     let path = project.write("api.go", text);
     project.write("api_test.go", "package sample\n");
-    let mut session = Session::start(&project);
+    let mut session = Session::with_prewarm(&project, "1");
     session.open(&path, text);
     let (load, _) = start_prewarm(&mut session, &project);
     session.running().engine.use_empty_completion_sdk();

@@ -275,6 +275,7 @@ pub(super) struct Scheduler {
     pub(super) requested: Option<WorkspaceLoad>,
     requested_from: &'static str,
     load_trace: Option<(Instant, &'static str)>,
+    pub(super) test_prewarm_disabled: bool,
     prewarm: Option<(WorkspaceLoad, Instant)>,
     workspace_job: Option<WorkspaceJob>,
     deferred_test_view: Option<WorkspaceResult>,
@@ -455,9 +456,41 @@ impl Scheduler {
         self.diagnostics.refresh_is_current(engine, mark)
     }
 
+    // 预热策略独立于 Go 构建环境，已被前台请求接管的任务必须继续。
+    pub(super) fn set_test_prewarm_disabled(&mut self, engine: &Engine, disabled: bool) {
+        if self.test_prewarm_disabled == disabled {
+            return;
+        }
+        self.test_prewarm_disabled = disabled;
+        if !disabled {
+            self.schedule_test_prewarm(engine);
+        } else {
+            self.prewarm = None;
+            if let Some(job) = &self.workspace_job
+                && job.test_prewarm == Some(TestPrewarm::Background)
+            {
+                job.cancel.cancel();
+            }
+        }
+    }
+
+    fn schedule_test_prewarm(&mut self, engine: &Engine) {
+        if !self.test_prewarm_disabled && self.requested.is_none() && self.loading.is_none() {
+            self.prewarm = engine
+                .test_view_prewarm()
+                .map(|load| (load, Instant::now() + TEST_VIEW_IDLE_DELAY));
+        }
+    }
+
     pub(super) fn request_workspace_from(&mut self, load: WorkspaceLoad, trigger: &'static str) {
         if let Some(loading) = self.loading {
-            if !self.workspace_file_event && loading.covers(load) {
+            if !self.workspace_file_event
+                && loading.covers(load)
+                && self
+                    .workspace_job
+                    .as_ref()
+                    .is_none_or(|job| !job.cancel.is_cancelled())
+            {
                 if let Some(job) = &mut self.workspace_job
                     && job.test_prewarm == Some(TestPrewarm::Background)
                 {
@@ -673,8 +706,8 @@ impl Scheduler {
         if file_event {
             engine.discard_workspace_cache_validation(update.load);
             if self.requested.is_none() {
-                if background_only && let Some(load) = engine.test_view_prewarm() {
-                    self.prewarm = Some((load, Instant::now() + TEST_VIEW_IDLE_DELAY));
+                if background_only && engine.test_view_prewarm().is_some() {
+                    self.schedule_test_prewarm(engine);
                 } else {
                     self.request_workspace_from(engine.workspace_load(), "workspace_file_event");
                 }
@@ -683,6 +716,9 @@ impl Scheduler {
         }
         if cancelled {
             engine.discard_workspace_cache_validation(update.load);
+            if background_only {
+                self.schedule_test_prewarm(engine);
+            }
             return Ok(false);
         }
         let mut installed = false;
@@ -770,10 +806,8 @@ impl Scheduler {
         if !self.pending.is_empty() {
             self.request_workspace_from(engine.workspace_load(), "pending_requests");
         }
-        if installed && self.requested.is_none() {
-            self.prewarm = engine
-                .test_view_prewarm()
-                .map(|load| (load, Instant::now() + TEST_VIEW_IDLE_DELAY));
+        if installed {
+            self.schedule_test_prewarm(engine);
         }
         Ok(installed)
     }
@@ -1526,6 +1560,21 @@ mod tests {
     impl Session {
         fn start(project: &TestProject) -> Self {
             Self::with_capabilities(project, json!({}))
+        }
+
+        fn with_prewarm(project: &TestProject, value: &str) -> Self {
+            Self::initialize(
+                project,
+                json!({}),
+                json!({ "env": { "RS_GOPLS_PREWARM_TESTS": value } }),
+            )
+        }
+
+        fn configure_prewarm(&mut self, value: &str) {
+            self.notify(
+                DidChangeConfiguration::METHOD,
+                json!({ "settings": { "env": { "RS_GOPLS_PREWARM_TESTS": value } } }),
+            );
         }
 
         fn with_capabilities(project: &TestProject, capabilities: Value) -> Self {
