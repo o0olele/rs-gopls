@@ -39,6 +39,7 @@ LEGACY_CASES = (
     "implementation-active-cancel",
 )
 COMPLETION_CASES = (
+    "completion_incomplete_control_header",
     "completion_unsaved_edits_and_incremental_typing",
     "completion_capability_negotiation",
     "completion_resolve_and_stale_protection",

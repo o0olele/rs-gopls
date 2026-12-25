@@ -3,10 +3,10 @@
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 from check_goland_completion import (
-    COMPLETION, Comparison, CompletionBudget, DocumentText, ExpectedCompletion, Query,
+    COMPLETION, Comparison, CompletionBudget, CompletionCorpus, DocumentText, ExpectedCompletion, Query,
     completion_items, lsp_range,
 )
 from compare_completion import CaseMeasurements, common_summary
@@ -42,6 +42,25 @@ def capture(items):
 def budget(protected):
     return {"protected": protected, "retrigger": {"suffix": "Recovered", "label": "BudgetRecovered",
                                                 "importPath": IMPORT_PATH}}
+
+
+class CompletionReplayTests(unittest.TestCase):
+    def test_package_discovery_uses_the_host_executable_for_both_commands(self):
+        corpus = SimpleNamespace(root=Path("."), data={"sdk": {"openFiles": []}})
+        env = {"GOROOT": "go sdk", "GOOS": "windows", "GOARCH": "amd64"}
+        for host, binary in [("posix", "go"), ("nt", "go.exe")]:
+            with (
+                self.subTest(host=host),
+                patch("check_goland_completion.os", SimpleNamespace(name=host)),
+                patch("subprocess.check_output", side_effect=["cache", "example.test/p"]) as run,
+            ):
+                CompletionCorpus.load_active_packages(corpus, env.copy(), timeout=5)
+                go = str(Path(env["GOROOT"]) / "bin" / binary)
+                options = dict(cwd=corpus.root, env=env, encoding="utf-8", timeout=5)
+                self.assertEqual(run.call_args_list, [
+                    call([go, "env", "GOMODCACHE"], **options),
+                    call([go, "list", "-e", "-deps", "-test", "./..."], **options),
+                ])
 
 
 class CompletionBudgetTests(unittest.TestCase):

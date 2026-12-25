@@ -360,8 +360,9 @@ class CompletionCorpus:
 
     def load_active_packages(self, environment, timeout):
         self.sdk = Path(environment["GOROOT"])
+        go = str(self.sdk / "bin" / ("go.exe" if os.name == "nt" else "go"))
         self.module_cache = Path(subprocess.check_output(
-            [str(self.sdk / "bin" / "go.exe"), "env", "GOMODCACHE"], cwd=self.root,
+            [go, "env", "GOMODCACHE"], cwd=self.root,
             env=environment, encoding="utf-8", timeout=timeout,
         ).strip())
         self.open_files = [
@@ -369,7 +370,7 @@ class CompletionCorpus:
             for path in self.data["sdk"]["openFiles"]
         ]
         listing = subprocess.check_output(
-            [str(self.sdk / "bin" / "go.exe"), "list", "-e", "-deps", "-test", "./..."],
+            [go, "list", "-e", "-deps", "-test", "./..."],
             cwd=self.root, env=environment, encoding="utf-8", timeout=timeout,
         )
         self.active_packages = {line.split(" [", 1)[0] for line in listing.splitlines()}
