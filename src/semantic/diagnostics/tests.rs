@@ -15,6 +15,7 @@ mod drafts;
 mod file_structure_package;
 mod multi_value;
 mod operations;
+mod trailing_comma;
 
 fn analyze_file(engine: &mut Engine, path: &Path) -> DiagnosticReport {
     let mut snapshot = engine.snapshot();
