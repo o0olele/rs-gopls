@@ -391,6 +391,59 @@ fn declaration_windows_are_discarded_after_overlay_or_graph_changes() {
 }
 
 #[test]
+fn cold_receiver_index_does_not_block_cancellation_or_unrelated_definitions() {
+    let project = TestProject::new();
+    let mut text = String::from(concat!(
+        "package sample\n",
+        "type Box struct { Item int }\n",
+        "func (b Box) Read() int { return b.Item }\n",
+    ));
+    let origin = project.write("large.go", &text);
+    let other_text = "package sample\nvar Other int\n";
+    let other = project.write("other.go", other_text);
+    let mut session = Session::start(&project);
+    session.open(&origin, &text);
+    session.open(&other, other_text);
+
+    // 打开大文件时解析线程会预建索引。通过一次编辑构造大文件的冷索引。
+    for index in 0..10_000 {
+        text.push_str(&format!(
+            "var Value{index} int // generated declaration for this test\n"
+        ));
+    }
+    session.edit(&origin, 2, &text);
+    let (started, release, producer) =
+        block_load(&mut session, &origin, CacheEvent::DeclarationBuild);
+    let query = position(&origin, 2, 35);
+    session.request(1, GotoDefinition::METHOD, query.clone());
+    wait_for_load(&mut session, &started);
+    assert_ne!(producer.try_recv().unwrap(), thread::current().id());
+    session.request(2, GotoDefinition::METHOD, position(&other, 1, 5));
+    assert_eq!(
+        session.reply(2).result.as_ref().unwrap()["uri"],
+        path_uri(&other).unwrap().as_str()
+    );
+    session.cancel(1);
+    session.error(
+        1,
+        ErrorCode::RequestCanceled,
+        "the client cancelled the search",
+    );
+
+    release.send(()).unwrap();
+    session.request(3, GotoDefinition::METHOD, query);
+    session.finish_searches();
+    assert_eq!(
+        session.reply(3).result,
+        Some(json!({
+            "uri": path_uri(&origin).unwrap(),
+            "range": {"start": {"line": 1, "character": 18}, "end": {"line": 1, "character": 22}}
+        }))
+    );
+    session.count(4);
+}
+
+#[test]
 fn cold_navigation_requests_produce_in_background_and_preserve_utf16_results() {
     for (method, block_origin, block_event) in [
         (GotoDefinition::METHOD, false, CacheEvent::Read),
