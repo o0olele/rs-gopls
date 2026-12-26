@@ -27,9 +27,48 @@ pub fn collect(
         checkpoint(cancelled)
     };
     let holes = document.indexed().scalar_holes();
+    visit_lists(
+        document.root_node(),
+        document.text(),
+        cancelled,
+        &mut poll,
+        |start| {
+            holes
+                .binary_search_by_key(&start, |hole| hole.range.start)
+                .is_ok()
+        },
+        |range, message| items.push(syntax_error(document, range, message)),
+    )
+}
+
+pub(in crate::semantic) fn valid_list_boundaries(
+    root: Node<'_>,
+    text: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<bool> {
+    let mut valid = true;
+    visit_lists(
+        root,
+        text,
+        cancelled,
+        &mut |_| checkpoint(cancelled),
+        |_| false,
+        |_, _| valid = false,
+    )?;
+    Ok(valid)
+}
+
+fn visit_lists(
+    root: Node<'_>,
+    text: &str,
+    cancelled: Option<&AtomicBool>,
+    poll: &mut impl FnMut(Progress) -> Result<()>,
+    cropped: impl Fn(usize) -> bool,
+    mut report: impl FnMut(std::ops::Range<usize>, &'static str),
+) -> Result<()> {
     // A parser error elsewhere in the same declaration must not hide intact lists.
     walk(
-        document.root_node(),
+        root,
         cancelled,
         WalkMode::Recover {
             dirty: None,
@@ -37,11 +76,7 @@ pub fn collect(
         },
         |node, kind, _, _| {
             match kind {
-                "literal_value"
-                    if holes
-                        .binary_search_by_key(&(node.start_byte() + 1), |hole| hole.range.start)
-                        .is_ok() =>
-                {
+                "literal_value" if cropped(node.start_byte() + 1) => {
                     // The cropped body retains its braces and possibly comments.
                     // Its closing brace is still a real token for the outer list.
                     return Ok(WalkControl::Skip);
@@ -61,7 +96,7 @@ pub fn collect(
                 | "index_expression"
                 | "slice_expression"
                 | "parenthesized_expression" => {
-                    check_boundaries(document, node, items, &mut poll)?;
+                    check_boundaries(text, node, &mut report, poll)?;
                 }
                 "interpreted_string_literal" | "raw_string_literal" => {
                     return Ok(WalkControl::Skip);
@@ -74,9 +109,9 @@ pub fn collect(
 }
 
 fn check_boundaries(
-    document: &DocumentSnapshot<'_>,
+    text: &str,
     node: Node<'_>,
-    items: &mut Vec<DiagnosticItem>,
+    report: &mut impl FnMut(std::ops::Range<usize>, &'static str),
     poll: &mut impl FnMut(Progress) -> Result<()>,
 ) -> Result<()> {
     let kind = node.kind();
@@ -118,7 +153,7 @@ fn check_boundaries(
             )
             && !node.has_error()
         {
-            items.push(syntax_error(document, child.byte_range(), "Unexpected ','"));
+            report(child.byte_range(), "Unexpected ','");
             continue;
         }
         if !left.is_named() || left.start_position().row == child.start_position().row {
@@ -148,11 +183,11 @@ fn check_boundaries(
         };
         // Include trailing comments, even when attached to the element, but
         // exclude the contents of the token itself (e.g. a multiline raw string).
-        let gap = &document.text().as_bytes()[token.end_byte()..child.start_byte()];
+        let gap = &text.as_bytes()[token.end_byte()..child.start_byte()];
         for chunk in gap.chunks(4096) {
             poll(Progress::Gap)?;
             if chunk.contains(&b'\n') {
-                items.push(syntax_error(document, token.byte_range(), message));
+                report(token.byte_range(), message);
                 break;
             }
         }

@@ -5,8 +5,8 @@ use std::hash::{BuildHasher, Hash, RandomState};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select_biased, tick};
@@ -18,11 +18,17 @@ use crate::go_environment::{EnvironmentOverrides, GoEnvironment};
 use crate::semantic::diagnostics::{DiagnosticItem, DiagnosticProvenance, DiagnosticReport};
 
 mod cache;
+mod completion;
 pub(crate) use cache::{
-    CacheKind, FlightPhase, PackageOutcome, PresentationAdmission, PresentationMemo, Rejection,
-    RejectionSize, Removal, StubKind, StubOutcome, WaitOutcome,
+    CacheKind, CompletionDocPath, DeclarationWeights, FlightPhase, LocatorStats, PackageOutcome,
+    PresentationAdmission, PresentationMemo, Rejection, RejectionSize, Removal, StubKind,
+    StubOutcome, WaitOutcome,
 };
-use cache::{CacheSummary, CacheWindows};
+use cache::{CachePhase, CacheSummary, CacheWindows};
+pub(crate) use completion::{
+    DeclarationOrigin, ExportRoute, declaration_load, declaration_lookup, declaration_scope,
+    declaration_wait, export_route, fallback_file, flight_context, trace_export_fallback,
+};
 
 #[cfg(test)]
 mod tests;
@@ -48,8 +54,13 @@ thread_local! {
     static PATH_HASHES: RefCell<PathHashes> = RefCell::default();
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Default, Serialize)]
 pub(crate) struct CompletionStats {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) slice_parse: (usize, usize, f64),
+    #[serde(flatten)]
+    declarations: completion::DeclarationStats,
     #[serde(skip)]
     pub(crate) expected_weight: ExpectedWeightStats,
     metadata_recheck: MetadataRecheck,
@@ -162,7 +173,14 @@ impl CompletionCacheStats {
 }
 
 impl CompletionStats {
-    pub(crate) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        #[cfg(test)]
+        {
+            self.slice_parse.0 += other.slice_parse.0;
+            self.slice_parse.1 += other.slice_parse.1;
+            self.slice_parse.2 += other.slice_parse.2;
+        }
+        self.declarations.merge(&other.declarations);
         self.expected_weight.merge(other.expected_weight);
         self.metadata_recheck.elapsed_ms += other.metadata_recheck.elapsed_ms;
         self.metadata_recheck.path_stats += other.metadata_recheck.path_stats;
@@ -346,8 +364,8 @@ pub(crate) fn completion_package_index_fallback(reason: PackageIndexFallback) {
     });
 }
 
-pub(crate) fn completion_package_index_fallback_file() {
-    completion_stats(|stats| stats.package_index_fallback_files += 1);
+pub(crate) fn verified_export_names() {
+    completion_stats(|stats| stats.declarations.export_name_hits += 1);
 }
 
 #[derive(Clone, Copy)]
@@ -356,10 +374,19 @@ pub(crate) enum DiskArtifact {
     Declarations,
     FullAst,
     Presentation,
+    CompletionDoc,
+    CompletionLocator,
 }
 
 impl DiskArtifact {
-    const LABELS: &'static [&'static str] = &["text", "declarations", "full_ast", "presentation"];
+    const LABELS: &'static [&'static str] = &[
+        "text",
+        "declarations",
+        "full_ast",
+        "presentation",
+        "completion_doc",
+        "completion_locator",
+    ];
 
     pub(crate) const fn name(self) -> &'static str {
         Self::LABELS[self as usize]
@@ -385,7 +412,8 @@ impl DiskLookup {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct SharedDiskStats {
-    lookups: [[u64; 3]; 4],
+    completion_docs: [u64; CompletionDocPath::LABELS.len()],
+    lookups: [[u64; 3]; DiskArtifact::LABELS.len()],
     presentation_memo: [u64; PresentationMemo::LABELS.len()],
     mutex_acquired: u64,
     mutex_wait: Duration,
@@ -394,6 +422,9 @@ pub(crate) struct SharedDiskStats {
 
 impl SharedDiskStats {
     pub(crate) fn merge(&mut self, other: Self) {
+        for (count, increment) in self.completion_docs.iter_mut().zip(other.completion_docs) {
+            *count += increment;
+        }
         for (counts, other) in self.lookups.iter_mut().zip(other.lookups) {
             for (count, increment) in counts.iter_mut().zip(other) {
                 *count += increment;
@@ -427,6 +458,8 @@ impl SharedDiskStats {
                 DiskArtifact::Declarations,
                 DiskArtifact::FullAst,
                 DiskArtifact::Presentation,
+                DiskArtifact::CompletionDoc,
+                DiskArtifact::CompletionLocator,
             ] {
                 let count = self.lookups[artifact as usize][kind as usize];
                 if count > 0 {
@@ -445,6 +478,18 @@ impl SharedDiskStats {
             let count = self.presentation_memo[outcome as usize];
             if count != 0 {
                 summary["presentation_memo"][outcome.name()] = json!(count);
+            }
+        }
+        for path in [
+            CompletionDocPath::TargetSyntax,
+            CompletionDocPath::DiskPresentation,
+            CompletionDocPath::TargetHit,
+            CompletionDocPath::TargetBuild,
+            CompletionDocPath::RecoverySkipped,
+        ] {
+            let count = self.completion_docs[path as usize];
+            if count != 0 {
+                summary["completion_docs"][path.name()] = json!(count);
             }
         }
         fields["shared_disk"] = summary;
@@ -495,6 +540,12 @@ pub(crate) fn capture_shared_disk_stats<T>(run: impl FnOnce() -> T) -> (T, Share
     let _restore = Restore(SHARED_DISK_STATS.replace(Some(SharedDiskStats::default())));
     let result = run();
     (result, take_shared_disk_stats())
+}
+
+pub(crate) fn completion_doc(path: CompletionDocPath) {
+    if disk_stats_enabled() {
+        update_shared_disk_stats(|stats| stats.completion_docs[path as usize] += 1);
+    }
 }
 
 pub(crate) fn presentation_memo(outcome: PresentationMemo) {
@@ -553,6 +604,7 @@ pub(super) fn request_id(id: &RequestId) -> Value {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Context {
+    declaration_origin: Option<DeclarationOrigin>,
     request: Option<RedactedRequestId>,
     job_seq: Option<u64>,
     diagnostic: Option<DiagnosticProvenance>,
@@ -583,6 +635,11 @@ impl Context {
     }
 
     fn add_fields(self, fields: &mut serde_json::Map<String, Value>) {
+        if let Some(origin) = self.declaration_origin {
+            fields
+                .entry("declaration_origin")
+                .or_insert_with(|| json!(origin));
+        }
         if let Some(request) = self.request {
             fields.entry("req_id").or_insert_with(|| request.field());
         }
@@ -660,8 +717,9 @@ struct Entry {
 
 struct Logger {
     events: Sender<Entry>,
+    snapshots: Sender<Sender<()>>,
     stop: Sender<()>,
-    writer: Mutex<Option<JoinHandle<()>>>,
+    finished: Receiver<()>,
     dropped: Arc<AtomicU64>,
     summary: Option<Arc<CacheSummary>>,
     origin: Instant,
@@ -736,10 +794,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         if let Some(logger) = LOGGER.get() {
             ENABLED.store(false, Relaxed);
-            let _ = logger.stop.try_send(());
-            if let Some(writer) = logger.writer.lock().unwrap().take() {
-                let _ = writer.join();
-            }
+            logger.stop_writer(Duration::from_millis(250));
         }
     }
 }
@@ -895,6 +950,10 @@ pub(crate) fn object_key(key: &Path) -> u64 {
     HASH_KEY.hash_one(("path", key))
 }
 
+pub(crate) fn revision_hash(revision: &impl Hash) -> String {
+    digest(("revision", revision))
+}
+
 pub(crate) fn text_key(value: &str) -> u64 {
     HASH_KEY.hash_one(("text", value))
 }
@@ -964,7 +1023,29 @@ impl Drop for LoopOp {
     }
 }
 
+pub(super) fn shutdown_snapshot() {
+    if let Some(logger) = LOGGER.get().filter(|_| enabled()) {
+        logger.snapshot(Duration::from_millis(250));
+    }
+}
+
 impl Logger {
+    // The writer signals after its final flush. Never join a thread blocked
+    // in filesystem I/O on the protocol exit path.
+    fn stop_writer(&self, timeout: Duration) {
+        let _ = self.stop.try_send(());
+        let _ = self.finished.recv_timeout(timeout);
+    }
+
+    // Use a separate control channel: a full event queue must not drop the barrier.
+    fn snapshot(&self, timeout: Duration) -> bool {
+        if self.summary.is_none() {
+            return false;
+        }
+        let (ack, flushed) = bounded(1);
+        self.snapshots.try_send(ack).is_ok() && flushed.recv_timeout(timeout).is_ok()
+    }
+
     fn spawn(
         file: PathBuf,
         origin: Instant,
@@ -973,17 +1054,20 @@ impl Logger {
         verbose: bool,
     ) -> io::Result<Self> {
         let (events, receiver) = bounded(capacity);
+        let (snapshots, barriers) = bounded(1);
         let (stop, stopped) = bounded(1);
         let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = dropped.clone();
         let summary = (!verbose).then(|| Arc::new(CacheSummary::default()));
         let writer_summary = summary.clone();
-        let writer = thread::Builder::new()
+        let (done, finished) = bounded(1);
+        thread::Builder::new()
             .name("go-diagnostic-log".into())
             .spawn(move || {
                 if let Err(error) = write_log(
                     &file,
                     receiver,
+                    barriers,
                     stopped,
                     &writer_dropped,
                     origin,
@@ -992,11 +1076,13 @@ impl Logger {
                 ) {
                     report_writer_error(&error);
                 }
+                let _ = done.try_send(());
             })?;
         Ok(Self {
             events,
+            snapshots,
             stop,
-            writer: Mutex::new(Some(writer)),
+            finished,
             dropped,
             summary,
             origin,
@@ -1023,6 +1109,7 @@ fn report_writer_error(error: &io::Error) {
 fn write_log(
     file: &Path,
     events: Receiver<Entry>,
+    snapshots: Receiver<Sender<()>>,
     stopped: Receiver<()>,
     dropped: &AtomicU64,
     origin: Instant,
@@ -1049,8 +1136,24 @@ fn write_log(
     loop {
         let entry = select_biased! {
             recv(stopped) -> _ => break,
+            recv(snapshots) -> ack => {
+                let Ok(ack) = ack else { break };
+                // Bound the drain even when other workers are still sending.
+                for entry in events.try_iter().take(events.len()) {
+                    write_entry(&mut output, entry, &mut last_ts)?;
+                }
+                if let Some(summary) = summary {
+                    let entry = cache_windows.entry(summary, origin.elapsed(), CachePhase::ShutdownRequest);
+                    write_entry(&mut output, entry, &mut last_ts)?;
+                }
+                write_drops(&mut output, dropped, origin, &mut last_ts, &mut reported_drops)?;
+                output.flush()?;
+                let _ = ack.try_send(());
+                last_flush = Instant::now();
+                continue;
+            },
             recv(windows) -> _ => {
-                let entry = cache_windows.entry(summary.unwrap(), origin.elapsed(), false);
+                let entry = cache_windows.entry(summary.unwrap(), origin.elapsed(), CachePhase::Window);
                 write_entry(&mut output, entry, &mut last_ts)?;
                 write_drops(&mut output, dropped, origin, &mut last_ts, &mut reported_drops)?;
                 output.flush()?;
@@ -1086,7 +1189,7 @@ fn write_log(
         &mut reported_drops,
     )?;
     if let Some(summary) = summary {
-        let entry = cache_windows.entry(summary, origin.elapsed(), true);
+        let entry = cache_windows.entry(summary, origin.elapsed(), CachePhase::Shutdown);
         write_entry(&mut output, entry, &mut last_ts)?;
     }
     output.flush()

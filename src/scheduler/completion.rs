@@ -140,7 +140,7 @@ impl Job {
                 });
             }
             if let Some(trace) = &telemetry.trace {
-                trace.merge_completion_stats(local_candidates);
+                trace.merge_completion_stats(&local_candidates);
             }
             drop(telemetry.trace);
             let timing = Timing {
