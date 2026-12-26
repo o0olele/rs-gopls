@@ -28,7 +28,10 @@ use super::cursor::{
     identifier_start, is_function, is_keyword, selector_argument,
 };
 use super::expected::{Expected, argument_or_result, is_interface, literal_type};
-use super::imports::{FileImport, Selection, SymbolSearch, assumed_package_name, package_weight};
+use super::exports::CompletionExport;
+use super::imports::{
+    CandidateData, FileImport, Selection, SymbolSearch, assumed_package_name, package_weight,
+};
 use super::ranking::{
     Candidate, FIELD, Insert, KEYWORD, Match, SYMBOL, match_name, match_start, package_priority,
 };
@@ -1077,7 +1080,79 @@ pub(super) fn resolved_candidate<'w>(
     literal: bool,
     caps: &CompletionClientCapabilities,
 ) -> Result<Candidate> {
+    resolved_export_candidate(
+        resolver, from, document, name, resolved, matched, expected, literal, caps, None,
+    )
+}
+
+pub(super) fn export_kind(export: &CompletionExport) -> &'static str {
+    match export.symbol.kind {
+        SymbolKind::Type => "type",
+        SymbolKind::Function(_) => "function",
+        SymbolKind::InferredValue { .. } => "inferred_value",
+        _ => "value",
+    }
+}
+
+pub(super) fn export_fallback(
+    export: &CompletionExport,
+    expected: Option<&Expected>,
+    package: &Package,
+) -> Option<(crate::telemetry::ExportRoute, &'static str)> {
+    use crate::telemetry::ExportRoute as Route;
+    if package.load_error {
+        return Some((Route::ComplexType, "package_error"));
+    }
+    if matches!(export.symbol.kind, SymbolKind::Type)
+        && !export.details.as_ref().is_some_and(|d| {
+            d.structure || d.interface || d.alias.is_some() || d.underlying.is_some()
+        })
+    {
+        return Some((Route::ComplexType, "insufficient_type_head"));
+    }
+    let expected = expected?;
+    if matches!(export.symbol.kind, SymbolKind::Value(None)) {
+        // No type identity is scored on the full path, even for interfaces.
+        return None;
+    }
+    if expected.needs_methods() {
+        return Some((Route::MethodSet, "required_methods"));
+    }
+    match &export.symbol.kind {
+        SymbolKind::InferredValue { .. }
+            if export.default.is_none_or(|name| name == "bool") && export.initializer.is_none() =>
+        {
+            Some((Route::Inference, "untyped_value_init"))
+        }
+        SymbolKind::Function(_) if expected.callable() => {
+            Some((Route::ComplexType, "callable_signature"))
+        }
+        SymbolKind::Function(signature) if matches!(signature.results.as_ref(), [None]) => {
+            Some((Route::ComplexType, "single_result_underlying"))
+        }
+        // Materialize the full TypeRef, including pointer depth and arguments.
+        // Name resolution is confined to the file while building the candidate.
+        _ => None,
+    }
+}
+
+pub(super) fn resolved_export_candidate<'w>(
+    resolver: &mut Resolver<'w, '_>,
+    from: &'w Package,
+    document: &DocumentSnapshot<'_>,
+    name: &str,
+    resolved: &ResolvedSymbol<'w>,
+    matched: Match,
+    expected: Option<&Expected>,
+    literal: bool,
+    caps: &CompletionClientCapabilities,
+    imported: Option<(&Path, &CandidateData<'_>)>,
+) -> Result<Candidate> {
     resolver.check_cancelled()?;
+    let _origin = crate::telemetry::declaration_scope(
+        crate::telemetry::DeclarationOrigin::CandidateSemantics,
+        false,
+    );
     let source = document.indexed();
     let symbol = &resolved.symbol;
     let member = resolved.receiver.is_some();
@@ -1089,7 +1164,19 @@ pub(super) fn resolved_candidate<'w>(
         if kind == Kind::FIELD { FIELD } else { SYMBOL },
     );
     candidate.weight.same_package = from.import_path() == resolved.package.import_path();
-    let same_file = path_key(&source.path) == path_key(&resolved.file);
+    let local_key;
+    let (key, export, known) = match imported {
+        Some((key, CandidateData::Sliced(export))) => (key, Some(export), None),
+        Some((key, CandidateData::Full(_, index, _))) => (key, None, Some(*index)),
+        None => {
+            local_key = path_key(&resolved.file);
+            (local_key.as_path(), None, None)
+        }
+    };
+    // An open caller cannot be its own closed disk dependency.
+    let same_file = !(document.version().is_some()
+        && matches!(resolved.completion_revision, Some(SourceRev::Disk(_))))
+        && path_key(&source.path) == key;
     candidate.target = Some(Target {
         file: resolved.file.clone(),
         range: symbol.range,
@@ -1098,8 +1185,14 @@ pub(super) fn resolved_candidate<'w>(
             .clone()
             .or_else(|| same_file.then(|| SourceRev::document(document)).flatten()),
     });
-    let indexed = if same_file {
+    let indexed = if export.is_some() {
+        None
+    } else if same_file {
         Some(source.declarations())
+    } else if let Some(index) = known
+        && resolver.indexes.has_completion_index(key, index)
+    {
+        Some(index)
     } else {
         match resolver.indexes.file_index(&resolved.file) {
             Ok(index) => Some(index),
@@ -1109,9 +1202,11 @@ pub(super) fn resolved_candidate<'w>(
             Err(_) => None,
         }
     };
-    let description = indexed.and_then(|index| {
-        index.completion_description(symbol.range, name, kind, caps.deprecated_support)
-    });
+    let description = indexed
+        .and_then(|index| {
+            index.completion_description(symbol.range, name, kind, caps.deprecated_support)
+        })
+        .or_else(|| export.map(|export| export.describe(kind, caps.deprecated_support)));
     let type_head = if matches!(symbol.kind, SymbolKind::Type) && !resolved.package.load_error {
         indexed
             .filter(|index| {
@@ -1121,14 +1216,15 @@ pub(super) fn resolved_candidate<'w>(
                     .is_some_and(|head| head.range == symbol.range)
             })
             .and_then(|index| index.symbols.type_details(name))
+            .or_else(|| export.and_then(|export| export.details.as_ref()))
             .map(TypeHead::from_details)
     } else {
         None
     };
-    if !same_file {
+    if !same_file && export.is_none() {
         resolver
             .indexes
-            .validate_completion_declaration(&resolved.file)?;
+            .validate_completion_declaration(&resolved.file, key)?;
     }
     let description = if description.is_some() {
         description
@@ -1193,7 +1289,8 @@ pub(super) fn resolved_candidate<'w>(
             .indexes
             .trace()
             .map(|trace| trace.phase("inferred_weight"));
-        candidate.weight.priority += expected.inferred_weight(resolver, source, resolved, name)?;
+        candidate.weight.priority +=
+            expected.inferred_weight(resolver, source, resolved, name, export)?;
         return Ok(candidate);
     }
     let ty = if want_type {
@@ -1201,7 +1298,19 @@ pub(super) fn resolved_candidate<'w>(
             .indexes
             .trace()
             .map(|trace| trace.phase("symbol_type"));
-        resolver.symbol_type(source, resolved, name, 0)?
+        let ty = resolver.symbol_type_with_imports(
+            source,
+            resolved,
+            name,
+            0,
+            export.map(|e| e.imports.as_ref()),
+        )?;
+        // The full resolver also returns no type for Value(None), including
+        // untyped constants. Its zero weight needs no initializer lookup.
+        if export.is_some() && ty.is_none() && !matches!(symbol.kind, SymbolKind::Value(None)) {
+            return Err(super::exports::Unproven("value_type_uninstantiated").into());
+        }
+        ty
     } else {
         None
     };
@@ -1262,8 +1371,8 @@ pub(super) fn resolved_candidate<'w>(
             {
                 if weight == 5 {
                     candidate.insert = Insert::Name;
-                } else if signature.results.len() == 1
-                    && let Some(result) = {
+                } else if signature.results.len() == 1 {
+                    let result = {
                         let _result = expected_weight_phase(ExpectedWeightPhase::SingleResult);
                         argument_or_result(
                             resolver,
@@ -1271,10 +1380,14 @@ pub(super) fn resolved_candidate<'w>(
                             file,
                             substitutions,
                             signature.results[0].as_ref(),
+                            export.map(|e| e.imports.as_ref()),
                         )?
+                    };
+                    if let Some(result) = result {
+                        candidate.weight.priority += expected.weight(resolver, &result)?;
+                    } else if export.is_some() {
+                        return Err(super::exports::Unproven("single_result_underlying").into());
                     }
-                {
-                    candidate.weight.priority += expected.weight(resolver, &result)?;
                 }
             }
             candidate.weight.priority += weight;

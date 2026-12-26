@@ -31,6 +31,7 @@ use crate::workspace::{Package, Workspace};
 pub(crate) use worker::{DiagnosticInput, DiagnosticsPreparation, PreviewUnavailable};
 
 pub(super) use declarations::DiagnosticPackageNames;
+pub(super) use syntax::lists::valid_list_boundaries;
 pub(super) use syntax::{has_reliable_declarations, has_reliable_package_scope};
 
 pub(crate) use cache::{DiagnosticKeys, DiagnosticsCache};

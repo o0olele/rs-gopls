@@ -156,7 +156,7 @@ impl Trace {
             .unwrap_or_default()
     }
 
-    pub(crate) fn merge_completion_stats(&self, stats: telemetry::CompletionStats) {
+    pub(crate) fn merge_completion_stats(&self, stats: &telemetry::CompletionStats) {
         self.update(|profile| profile.stats.local_candidates.merge(stats));
     }
 
@@ -313,7 +313,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!telemetry::completion_stats_active());
-        trace.merge_completion_stats(stats);
+        trace.merge_completion_stats(&stats);
         trace.update(|profile| {
             let row = profile.stats.fields();
             assert!(row["phases_ms"]["selector_receiver"].is_number());
@@ -350,7 +350,7 @@ mod tests {
                 telemetry::expected_weight_stats(|stats| stats.expensive_misses = 64);
             });
             assert_eq!(stats.expected_weight.budget_triggers, 0);
-            trace.merge_completion_stats(stats);
+            trace.merge_completion_stats(&stats);
         }
         trace.update(|profile| {
             let row = profile.stats.fields();

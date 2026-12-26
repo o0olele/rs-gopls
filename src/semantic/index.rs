@@ -1304,6 +1304,9 @@ struct CompletionProjection {
 
 pub(super) struct CompletionRead {
     pub(super) trace: Option<Trace>,
+    // Scoped to this graph and overlay snapshot. Keep only source-free
+    // products, including those rejected by the shared LRU.
+    pub(super) export_locators: super::completion::exports::RequestLocators,
     dependencies: RefCell<CompletionDependencies>,
     disk_reads: CompletionDiskReads,
     pub(super) prefetched: HashMap<PathBuf, NavigationText>,
@@ -1408,6 +1411,7 @@ impl CompletionRead {
         Self {
             trace,
             dependencies: RefCell::default(),
+            export_locators: Default::default(),
             disk_reads: CompletionDiskReads::default(),
             prefetched: HashMap::new(),
             sources: VecDeque::new(),
@@ -2306,18 +2310,33 @@ impl<'a> IndexReader<'a> {
             .map(|ticket| SourceRev::Disk(ticket.source_revision()))
     }
 
-    pub(super) fn validate_completion_declaration(&mut self, path: &Path) -> Result<()> {
-        let key = path_key(path);
+    // A file can be evicted while scoring a previous candidate. In that
+    // case (or on a scanned handoff), repeat the normal acquisition checks.
+    pub(super) fn has_completion_index(&mut self, key: &Path, index: &FileIndex) -> bool {
+        self.completion
+            .as_ref()
+            .is_some_and(|r| !r.has_scanned_source(key))
+            && self
+                .request_declarations
+                .get(key)
+                .is_some_and(|p| std::ptr::eq(p.declarations.index.as_ref(), index))
+    }
+
+    pub(super) fn validate_completion_declaration(
+        &mut self,
+        path: &Path,
+        key: &Path,
+    ) -> Result<()> {
         let Some(request) = &mut self.completion else {
             return Ok(());
         };
-        let Some(prepared) = self.request_declarations.peek(&key) else {
+        let Some(prepared) = self.request_declarations.peek(key) else {
             return Ok(());
         };
         let Some(ticket) = prepared.ticket.as_ref() else {
             return Ok(());
         };
-        request.disk_reads.observe_ticket(&key, ticket)?;
+        request.disk_reads.observe_ticket(key, ticket)?;
         let changed = || io::Error::new(io::ErrorKind::Interrupted, "Go source changed");
         let disk = self.shared_disk;
         if !disk.ticket_path_is_current(ticket) {
@@ -2328,26 +2347,21 @@ impl<'a> IndexReader<'a> {
             // Recheck it after encoding together with the negative inputs.
             return Ok(());
         }
-        if request.disk_reads.files[&key].scan_verified {
+        if request.disk_reads.files[key].scan_verified {
             return Ok(());
         }
         let valid = if let Some(mut text) = prepared.text.clone() {
             disk.recover_presentation_proof(path, &mut text, self.cancelled)?;
-            request.validates_completion_text(disk, path, &key, &text)
+            request.validates_completion_text(disk, path, key, &text)
         } else if ticket.source_sha256().is_some() {
-            disk.validates_completion_scan(path, &key, ticket, &mut request.scan_validation)
+            disk.validates_completion_scan(path, key, ticket, &mut request.scan_validation)
         } else {
             disk.validates_ticket(path, ticket, None)
         };
         if !valid {
             return Err(changed().into());
         }
-        request
-            .disk_reads
-            .files
-            .get_mut(&key)
-            .unwrap()
-            .scan_verified = true;
+        request.disk_reads.files.get_mut(key).unwrap().scan_verified = true;
         Ok(())
     }
 
@@ -3652,6 +3666,10 @@ impl<'a> IndexReader<'a> {
         ordinal: usize,
         file: &Path,
     ) -> Result<&FileIndex> {
+        let _origin = telemetry::declaration_scope(
+            telemetry::DeclarationOrigin::TypeOrSymbol,
+            matches!(files, PackageLookupFiles::All(_)),
+        );
         let key = path_key(file);
         if let (PackageLookupFiles::All(paths), Some(memo)) = (files, self.foreground)
             && self.completion.is_none()
@@ -3750,6 +3768,64 @@ impl<'a> IndexReader<'a> {
                     .get(key)
                     .map(|index| ContentIdentity::Disk(index.fingerprint))
             })
+    }
+
+    /// Read the same captured bytes and register the same delivery guards as
+    /// a declaration load, without publishing a partial declaration product.
+    pub(super) fn completion_slice_text(
+        &mut self,
+        path: &Path,
+        key: &Path,
+        project: bool,
+    ) -> Result<Result<NavigationText, telemetry::ExportRoute>> {
+        use telemetry::ExportRoute as Route;
+        if self.has_overlay(key) || self.overlay_or_owned(key).is_some() {
+            return Ok(Err(Route::Overlay));
+        }
+        let Some(request) = &self.completion else {
+            return Ok(Err(Route::UnverifiedText));
+        };
+        let size = request
+            .scanned_source(key)
+            .map(|text| text.text.len() as u64)
+            .or_else(|| {
+                self.disk_names
+                    .get(key)
+                    .map(|file| file.stamp().revision_parts().1)
+            });
+        if size.is_some_and(|len| !self.shared_disk.use_export_slices(len)) {
+            return Ok(Err(Route::SmallFile));
+        }
+        if self.request_declarations.peek(key).is_some()
+            || self.restore_completion_declarations(path, key)?
+        {
+            return Ok(Err(Route::CachedIndex));
+        }
+        if let Some(prepared) = self.cached_declaration_source(path, key)? {
+            self.remember_declarations(key.to_owned(), prepared)?;
+            return Ok(Err(Route::CachedIndex));
+        }
+        let text = self.completion_text(path, key, false, project)?;
+        if !self.shared_disk.use_export_slices(text.text.len() as u64) {
+            return Ok(Err(Route::SmallFile));
+        }
+        let Some(ticket) = &text.read_ticket else {
+            return Ok(Err(Route::UnverifiedText));
+        };
+        if !self.shared_disk.ticket_path_is_current(ticket)
+            || !self.completion.as_mut().unwrap().validates_completion_text(
+                self.shared_disk,
+                path,
+                key,
+                &text,
+            )
+        {
+            return Err(StaleCompletion.into());
+        }
+        if self.shared_disk.cached_declarations(&text).is_some() {
+            return Ok(Err(Route::CachedIndex));
+        }
+        Ok(Ok(text))
     }
 
     fn completion_text(
@@ -4008,6 +4084,10 @@ impl<'a> IndexReader<'a> {
         let mut scan = self.begin_completion_package_scan(package, &files);
         for (ordinal, file) in files.iter(lookup).enumerate() {
             let index = if self.completion.is_some() && !package.load_error {
+                let _origin = telemetry::declaration_scope(
+                    telemetry::DeclarationOrigin::TypeOrSymbol,
+                    matches!(files, PackageLookupFiles::All(_)),
+                );
                 self.filtered_index(file, project, |names| names.may_declare_type(name))?
             } else {
                 self.lookup_readable_file_index(&files, ordinal, file)?
@@ -4574,6 +4654,7 @@ impl IndexReader<'_> {
         text: Option<NavigationText>,
     ) -> Result<PreparedDeclarations> {
         let phase = self.trace().map(|trace| trace.phase("file_index"));
+        let started = telemetry::completion_stats_active().then(Instant::now);
         let result = match text {
             Some(text) if text.is_captured() => self.shared_disk.declarations_snapshot(
                 self.parser,
@@ -4591,6 +4672,9 @@ impl IndexReader<'_> {
             ),
         };
         drop(phase);
+        if let Some(started) = started {
+            telemetry::declaration_load(started);
+        }
         result
     }
 

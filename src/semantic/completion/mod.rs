@@ -3,6 +3,7 @@ mod cursor;
 mod dependencies;
 pub(in crate::semantic) mod disk_observation;
 mod expected;
+pub(super) mod exports;
 mod imports;
 pub(super) mod prefilter;
 mod profile;
@@ -44,7 +45,7 @@ use imports::{Search, SearchKind, SearchProgress};
 pub(crate) use profile::CompletionHook;
 pub(crate) use profile::Trace;
 use render::{
-    CompletionEdits, ItemData, SourceRev, Target, build_import_edits, declaration_markup, markup,
+    CompletionEdits, ItemData, SourceRev, Target, build_import_edits, documentation_markup, markup,
     nonoverlapping, package_name, response,
 };
 pub(crate) use worker::{CompletionInput, CompletionOutcome, CompletionStamp, CompletionWorker};
@@ -176,15 +177,9 @@ impl Engine {
         caps: &CompletionClientCapabilities,
         memo: &QueryReadMemo,
     ) -> Result<ResolveCompletionResult> {
-        let rev_check = rpc_telemetry::phase("rev_check");
         let generation = self.state.completion_graph_generation;
-        let target_opening = request.data.target.as_ref().is_some_and(|target| {
-            self.track_query_overlay(memo, &target.file);
-            self.document_parse_pending(&target.file)
-        });
-        drop(rev_check);
         self.snapshot()
-            .resolve_completion_item(request, caps, generation, memo, target_opening)
+            .resolve_completion_item(request, caps, generation, memo)
     }
 }
 
@@ -349,7 +344,6 @@ impl EngineSnapshot<'_> {
         caps: &CompletionClientCapabilities,
         generation: u64,
         memo: &QueryReadMemo,
-        target_opening: bool,
     ) -> Result<ResolveCompletionResult> {
         let rev_check = rpc_telemetry::phase("rev_check");
         let CompletionResolve { item, data, path } = request;
@@ -372,13 +366,7 @@ impl EngineSnapshot<'_> {
         }
         drop(rev_check);
         let docs = if let Some(target) = &data.target {
-            self.resolve_target(
-                target,
-                item.documentation.is_none(),
-                target_opening,
-                caps,
-                memo,
-            )?
+            self.resolve_target(target, item.documentation.is_none(), caps, memo)?
         } else {
             None
         };
@@ -414,15 +402,16 @@ impl EngineSnapshot<'_> {
         &self,
         target: &Target,
         want_docs: bool,
-        opening: bool,
         caps: &CompletionClientCapabilities,
         memo: &QueryReadMemo,
     ) -> Result<Option<Documentation>> {
         let rev_check = rpc_telemetry::phase("rev_check");
+        let key = path_key(&target.file);
+        super::index::track_overlay(memo, &key, self.docs(), Some(self.pending_documents()));
         let Some(expected) = &target.revision else {
             return Ok(None);
         };
-        let source = self.docs().get(&path_key(&target.file));
+        let source = self.docs().get(&key);
         if let Some(source) = source {
             if SourceRev::overlay(source).as_ref() != Some(expected) {
                 return Err(StaleCompletion.into());
@@ -436,7 +425,7 @@ impl EngineSnapshot<'_> {
         let SourceRev::Disk(expected) = expected else {
             return Err(StaleCompletion.into());
         };
-        if opening {
+        if self.pending_documents().contains_key(&key) {
             return Err(StaleCompletion.into());
         }
         let disk = self.shared_disk();
@@ -444,11 +433,11 @@ impl EngineSnapshot<'_> {
         else {
             return Ok(None);
         };
-        if text
-            .read_ticket
-            .as_ref()
-            .is_none_or(|ticket| ticket.source_revision() != *expected)
-        {
+        let Some(ticket) = &text.read_ticket else {
+            return Err(StaleCompletion.into());
+        };
+        let revision = ticket.source_revision();
+        if revision != *expected {
             return Err(StaleCompletion.into());
         }
         drop(rev_check);
@@ -456,15 +445,15 @@ impl EngineSnapshot<'_> {
             return Ok(None);
         }
         let _detail_doc = rpc_telemetry::phase("detail_doc");
-        let Some(display) =
-            optional_target(disk.presentation_foreground(&target.file, &text, memo))?
-        else {
-            return Ok(None);
-        };
-        if !disk.can_document_presentation(&text, &display, true)? {
-            return Ok(None);
-        }
-        Ok(declaration_markup(&display, target.range, caps))
+        let doc = optional_target(disk.completion_doc_foreground(
+            &target.file,
+            &text,
+            (revision, target.range),
+            memo,
+        ))?;
+        Ok(doc
+            .flatten()
+            .map(|value| documentation_markup(value.to_string(), caps)))
     }
 }
 

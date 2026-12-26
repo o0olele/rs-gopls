@@ -780,6 +780,7 @@ fn handle_request(connection: &Connection, state: &mut State, request: Request) 
             running.scheduler.shutdown(connection)?;
             running.engine.finish_overlay_retirement();
             *state = State::Shutdown;
+            telemetry::shutdown_snapshot();
             Ok(Value::Null)
         }
         (State::Running(running), _) => {

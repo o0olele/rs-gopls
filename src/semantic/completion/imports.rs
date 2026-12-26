@@ -16,17 +16,19 @@ use crate::semantic::{
     index::{
         CachedNavigationText, CompletionRead, ExportNames, ExportNamesRead, FileIndex, IndexReader,
     },
-    resolver::{ResolvedSymbol, Resolver, is_exported},
+    resolver::{ResolvedSymbol, Resolver},
     shared_disk::Lru,
     snapshot::{DocumentSnapshot, EngineSnapshot},
     source::{check_optional_cancelled, is_test_source},
 };
 use crate::symbols::{Container, Symbol, SymbolKind, TypeRef, TypeRefKind};
+use crate::telemetry::{self, DeclarationOrigin};
 use crate::workspace::{Package, Workspace, path_key};
 
-use super::candidates::resolved_candidate;
+use super::candidates::{export_fallback, export_kind, resolved_export_candidate};
 use super::cursor::{Edit, identifier_char, identifier_start};
 use super::expected::{Expected, named_key};
+use super::exports::{CompletionExport, ExportFile, SliceTypes, Unproven};
 use super::prefilter::{Batch, Decision, FileNames, Input, SOURCE_LIMIT, Scanner};
 use super::profile::Phase;
 use super::ranking::{
@@ -38,6 +40,7 @@ use super::render::{
 };
 use super::sdk::{Catalog, Inventory};
 use super::{CompletionClientCapabilities, StaleCompletion, Trace, stale_presentation};
+use crate::telemetry::ExportRoute as Route;
 
 mod capacity;
 
@@ -550,22 +553,13 @@ impl ImportCache {
         Ok(Some(entries))
     }
 
-    fn export_index(
+    fn cached_sdk_export(
         &mut self,
         indexes: &mut IndexReader<'_>,
         file: &Path,
         key: &Arc<Path>,
         sdk_generation: Option<u64>,
-    ) -> Result<Option<(Option<SourceRev>, Arc<FileIndex>)>> {
-        let cancelled = indexes.cancelled;
-        check_optional_cancelled(cancelled)?;
-        indexes.observe_completion_path(key);
-        if let Some(overlay) = indexes.documents.get(key.as_ref()) {
-            return Ok(Some((
-                SourceRev::overlay(overlay),
-                overlay.declaration_index(cancelled.unwrap_or(&AtomicBool::new(false)))?,
-            )));
-        }
+    ) -> Option<(Option<SourceRev>, Arc<FileIndex>)> {
         if !indexes.has_overlay(key)
             && let Some(cached) = self.sdk_indexes.get_mut(key)
             && let Some(index) = cached.index.upgrade()
@@ -588,10 +582,29 @@ impl ImportCache {
                     .text
                     .read_ticket()
                     .map(|ticket| SourceRev::Disk(ticket.source_revision()));
-                return Ok(Some((revision, index)));
+                return Some((revision, index));
             }
         }
         self.sdk_indexes.remove(key);
+        None
+    }
+
+    fn export_index(
+        &mut self,
+        indexes: &mut IndexReader<'_>,
+        file: &Path,
+        key: &Arc<Path>,
+        sdk_generation: Option<u64>,
+    ) -> Result<Option<(Option<SourceRev>, Arc<FileIndex>)>> {
+        let cancelled = indexes.cancelled;
+        check_optional_cancelled(cancelled)?;
+        indexes.observe_completion_path(key);
+        if let Some(overlay) = indexes.documents.get(key.as_ref()) {
+            return Ok(Some((
+                SourceRev::overlay(overlay),
+                overlay.declaration_index(cancelled.unwrap_or(&AtomicBool::new(false)))?,
+            )));
+        }
         let source = match indexes.declaration_source(file) {
             Ok(Some(source)) => source,
             Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => {
@@ -602,7 +615,7 @@ impl ImportCache {
                 return Ok(None);
             }
         };
-        indexes.validate_completion_declaration(file)?;
+        indexes.validate_completion_declaration(file, key)?;
         if let Some(text) = indexes.verified_declaration_text(key) {
             let sdk_generation = watched_sdk_export(indexes, key, &text, sdk_generation);
             self.sdk_indexes.insert(
@@ -1001,7 +1014,7 @@ pub(super) enum SearchProgress {
 
 struct AutoImports {
     remaining: usize,
-    protected: HashSet<(String, Option<String>)>,
+    protected: HashMap<String, HashSet<String>>,
     // Keep names and their match grades until packages can be ordered.
     // A planned file does not pin its declaration index.
     files: Vec<PlannedImportFile>,
@@ -1032,6 +1045,41 @@ struct Job {
     weight: Weight,
     edits_valid: Option<bool>,
     matches: Option<Box<PackageMatchBuild>>,
+}
+
+impl Job {
+    fn allows_edit(
+        &mut self,
+        query: &SymbolSearch,
+        indexes: &IndexReader<'_>,
+        document: &DocumentSnapshot<'_>,
+        edit: &Edit,
+        edits: &mut CompletionEdits,
+    ) -> Result<bool> {
+        if let Some(valid) = self.edits_valid {
+            return Ok(valid);
+        }
+        let Binding::New { import, .. } = &self.binding else {
+            unreachable!();
+        };
+        let replace_start = match query.selection {
+            Selection::Qualifier { start, .. } => Some(start),
+            Selection::Name { .. } => None,
+        };
+        #[cfg(test)]
+        if let Some(trace) = indexes.trace() {
+            trace.checkpoint("import_edit", indexes.cancelled);
+        }
+        let valid = edits.allows(
+            document,
+            edit,
+            replace_start,
+            Some(import),
+            indexes.cancelled,
+        )?;
+        self.edits_valid = Some(valid);
+        Ok(valid)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -1306,9 +1354,16 @@ impl Search {
                 }
                 if self.auto_imports.is_none() && !self.queue.is_empty() {
                     let protected = edits.protected_keys(document, edit, candidates, cancelled)?;
+                    let remaining = COMPLETION_LIMIT.saturating_sub(protected.len());
+                    let mut by_import = HashMap::<String, HashSet<String>>::new();
+                    for (name, path) in protected {
+                        if let Some(path) = path {
+                            by_import.entry(path).or_default().insert(name);
+                        }
+                    }
                     self.auto_imports = Some(AutoImports {
-                        remaining: COMPLETION_LIMIT.saturating_sub(protected.len()),
-                        protected,
+                        remaining,
+                        protected: by_import,
                         files: Vec::new(),
                     });
                     continue;
@@ -1396,7 +1451,15 @@ impl Search {
                 continue;
             }
             if self.auto_imports.is_some() {
-                self.plan_auto_import_file(cache, &mut resolver, prefix, file)?;
+                self.plan_auto_import_file(
+                    cache,
+                    &mut resolver,
+                    prefix,
+                    file,
+                    document,
+                    edit,
+                    edits,
+                )?;
                 if self
                     .auto_imports
                     .as_ref()
@@ -1618,6 +1681,7 @@ impl Search {
                     None => resolver.indexes.completion_export_names(path, key)?,
                 } {
                 let (matched, _reused) = matches.match_file(file, names, cancelled)?;
+                telemetry::verified_export_names();
                 #[cfg(test)]
                 {
                     cache.summary_refinements += usize::from(_reused);
@@ -1687,10 +1751,13 @@ impl Search {
         resolver: &mut Resolver<'_, '_>,
         prefix: &str,
         work: FileWork,
+        document: &DocumentSnapshot<'_>,
+        edit: &Edit,
+        edits: &mut CompletionEdits,
     ) -> Result<()> {
         let cancelled = resolver.indexes.cancelled;
-        let job = &self.jobs[work.job];
-        let file = job.files.get(&job.entry, work.index);
+        let job = &mut self.jobs[work.job];
+        let mut planned_revision = None;
         let matched = if let Some(matched) = work.matched {
             matched
         } else {
@@ -1699,13 +1766,27 @@ impl Search {
             };
             // The prefilter may have obtained a complete, verified summary
             // during this batch. Only unknown files need the declaration fallback.
+            let file = job.files.get(&job.entry, work.index);
             let names = match resolver
                 .indexes
                 .completion_export_names(&file.path, &file.key)?
             {
-                ExportNamesRead::Verified(names) => names,
+                ExportNamesRead::Verified(names) => {
+                    telemetry::verified_export_names();
+                    names
+                }
                 ExportNamesRead::Unknown => {
-                    let Some((_, index)) = candidate_index(
+                    // Name planning can itself force the full index for a
+                    // recovered file. Reject an unusable edit before that read.
+                    if !job.allows_edit(query, &resolver.indexes, document, edit, edits)? {
+                        return Ok(());
+                    }
+                    let file = job.files.get(&job.entry, work.index);
+                    let _origin = telemetry::declaration_scope(
+                        DeclarationOrigin::AutoImportUnknownNames,
+                        false,
+                    );
+                    let Some(index) = candidate_index(
                         cache,
                         &mut resolver.indexes,
                         job,
@@ -1715,12 +1796,12 @@ impl Search {
                     else {
                         return Ok(());
                     };
-                    let names = match &index.export_names {
-                        Some(names) => Some(names.clone()),
-                        // A recovered declaration can be used for delivery, but
-                        // must never be published as a complete summary.
-                        None => ExportNames::from_symbols(&index.symbols, cancelled)?.map(Arc::new),
-                    };
+                    if let CandidateFile::Sliced(slice, ..) = &index
+                        && let SourceRev::Disk(rev) = &slice.revision
+                    {
+                        planned_revision = Some(rev.clone());
+                    }
+                    let names = index.names(cancelled)?;
                     let Some(names) = names else {
                         return Ok(());
                     };
@@ -1732,6 +1813,7 @@ impl Search {
             MatchedExports { names, hits }
         };
         if !matched.hits.is_empty() {
+            let file = job.files.get(&job.entry, work.index);
             resolver
                 .indexes
                 .completion
@@ -1747,6 +1829,14 @@ impl Search {
                     index: work.index,
                     matched,
                 });
+        } else if let Some(rev) = planned_revision {
+            resolver
+                .indexes
+                .completion
+                .as_mut()
+                .unwrap()
+                .export_locators
+                .take(&rev);
         }
         Ok(())
     }
@@ -1774,10 +1864,6 @@ impl Search {
         let _phase = trace
             .as_ref()
             .map(|trace| trace.phase("candidate_expansion"));
-        let replace_start = match query.selection {
-            Selection::Qualifier { start, .. } => Some(start),
-            Selection::Name { .. } => None,
-        };
         let mut files = std::mem::take(&mut auto.files);
         files.sort_unstable_by(|left, right| {
             let a = &self.jobs[left.job];
@@ -1804,33 +1890,39 @@ impl Search {
         ] {
             for work in &files {
                 check_optional_cancelled(cancelled)?;
+                let job = &mut self.jobs[work.job];
+                let Binding::New { import, .. } = &job.binding else {
+                    unreachable!();
+                };
+                // The name plan comes from a verified summary or this revision's
+                // declarations. Reject a whole grade before opening the file.
                 let mut hits = work
                     .matched
                     .hits
                     .iter()
                     .filter(|hit| hit.matched == grade)
+                    .map(|hit| work.matched.names.entry(hit.ordinal as usize))
                     .peekable();
                 if hits.peek().is_none() {
                     continue;
                 }
-                let job = &mut self.jobs[work.job];
-                let Binding::New { import, .. } = &job.binding else {
-                    unreachable!();
+                let protected = auto.protected.get(&import.path);
+                let eligible = |name: &str, is_type: bool, seen: &HashSet<String>| {
+                    (is_type || !(query.types_only || query.address_of))
+                        && !seen.contains(name)
+                        && !protected.is_some_and(|names| names.contains(name))
                 };
-                if job.edits_valid.is_none() {
-                    #[cfg(test)]
-                    if let Some(trace) = &trace {
-                        trace.checkpoint("import_edit", cancelled);
+                while let Some(&(name, is_type)) = hits.peek() {
+                    check_optional_cancelled(cancelled)?;
+                    if eligible(name, is_type, &job.names) {
+                        break;
                     }
-                    job.edits_valid = Some(edits.allows(
-                        document,
-                        edit,
-                        replace_start,
-                        Some(import),
-                        cancelled,
-                    )?);
+                    hits.next();
                 }
-                if job.edits_valid == Some(false) {
+                if hits.peek().is_none() {
+                    continue;
+                }
+                if !job.allows_edit(query, &resolver.indexes, document, edit, edits)? {
                     continue;
                 }
                 let package = if let Some(id) = &job.entry.package_id {
@@ -1848,7 +1940,9 @@ impl Search {
                     trace.checkpoint("expand_auto_import_file", cancelled);
                 }
                 check_optional_cancelled(cancelled)?;
-                let Some((revision, index)) = candidate_index(
+                let _origin =
+                    telemetry::declaration_scope(DeclarationOrigin::AutoImportCandidate, false);
+                let Some(mut index) = candidate_index(
                     cache,
                     &mut resolver.indexes,
                     job,
@@ -1858,66 +1952,39 @@ impl Search {
                 else {
                     continue;
                 };
-                for hit in hits {
+                index.prepare_groups(
+                    &mut resolver.indexes,
+                    file,
+                    !caps.resolve_documentation || document.version().is_none(),
+                    hits.clone()
+                        .filter(|&(name, is_type)| eligible(name, is_type, &job.names))
+                        .take(auto.remaining)
+                        .map(|(name, _)| name),
+                )?;
+                for (name, is_type) in hits {
                     check_optional_cancelled(cancelled)?;
-                    let (name, _) = work.matched.names.entry(hit.ordinal as usize);
-                    let Some(symbol) = index.symbols.declaration(name).filter(|symbol| {
-                        !(query.types_only || query.address_of)
-                            || matches!(symbol.kind, SymbolKind::Type)
-                    }) else {
-                        continue;
-                    };
-                    if !job.names.insert(name.to_owned())
-                        || auto
-                            .protected
-                            .contains(&(name.to_owned(), Some(import.path.clone())))
-                    {
+                    if !eligible(name, is_type, &job.names) {
                         continue;
                     }
-                    if auto.remaining == 0 {
-                        return Ok(true);
-                    }
-                    #[cfg(test)]
-                    if let Some(trace) = &trace {
-                        trace.checkpoint("materialize_auto_import", cancelled);
-                    }
-                    check_optional_cancelled(cancelled)?;
-                    let candidate = if let Some((caller, target)) = package {
-                        let resolved = ResolvedSymbol {
-                            package: target,
-                            file: file.path.to_path_buf(),
-                            symbol: symbol.clone(),
-                            receiver: None,
-                            method_receiver: None,
-                            completion_revision: revision.clone(),
-                        };
-                        resolved_candidate(
-                            resolver,
-                            caller,
-                            document,
-                            name,
-                            &resolved,
-                            grade,
-                            query.expected.as_ref(),
-                            query.literal,
-                            caps,
-                        )?
-                    } else {
-                        sdk_export_candidate(
-                            &mut resolver.indexes,
-                            &index,
-                            &job.entry.path,
-                            name,
-                            symbol,
-                            Target {
-                                file: file.path.to_path_buf(),
-                                range: symbol.range,
-                                revision: revision.clone(),
-                            },
-                            query,
-                            grade,
-                        )?
+                    let candidate = match index.expand(
+                        cache,
+                        resolver,
+                        job,
+                        file,
+                        self.sdk_match_generation,
+                        name,
+                        package,
+                        query,
+                        document,
+                        grade,
+                        caps,
+                        auto.remaining == 0,
+                    )? {
+                        Delivery::Skip => continue,
+                        Delivery::Omitted => return Ok(true),
+                        Delivery::Item(candidate) => candidate,
                     };
+                    job.names.insert(name.to_owned());
                     candidates.push(job.binding.decorate(
                         &job.entry,
                         &job.weight,
@@ -1926,6 +1993,20 @@ impl Search {
                         candidate,
                     ));
                     auto.remaining -= 1;
+                }
+                if caps.resolve_documentation
+                    && document.version().is_some()
+                    && !work.matched.hits.iter().any(|hit| hit.matched > grade)
+                    && let CandidateFile::Sliced(slice, ..) = &index
+                    && let SourceRev::Disk(rev) = &slice.revision
+                {
+                    resolver
+                        .indexes
+                        .completion
+                        .as_mut()
+                        .unwrap()
+                        .export_locators
+                        .take(rev);
                 }
             }
         }
@@ -1959,118 +2040,99 @@ impl Search {
         let job = &mut self.jobs[work.job];
         let file = job.files.get(&job.entry, work.index);
         let matcher = query.matcher(&job.binding, prefix);
-        match &job.entry.package_id {
-            Some(id) => {
-                let Some((caller, target)) = caller.zip(resolver.workspace.package(id)) else {
-                    return Ok(());
-                };
-                let mut symbols = Vec::new();
-                let index = match resolver.indexes.file_index(&file.path) {
-                    Ok(index) => Some(index),
-                    Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => {
-                        return Err(error);
-                    }
-                    Err(_) => None,
-                };
-                if let Some(index) = index {
-                    for_each_export_hit(
-                        index,
-                        work.matched.as_ref(),
-                        &matcher,
-                        cancelled,
-                        |name, symbol, matched| {
-                            symbols.push((name.to_owned(), symbol.clone(), matched));
-                            Ok(())
-                        },
-                    )?;
-                }
+        let dot = matches!(job.binding, Binding::Dot);
+        let eligible = |name: &str, is_type: bool, seen: &HashSet<String>| {
+            (is_type || !matcher.types_only)
+                && !seen.contains(name)
+                && !(dot && query.shadows_dot_name(name))
+        };
+        if let Some(known) = &work.matched {
+            let mut any = false;
+            for hit in &*known.hits {
                 check_optional_cancelled(cancelled)?;
-                let completion_revision = resolver.indexes.completion_revision(&file.path);
-                for (name, symbol, matched) in symbols {
-                    check_optional_cancelled(cancelled)?;
-                    if !job.names.insert(name.clone())
-                        || matches!(job.binding, Binding::Dot) && query.shadows_dot_name(&name)
-                    {
-                        continue;
-                    }
-                    let resolved = ResolvedSymbol {
-                        package: target,
-                        file: file.path.to_path_buf(),
-                        symbol,
-                        receiver: None,
-                        method_receiver: None,
-                        completion_revision: completion_revision.clone(),
-                    };
-                    let candidate = resolved_candidate(
-                        resolver,
-                        caller,
-                        document,
-                        &name,
-                        &resolved,
-                        matched,
-                        query.expected.as_ref(),
-                        query.literal,
-                        caps,
-                    )?;
-                    candidates.push(job.binding.decorate(
-                        &job.entry,
-                        &job.weight,
-                        query,
-                        prefix,
-                        candidate,
-                    ));
+                let (name, is_type) = known.names.entry(hit.ordinal as usize);
+                if eligible(name, is_type, &job.names) {
+                    any = true;
+                    break;
                 }
             }
-            None => {
-                let Some((revision, index)) = cache.export_index(
-                    &mut resolver.indexes,
-                    &file.path,
-                    &file.key,
-                    self.sdk_match_generation,
-                )?
-                else {
-                    return Ok(());
-                };
-                if index.package_name.as_deref() != Some(job.entry.name.as_ref()) {
-                    return Ok(());
-                }
-                for_each_export_hit(
-                    &index,
-                    work.matched.as_ref(),
-                    &matcher,
-                    cancelled,
-                    |name, symbol, matched| {
-                        if matches!(job.binding, Binding::Dot) && query.shadows_dot_name(name) {
-                            return Ok(());
-                        }
-                        if !job.names.insert(name.to_owned()) {
-                            return Ok(());
-                        }
-                        let candidate = sdk_export_candidate(
-                            &mut resolver.indexes,
-                            &index,
-                            &job.entry.path,
-                            name,
-                            symbol,
-                            Target {
-                                file: file.path.to_path_buf(),
-                                range: symbol.range,
-                                revision: revision.clone(),
-                            },
-                            query,
-                            matched,
-                        )?;
-                        candidates.push(job.binding.decorate(
-                            &job.entry,
-                            &job.weight,
-                            query,
-                            prefix,
-                            candidate,
-                        ));
-                        Ok(())
-                    },
-                )?;
+            if !any {
+                return Ok(());
             }
+        }
+        let _origin = telemetry::declaration_scope(DeclarationOrigin::ExistingImport, false);
+        let package = if let Some(id) = &job.entry.package_id {
+            let Some(pair) = caller.zip(resolver.workspace.package(id)) else {
+                return Ok(());
+            };
+            Some(pair)
+        } else {
+            None
+        };
+        let Some(mut index) = candidate_index(
+            cache,
+            &mut resolver.indexes,
+            job,
+            file,
+            self.sdk_match_generation,
+        )?
+        else {
+            return Ok(());
+        };
+        let planned;
+        let matched = if let Some(known) = &work.matched {
+            known
+        } else {
+            let Some(names) = index.names(cancelled)? else {
+                return Ok(());
+            };
+            let hits = collect_export_hits(&names, &matcher, 0..names.len(), cancelled)?;
+            planned = MatchedExports { names, hits };
+            &planned
+        };
+        index.prepare_groups(
+            &mut resolver.indexes,
+            file,
+            !caps.resolve_documentation || document.version().is_none(),
+            matched
+                .hits
+                .iter()
+                .map(|hit| matched.names.entry(hit.ordinal as usize))
+                .filter(|&(name, is_type)| eligible(name, is_type, &job.names))
+                .take(COMPLETION_LIMIT)
+                .map(|(name, _)| name),
+        )?;
+        for hit in &*matched.hits {
+            check_optional_cancelled(cancelled)?;
+            let (name, is_type) = matched.names.entry(hit.ordinal as usize);
+            if !eligible(name, is_type, &job.names) {
+                continue;
+            }
+            let Delivery::Item(candidate) = index.expand(
+                cache,
+                resolver,
+                job,
+                file,
+                self.sdk_match_generation,
+                name,
+                package,
+                query,
+                document,
+                hit.matched,
+                caps,
+                false,
+            )?
+            else {
+                continue;
+            };
+            job.names.insert(name.to_owned());
+            candidates.push(job.binding.decorate(
+                &job.entry,
+                &job.weight,
+                query,
+                prefix,
+                candidate,
+            ));
         }
         Ok(())
     }
@@ -2148,7 +2210,303 @@ impl Search {
     }
 }
 
+enum Delivery {
+    Skip,
+    Omitted,
+    Item(Candidate),
+}
+
+enum CandidateFile {
+    Sliced(
+        ExportFile,
+        HashMap<String, CompletionExport>,
+        Option<Box<SliceTypes>>,
+    ),
+    Full(Option<SourceRev>, Arc<FileIndex>),
+}
+
+impl CandidateFile {
+    fn names(&self, cancelled: Option<&AtomicBool>) -> Result<Option<Arc<ExportNames>>> {
+        let names = match self {
+            Self::Sliced(file, ..) => file.locator.names().map(Arc::new),
+            Self::Full(_, index) => match &index.export_names {
+                Some(names) => Some(names.clone()),
+                // Recovered names can be delivered, never published as complete.
+                None => ExportNames::from_symbols(&index.symbols, cancelled)?.map(Arc::new),
+            },
+        };
+        check_optional_cancelled(cancelled)?;
+        Ok(names)
+    }
+
+    fn prepare_groups<'a>(
+        &mut self,
+        indexes: &mut IndexReader<'_>,
+        file: &ImportFile,
+        keep_docs: bool,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        if let Self::Sliced(slice, batch, _) = self {
+            slice.keep_docs = keep_docs;
+            *batch = slice.grouped(indexes.parser, &file.path, names, indexes.cancelled)?;
+        }
+        Ok(())
+    }
+
+    fn expand<'w>(
+        &mut self,
+        cache: &mut ImportCache,
+        resolver: &mut Resolver<'w, '_>,
+        job: &Job,
+        file: &ImportFile,
+        generation: Option<u64>,
+        name: &str,
+        package: Option<(&'w Package, &'w Package)>,
+        query: &SymbolSearch,
+        document: &DocumentSnapshot<'_>,
+        grade: Match,
+        caps: &CompletionClientCapabilities,
+        probe: bool,
+    ) -> Result<Delivery> {
+        let accepts = |symbol: &Symbol| {
+            !(query.types_only || query.address_of) || matches!(symbol.kind, SymbolKind::Type)
+        };
+        let build = |resolver: &mut Resolver<'w, '_>, data: CandidateData<'_>| {
+            #[cfg(test)]
+            if matches!(job.binding, Binding::New { .. })
+                && let Some(trace) = resolver.indexes.trace()
+            {
+                trace.checkpoint("materialize_auto_import", resolver.indexes.cancelled);
+            }
+            resolver.check_cancelled()?;
+            data.candidate(
+                resolver, document, package, job, file, query, name, grade, caps,
+            )
+        };
+        if let Self::Sliced(slice, batch, types) = self {
+            let indexes = &mut resolver.indexes;
+            let export = match batch.remove(name) {
+                Some(export) => Ok(export),
+                None => slice.get(indexes.parser, &file.path, name, indexes.cancelled)?,
+            };
+            let (reason, detail) = match export {
+                Ok(export) => {
+                    if !accepts(&export.symbol) {
+                        return Ok(Delivery::Skip);
+                    }
+                    // After the limit only existence and deliverability matter.
+                    // Scoring the first omitted item cannot change the response.
+                    if probe {
+                        return Ok(Delivery::Omitted);
+                    }
+                    let Some((_, target)) = package else {
+                        telemetry::export_route(Route::SdkSlice);
+                        return build(resolver, CandidateData::Sliced(export)).map(Delivery::Item);
+                    };
+                    let kind = export_kind(&export);
+                    let (route, why) = if let Some(reason) =
+                        export_fallback(&export, query.expected.as_ref(), target)
+                    {
+                        reason
+                    } else {
+                        let facts = types.get_or_insert_with(|| {
+                            Box::new(SliceTypes::new(slice, &file.path, target))
+                        });
+                        let checked = facts.begin(&mut resolver.indexes, target, name, &export);
+                        match checked.and_then(|_| {
+                            resolver.with_slice_types(types, |resolver| {
+                                build(resolver, CandidateData::Sliced(export))
+                            })
+                        }) {
+                            Ok(candidate) => {
+                                telemetry::export_route(Route::GraphSlice);
+                                return Ok(Delivery::Item(candidate));
+                            }
+                            Err(error) => match error.downcast_ref::<Unproven>() {
+                                Some(reason) => (reason.route(), reason.0),
+                                None => return Err(error),
+                            },
+                        }
+                    };
+                    (route, Some((kind, why)))
+                }
+                Err(reason) => (reason, None),
+            };
+            resolver.check_cancelled()?;
+            telemetry::export_route(reason);
+            let indexes = &mut resolver.indexes;
+            let full = if let SourceRev::Disk(rev) = &slice.revision {
+                if let Some(request) = indexes.completion.as_mut() {
+                    request.export_locators.fallback(rev, reason);
+                }
+                telemetry::trace_export_fallback(&file.key, rev, reason, detail, || {
+                    full_candidate_index(cache, indexes, job, file, generation)
+                })?
+            } else {
+                full_candidate_index(cache, indexes, job, file, generation)?
+            };
+            let Some((rev, index)) = full else {
+                return Ok(Delivery::Skip);
+            };
+            *self = Self::Full(rev, index);
+        }
+        let Self::Full(rev, index) = self else {
+            unreachable!()
+        };
+        let Some(symbol) = index.symbols.declaration(name).filter(|s| accepts(s)) else {
+            return Ok(Delivery::Skip);
+        };
+        if probe {
+            return Ok(Delivery::Omitted);
+        }
+        build(resolver, CandidateData::Full(rev, index, symbol)).map(Delivery::Item)
+    }
+}
+
+pub(super) enum CandidateData<'a> {
+    Sliced(CompletionExport),
+    Full(&'a Option<SourceRev>, &'a FileIndex, &'a Symbol),
+}
+
+impl CandidateData<'_> {
+    fn symbol(&self) -> &Symbol {
+        match self {
+            Self::Sliced(export) => &export.symbol,
+            Self::Full(_, _, symbol) => symbol,
+        }
+    }
+
+    fn candidate<'w>(
+        &self,
+        resolver: &mut Resolver<'w, '_>,
+        document: &DocumentSnapshot<'_>,
+        package: Option<(&'w Package, &'w Package)>,
+        job: &Job,
+        file: &ImportFile,
+        query: &SymbolSearch,
+        name: &str,
+        grade: Match,
+        caps: &CompletionClientCapabilities,
+    ) -> Result<Candidate> {
+        let symbol = self.symbol();
+        let (revision, export) = match self {
+            Self::Sliced(export) => (Some(export.revision.clone()), Some(export)),
+            Self::Full(revision, _, _) => ((*revision).clone(), None),
+        };
+        let candidate = if let Some((caller, target)) = package {
+            let resolved = ResolvedSymbol {
+                package: target,
+                file: file.path.to_path_buf(),
+                symbol: symbol.clone(),
+                receiver: None,
+                method_receiver: None,
+                completion_revision: revision,
+            };
+            resolved_export_candidate(
+                resolver,
+                caller,
+                document,
+                name,
+                &resolved,
+                grade,
+                query.expected.as_ref(),
+                query.literal,
+                caps,
+                Some((&file.key, self)),
+            )
+        } else {
+            sdk_export_candidate(
+                &mut resolver.indexes,
+                self,
+                &job.entry.path,
+                name,
+                symbol,
+                Target {
+                    file: file.path.to_path_buf(),
+                    range: symbol.range,
+                    revision,
+                },
+                query,
+                grade,
+            )
+        }?;
+        // A failed type proof must not publish a document on the retry path.
+        if (!caps.resolve_documentation || document.version().is_none())
+            && let Some(export) = export
+            && let SourceRev::Disk(rev) = &export.revision
+            && let Some(request) = resolver.indexes.completion.as_mut()
+        {
+            request
+                .export_locators
+                .remember_doc(rev, symbol.range, export.doc.clone());
+        }
+        Ok(candidate)
+    }
+}
+
 fn candidate_index(
+    cache: &mut ImportCache,
+    indexes: &mut IndexReader<'_>,
+    job: &Job,
+    file: &ImportFile,
+    sdk_generation: Option<u64>,
+) -> Result<Option<CandidateFile>> {
+    let graph = job.entry.package_id.is_some();
+    check_optional_cancelled(indexes.cancelled)?;
+    if !graph
+        && let Some((rev, index)) =
+            cache.cached_sdk_export(indexes, &file.path, &file.key, sdk_generation)
+    {
+        telemetry::export_route(Route::CachedIndex);
+        return Ok(
+            (index.package_name.as_deref() == Some(job.entry.name.as_ref()))
+                .then_some(CandidateFile::Full(rev, index)),
+        );
+    }
+    let reason = match indexes.completion_slice_text(&file.path, &file.key, graph) {
+        Ok(Ok(text)) => {
+            let ticket = text.read_ticket.as_ref().unwrap();
+            let request = indexes.completion.as_mut().unwrap();
+            let loaded = request.export_locators.lookup(ticket, || {
+                indexes
+                    .shared_disk
+                    .completion_locator(&text, indexes.cancelled)
+            })?;
+            match loaded {
+                (_, Some(_)) => Route::PriorFallback,
+                (Some(locator), None) if locator.package.as_ref() == job.entry.name.as_ref() => {
+                    return Ok(Some(CandidateFile::Sliced(
+                        ExportFile {
+                            locator,
+                            revision: SourceRev::Disk(ticket.source_revision()),
+                            text: text.text,
+                            keep_docs: false,
+                        },
+                        HashMap::new(),
+                        None,
+                    )));
+                }
+                (Some(_), None) => Route::PackageMismatch,
+                (None, None) => Route::UnreliableSyntax,
+            }
+        }
+        Ok(Err(reason)) => reason,
+        Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => {
+            return Err(error);
+        }
+        Err(_) => {
+            check_optional_cancelled(indexes.cancelled)?;
+            Route::UnverifiedText
+        }
+    };
+    telemetry::export_route(reason);
+    Ok(
+        full_candidate_index(cache, indexes, job, file, sdk_generation)?
+            .map(|(rev, index)| CandidateFile::Full(rev, index)),
+    )
+}
+
+fn full_candidate_index(
     cache: &mut ImportCache,
     indexes: &mut IndexReader<'_>,
     job: &Job,
@@ -2161,7 +2519,10 @@ fn candidate_index(
             .filter(|(_, index)| index.package_name.as_deref() == Some(job.entry.name.as_ref())));
     }
     match indexes.completion_file_index(&file.path, &file.key) {
-        Ok(index) => Ok(Some((indexes.completion_revision(&file.path), index))),
+        Ok(index) if index.package_name.as_deref() == Some(job.entry.name.as_ref()) => {
+            Ok(Some((indexes.completion_revision(&file.path), index)))
+        }
+        Ok(_) => Ok(None),
         Err(error) if error.is::<SharedLoadPending>() || stale_presentation(&error) => Err(error),
         Err(_) => {
             check_optional_cancelled(indexes.cancelled)?;
@@ -2316,40 +2677,6 @@ impl Binding {
     }
 }
 
-fn for_each_export_hit(
-    index: &FileIndex,
-    known: Option<&MatchedExports>,
-    matcher: &SymbolMatcher<'_>,
-    cancelled: Option<&AtomicBool>,
-    mut visit: impl FnMut(&str, &Symbol, Match) -> Result<()>,
-) -> Result<()> {
-    let allows = |symbol: &Symbol| !matcher.types_only || matches!(symbol.kind, SymbolKind::Type);
-    if let Some(known) = known {
-        for hit in &*known.hits {
-            check_optional_cancelled(cancelled)?;
-            let (name, _) = known.names.entry(hit.ordinal as usize);
-            if let Some(symbol) = index
-                .symbols
-                .declaration(name)
-                .filter(|symbol| allows(symbol))
-            {
-                visit(name, symbol, hit.matched)?;
-            }
-        }
-    } else {
-        for (name, symbol) in index.symbols.declarations() {
-            check_optional_cancelled(cancelled)?;
-            if is_exported(name)
-                && allows(symbol)
-                && let Some(matched) = matcher.match_symbol(name)
-            {
-                visit(name, symbol, matched)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn path_candidate(
     entry: &Importable,
     caller: Option<&Package>,
@@ -2392,7 +2719,7 @@ fn path_candidate(
 
 fn sdk_export_candidate(
     indexes: &mut IndexReader<'_>,
-    index: &FileIndex,
+    data: &CandidateData<'_>,
     package: &str,
     name: &str,
     symbol: &Symbol,
@@ -2400,10 +2727,16 @@ fn sdk_export_candidate(
     query: &SymbolSearch,
     matched: Match,
 ) -> Result<Candidate> {
+    let (details, imports) = match data {
+        CandidateData::Full(_, index, _) => {
+            (index.symbols.type_details(name), index.imports.as_ref())
+        }
+        CandidateData::Sliced(export) => (export.details.as_ref(), export.imports.as_ref()),
+    };
     let mut braces = false;
     let kind = match &symbol.kind {
         SymbolKind::Type => {
-            if let Some(details) = index.symbols.type_details(name) {
+            if let Some(details) = details {
                 let base = details.alias.as_ref().or(details.underlying.as_ref());
                 braces = !details.interface && details.parameters.is_empty()
                     && base.is_none_or(|ty| ty.pointers == 0 && matches!(&ty.kind,
@@ -2423,7 +2756,12 @@ fn sdk_export_candidate(
         SymbolKind::Function(_) => Kind::FUNCTION,
         _ => Kind::VARIABLE,
     };
-    let description = match index.completion_description(symbol.range, name, kind, true) {
+    let description = match match data {
+        CandidateData::Full(_, index, _) => {
+            index.completion_description(symbol.range, name, kind, true)
+        }
+        CandidateData::Sliced(export) => Some(export.describe(kind, true)),
+    } {
         Some(description) => description,
         None => {
             let syntax = indexes.declaration_syntax(&target.file)?;
@@ -2460,12 +2798,12 @@ fn sdk_export_candidate(
             SymbolKind::Type => Some(named_key(package, name)),
             SymbolKind::Function(signature) => {
                 if let [Some(ty)] = signature.results.as_ref() {
-                    sdk_type_key(index, package, ty, cancelled)
+                    sdk_type_key(imports, package, ty, cancelled)
                 } else {
                     None
                 }
             }
-            SymbolKind::Value(Some(ty)) => sdk_type_key(index, package, ty, cancelled),
+            SymbolKind::Value(Some(ty)) => sdk_type_key(imports, package, ty, cancelled),
             _ => None,
         };
         if let Some(value) = value.as_deref() {
@@ -2477,7 +2815,7 @@ fn sdk_export_candidate(
 }
 
 fn sdk_type_key(
-    index: &FileIndex,
+    imports: &[crate::semantic::source::Import],
     package: &str,
     ty: &TypeRef,
     cancelled: Option<&AtomicBool>,
@@ -2485,12 +2823,11 @@ fn sdk_type_key(
     if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return None;
     }
-    let child = |ty| sdk_type_key(index, package, ty, cancelled);
+    let child = |ty| sdk_type_key(imports, package, ty, cancelled);
     let key = match &ty.kind {
         TypeRefKind::Named(named) => {
             let owner = if let Some(qualifier) = &named.qualifier {
-                &index
-                    .imports
+                &imports
                     .iter()
                     .find(|import| {
                         import.alias.as_ref().map_or_else(
