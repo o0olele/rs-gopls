@@ -7,8 +7,8 @@ use crate::workspace::CancelToken;
 
 use super::*;
 
-const WARMUPS: usize = 5;
-const SAMPLES: usize = 30;
+pub(super) const WARMUPS: usize = 5;
+pub(super) const SAMPLES: usize = 30;
 const KIB: usize = 1024;
 
 struct Fixture {

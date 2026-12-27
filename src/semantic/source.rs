@@ -383,6 +383,7 @@ impl Source {
         text: String,
         large_file_memory: LargeFileMemoryOpt,
     ) -> Result<Self> {
+        check_source_len(text.len())?;
         OpenText::new(text, large_file_memory).parse_with_cancellation(parser, path, None)
     }
 
@@ -396,6 +397,7 @@ impl Source {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Self> {
         check_optional_cancelled(cancelled)?;
+        check_source_len(text.len())?;
         let holes = large_file::scan(&text, config, &[], cancelled)?;
         let (previous_full, previous_cropped) = match previous {
             Some(EditedTree {
@@ -476,6 +478,7 @@ impl Source {
         text: String,
         previous: Option<&Tree>,
     ) -> Result<Self> {
+        check_source_len(text.len())?;
         let lines = LineIndex::new(&text);
         Self::parse_with_lines(parser, path, Arc::new(text), lines, previous)
     }
@@ -487,9 +490,7 @@ impl Source {
         lines: LineIndex,
         previous: Option<&Tree>,
     ) -> Result<Self> {
-        let tree = parser
-            .parse(text.as_bytes(), previous)
-            .context("parsing Go source")?;
+        let tree = parse_tree(parser, &text, previous, None)?;
         Self::from_tree(path, text, lines, tree, None)
     }
 
@@ -519,6 +520,7 @@ impl Source {
         cancelled: &AtomicBool,
         config: LargeFileMemoryOpt,
     ) -> Result<Option<Self>> {
+        check_source_len(text.len())?;
         let lines = LineIndex::new_cancellable(&text, cancelled)?;
         let holes = large_file::scan(&text, config, bodies, Some(cancelled))?;
         let tree = if !holes.is_empty() {
@@ -623,7 +625,7 @@ impl Source {
             .filter(|tree| !tree.root_node().has_error()))
     }
 
-    fn from_tree(
+    pub(super) fn from_tree(
         path: PathBuf,
         text: Arc<String>,
         lines: LineIndex,
@@ -631,7 +633,7 @@ impl Source {
         cancelled: Option<&AtomicBool>,
     ) -> Result<Self> {
         let (imports, diagnostic_imports, editor_names) =
-            source_names(tree.root_node(), &text, &lines, cancelled)?;
+            source_names(tree.root_node(), &text, &lines, None, cancelled)?;
         Ok(Self {
             path,
             text,
@@ -764,6 +766,7 @@ impl Source {
                 let (start, end) = edit_offsets(&text, &lines, change)?;
                 (start, end, change.text.as_str())
             };
+            check_source_len((text.len() - (end - start)).saturating_add(inserted.len()))?;
             let start_position = lines.point(start);
             let new_end_position = edited_end_point(start_position, inserted);
             if let Some(observer) = &mut observe
@@ -1174,10 +1177,11 @@ pub(super) fn decoded_import_path(literal: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn source_names(
+pub(super) fn source_names(
     root: Node<'_>,
     text: &str,
     lines: &LineIndex,
+    header_end: Option<usize>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<(Vec<Import>, Vec<DiagnosticImport>, EditorNames)> {
     let mut navigation = Vec::new();
@@ -1185,6 +1189,9 @@ fn source_names(
     let mut editor = EditorNames::default();
     let mut cursor = root.walk();
     for declaration in root.named_children(&mut cursor) {
+        if header_end.is_some_and(|end| declaration.start_byte() >= end) {
+            break;
+        }
         if declaration.kind() != "import_declaration" {
             editor.collect_declaration(declaration, text, cancelled)?;
             continue;
@@ -1332,6 +1339,14 @@ pub(crate) fn check_optional_cancelled(cancelled: Option<&AtomicBool>) -> Result
     cancelled.map_or(Ok(()), check_cancelled)
 }
 
+fn check_source_len(len: usize) -> Result<()> {
+    anyhow::ensure!(
+        u32::try_from(len).is_ok(),
+        "Go source exceeds Tree-sitter's 32-bit byte limit"
+    );
+    Ok(())
+}
+
 fn parse_cancellable_tree(
     parser: &mut Parser,
     text: &str,
@@ -1339,6 +1354,7 @@ fn parse_cancellable_tree(
     cancelled: &AtomicBool,
     mut on_progress: impl FnMut(),
 ) -> Result<Tree> {
+    check_source_len(text.len())?;
     let mut progress = |_: &tree_sitter::ParseState| {
         on_progress();
         cancelled.load(Ordering::Relaxed)
@@ -1361,19 +1377,28 @@ fn parse_tree(
     previous: Option<&Tree>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Tree> {
+    check_source_len(text.len())?;
     match cancelled {
         Some(cancelled) => parse_cancellable_tree(parser, text, previous, cancelled, || {}),
         None => parser.parse(text, previous).context("parsing Go source"),
     }
 }
 
-fn parse_included(
+// Tree-sitter's lexer can seek linearly from range zero on each lookup.
+// Callers must coalesce the ranges or use their unabridged parse fallback.
+pub(super) const MAX_INCLUDED_RANGES: usize = 2048;
+
+pub(super) fn parse_included(
     parser: &mut Parser,
     text: &str,
     ranges: &[tree_sitter::Range],
     previous: Option<&Tree>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Option<Tree>> {
+    check_source_len(text.len())?;
+    if ranges.len() > MAX_INCLUDED_RANGES {
+        return Ok(None);
+    }
     let result = if parser.set_included_ranges(ranges).is_ok() {
         match cancelled {
             Some(cancelled) => check_cancelled(cancelled)
@@ -1388,6 +1413,17 @@ fn parse_included(
         .set_included_ranges(&[])
         .expect("resetting Tree-sitter input ranges");
     result
+}
+
+#[cfg(test)]
+#[test]
+fn review_source_len_matches_tree_sitter_byte_domain() {
+    let max = u32::MAX as usize;
+    assert!(check_source_len(max).is_ok());
+    #[cfg(target_pointer_width = "64")]
+    for n in [max + 1, usize::MAX] {
+        assert!(check_source_len(n).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1418,7 +1454,13 @@ fn private_parse_cancellation_stops_at_the_progress_callback_and_resets_parser()
 
 #[derive(Clone)]
 pub(super) struct LineIndex {
-    starts: Arc<Vec<usize>>,
+    starts: Arc<LineStarts>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum LineStarts {
+    Editable(Vec<usize>),
+    Locator(Box<[u32]>),
 }
 
 impl LineIndex {
@@ -1427,11 +1469,11 @@ impl LineIndex {
             .chain(text.match_indices('\n').map(|(index, _)| index + 1))
             .collect();
         Self {
-            starts: Arc::new(starts),
+            starts: Arc::new(LineStarts::Editable(starts)),
         }
     }
 
-    fn new_cancellable(text: &str, cancelled: &AtomicBool) -> Result<Self> {
+    pub(super) fn new_cancellable(text: &str, cancelled: &AtomicBool) -> Result<Self> {
         let mut starts = vec![0];
         let mut start = 0;
         while start < text.len() {
@@ -1445,17 +1487,40 @@ impl LineIndex {
             start = end;
         }
         Ok(Self {
-            starts: Arc::new(starts),
+            starts: Arc::new(LineStarts::Editable(starts)),
         })
+    }
+
+    // Only used by closed-file slices. Their source and all positions fit
+    // in u32, and all slices of a revision share this exact allocation.
+    pub(super) fn for_locator(text: &str, cancelled: Option<&AtomicBool>) -> Result<Option<Self>> {
+        check_optional_cancelled(cancelled)?;
+        check_source_len(text.len())?;
+        let mut starts = vec![0u32];
+        let mut start = 0;
+        while start < text.len() {
+            check_optional_cancelled(cancelled)?;
+            let end = text.floor_char_boundary((start + 64 * 1024).min(text.len()));
+            starts.extend(
+                text[start..end]
+                    .match_indices('\n')
+                    .map(|(i, _)| (start + i + 1) as u32),
+            );
+            start = end;
+        }
+        Ok(Some(Self {
+            starts: Arc::new(LineStarts::Locator(starts.into_boxed_slice())),
+        }))
     }
 
     pub(super) fn offset(&self, text: &str, position: Position) -> Option<usize> {
         let line = position.line as usize;
-        let start = *self.starts.get(line)?;
-        let end = self
-            .starts
-            .get(line + 1)
-            .map_or(text.len(), |next| next - 1);
+        let at = |i: usize| match self.starts.as_ref() {
+            LineStarts::Editable(starts) => starts.get(i).copied(),
+            LineStarts::Locator(starts) => starts.get(i).map(|&v| v as usize),
+        };
+        let start = at(line)?;
+        let end = at(line + 1).map_or(text.len(), |next| next - 1);
         let content = &text[start..end];
         let content = content.strip_suffix('\r').unwrap_or(content);
         let character = position.character as usize;
@@ -1476,8 +1541,16 @@ impl LineIndex {
     }
 
     pub(super) fn point(&self, offset: usize) -> Point {
-        let line = self.starts.partition_point(|start| *start <= offset) - 1;
-        Point::new(line, offset - self.starts[line])
+        match self.starts.as_ref() {
+            LineStarts::Editable(starts) => {
+                let line = starts.partition_point(|start| *start <= offset) - 1;
+                Point::new(line, offset - starts[line])
+            }
+            LineStarts::Locator(starts) => {
+                let line = starts.partition_point(|start| *start as usize <= offset) - 1;
+                Point::new(line, offset - starts[line] as usize)
+            }
+        }
     }
 
     pub(super) fn position(&self, text: &str, offset: usize) -> Position {
@@ -1485,16 +1558,26 @@ impl LineIndex {
     }
 
     pub(super) fn edit(&mut self, start: usize, end: usize, inserted: &str) {
-        let first = self.starts.partition_point(|offset| *offset <= start);
-        let last = self.starts.partition_point(|offset| *offset <= end);
+        if let LineStarts::Locator(starts) = self.starts.as_ref() {
+            self.starts = Arc::new(LineStarts::Editable(
+                starts.iter().map(|&offset| offset as usize).collect(),
+            ));
+        }
+        let LineStarts::Editable(starts) = self.starts.as_ref() else {
+            unreachable!()
+        };
+        let first = starts.partition_point(|offset| *offset <= start);
+        let last = starts.partition_point(|offset| *offset <= end);
         // 不改变行首偏移时，共享已有的行索引。
         if first == last
-            && (end - start == inserted.len() || last == self.starts.len())
+            && (end - start == inserted.len() || last == starts.len())
             && !inserted.contains('\n')
         {
             return;
         }
-        let starts = Arc::make_mut(&mut self.starts);
+        let LineStarts::Editable(starts) = Arc::make_mut(&mut self.starts) else {
+            unreachable!()
+        };
         for offset in &mut starts[last..] {
             *offset = *offset - (end - start) + inserted.len();
         }
@@ -1536,13 +1619,32 @@ pub(super) fn function_at(source: &Source, origin: Range) -> Option<Node<'_>> {
 }
 
 pub(super) fn node_at_range(source: &Source, range: Range) -> Option<Node<'_>> {
-    let start = source.lines.offset(&source.text, range.start)?;
-    let end = source.lines.offset(&source.text, range.end)?;
-    let node = source
-        .tree
-        .root_node()
-        .descendant_for_byte_range(start, end)?;
-    (node.byte_range() == (start..end)).then_some(node)
+    source
+        .lines
+        .node_at_range(&source.tree, &source.text, range)
+}
+
+impl LineIndex {
+    pub(super) fn heap_weight(&self) -> usize {
+        match self.starts.as_ref() {
+            LineStarts::Editable(starts) => starts.capacity() * size_of::<usize>(),
+            LineStarts::Locator(starts) => {
+                size_of_val(starts.as_ref()) + size_of::<LineStarts>() + 2 * size_of::<usize>()
+            }
+        }
+    }
+
+    pub(super) fn node_at_range<'a>(
+        &self,
+        tree: &'a Tree,
+        text: &str,
+        range: Range,
+    ) -> Option<Node<'a>> {
+        let start = self.offset(text, range.start)?;
+        let end = self.offset(text, range.end)?;
+        let node = tree.root_node().descendant_for_byte_range(start, end)?;
+        (node.byte_range() == (start..end)).then_some(node)
+    }
 }
 
 #[cfg(test)]
@@ -1781,8 +1883,8 @@ mod tests {
         lines.edit(7, 7, "😀");
         assert!(Arc::ptr_eq(&lines.starts, &original.starts));
         lines.edit(0, 1, "\n");
-        assert_eq!(*lines.starts, [0, 1, 4]);
-        assert_eq!(*original.starts, [0, 4]);
+        assert_eq!(*lines.starts, LineStarts::Editable(vec![0, 1, 4]));
+        assert_eq!(*original.starts, LineStarts::Editable(vec![0, 4]));
     }
 
     #[test]

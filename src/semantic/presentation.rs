@@ -56,6 +56,32 @@ pub(super) fn documentation(declaration: Node<'_>, text: &str) -> String {
         upper = upper_comments(group, text);
     }
 
+    join_comments(upper, inline_comments(declaration, group, text))
+}
+
+// A batch of specs from one declaration can share the fallback comment.
+// Spec comments take priority and trailing text remains specific to each spec.
+pub(super) fn grouped_documentation(
+    declaration: Node<'_>,
+    text: &str,
+    fallback: &mut Option<std::sync::Arc<str>>,
+) -> std::sync::Arc<str> {
+    let group = declaration_group(declaration);
+    let upper = upper_comments(declaration, text);
+    let inline = inline_comments(declaration, group, text);
+    if upper.is_empty()
+        && let Some(group) = group
+    {
+        let shared = fallback.get_or_insert_with(|| upper_comments(group, text).into());
+        if inline.is_empty() {
+            return shared.clone();
+        }
+        return join_comments(shared.to_string(), inline).into();
+    }
+    join_comments(upper, inline).into()
+}
+
+fn inline_comments<'a>(declaration: Node<'a>, group: Option<Node<'a>>, text: &str) -> String {
     // In a single-spec declaration the trailing comment may be a sibling of
     // the declaration instead of the spec. A closing ')' belongs to the group.
     let tail = group
@@ -65,6 +91,10 @@ pub(super) fn documentation(declaration: Node<'_>, text: &str) -> String {
     if inline.is_empty() && tail != declaration {
         inline = trailing_comments(tail, text);
     }
+    inline
+}
+
+fn join_comments(upper: String, inline: String) -> String {
     [upper, inline]
         .into_iter()
         .filter(|part| !part.is_empty())

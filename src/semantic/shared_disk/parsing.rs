@@ -147,16 +147,22 @@ impl SharedDiskCache {
             let mut slot = None;
             let request = {
                 let mut parsed = self.parsed.lock().unwrap();
-                parsed.request_declarations(key, &self.wake.0, DeclarationProducer::Stub, || {
-                    // The implementation worker already has a parser. Avoid a
-                    // second worker dispatch for a bounded source, while
-                    // keeping shared flights and cancellable joins.
-                    if inline {
-                        Ok(())
-                    } else {
-                        self.reserve_for(cancelled, &mut slot)
-                    }
-                })
+                parsed.request_declarations(
+                    path,
+                    key,
+                    &self.wake.0,
+                    DeclarationProducer::Stub,
+                    || {
+                        // The implementation worker already has a parser. Avoid a
+                        // second worker dispatch for a bounded source, while
+                        // keeping shared flights and cancellable joins.
+                        if inline {
+                            Ok(())
+                        } else {
+                            self.reserve_for(cancelled, &mut slot)
+                        }
+                    },
+                )
             };
             request.trace(Artifact::Declarations);
             match request {
@@ -192,7 +198,7 @@ impl SharedDiskCache {
             let mut slot = None;
             let request = {
                 let mut parsed = self.parsed.lock().unwrap();
-                parsed.request_full(&key, &self.wake.0, || {
+                parsed.request_full(path, &key, &self.wake.0, || {
                     self.reserve_for(cancelled, &mut slot)
                 })
             };
@@ -388,6 +394,13 @@ impl SharedDiskCache {
                 Some(source)
                     if has_reliable_package_scope(source.tree.root_node(), Some(&SHARED_LOAD))? =>
                 {
+                    // The verified elided tree is about to be discarded. Preserve
+                    // only its syntax, never the source or the declaration index.
+                    if source.text.len() >= LARGE_DECLARATION_ITEM_BYTES
+                        && let Some(ticket) = ticket
+                    {
+                        self.remember_doc_syntax(ticket, &source);
+                    }
                     trace::measure(trace, FlightPhase::Index, None, || {
                         self.collect_declarations(path, &IndexedSource::new(source, None))
                     })
@@ -437,7 +450,7 @@ impl SharedDiskCache {
             let full = cached.or_else(|| loads.full.as_ref()?.completed());
             let fallback_trace = if full.is_none() {
                 *owner = DeclarationProducer::Full;
-                let flight = Flight::traced(&self.wake.0, Artifact::FullAst);
+                let flight = Flight::traced(&self.wake.0, Artifact::FullAst, path);
                 let trace = flight.trace;
                 loads.full = Some(Arc::new(flight));
                 trace
@@ -537,7 +550,7 @@ impl SharedDiskCache {
                 None => {
                     loads.declarations = Some((
                         DeclarationProducer::Full,
-                        Arc::new(Flight::traced(&self.wake.0, Artifact::Declarations)),
+                        Arc::new(Flight::traced(&self.wake.0, Artifact::Declarations, path)),
                     ))
                 }
             }
@@ -730,7 +743,10 @@ impl SharedDiskCache {
                 object: telemetry::object_key(&path_key(path)),
                 weight,
                 limit,
-                size: telemetry::RejectionSize::SourceCapacity(0),
+                size: telemetry::RejectionSize::Declarations {
+                    source_capacity: 0,
+                    parts: core,
+                },
                 largest,
                 flight_id: trace.map(FlightTrace::id),
             });
@@ -739,12 +755,17 @@ impl SharedDiskCache {
                 "cache": "large_declarations",
                 "reason": "oversized_reject",
                 "count": 1,
+                "flight_id": trace.map(FlightTrace::id),
                 "document": telemetry::path_key(&path_key(path)),
                 "weight_bytes": weight,
                 "limit_bytes": limit,
                 "weight_parts": {
                     "source_capacity": 0,
                     "file_index": core.index,
+                    "symbols": core.symbols,
+                    "completion_metadata": core.completion_metadata,
+                    "export_names": core.export_names,
+                    "other_index": core.other_index,
                     "other_declarations": core.remaining,
                     "cache_key": key,
                 },
@@ -756,6 +777,7 @@ impl SharedDiskCache {
 impl Parsed {
     pub(super) fn request_declarations(
         &mut self,
+        path: &Path,
         key: &ContentKey,
         wake: &Sender<()>,
         producer: DeclarationProducer,
@@ -774,7 +796,7 @@ impl Parsed {
         if let Some(pending) = self.busy().or_else(|| admit().err()) {
             return SourceRequest::Busy(pending);
         }
-        let flight = Arc::new(Flight::traced(wake, Artifact::Declarations));
+        let flight = Arc::new(Flight::traced(wake, Artifact::Declarations, path));
         self.loading.entry(key.clone()).or_default().declarations =
             Some((producer, flight.clone()));
         SourceRequest::Produce(flight)
@@ -782,6 +804,7 @@ impl Parsed {
 
     pub(super) fn request_full(
         &mut self,
+        path: &Path,
         key: &ContentKey,
         wake: &Sender<()>,
         admit: impl FnOnce() -> Result<(), SharedLoadPending>,
@@ -796,13 +819,13 @@ impl Parsed {
             return SourceRequest::Busy(pending);
         }
         let provide_declarations = self.declarations.peek(key).is_none();
-        let full = Arc::new(Flight::traced(wake, Artifact::FullAst));
+        let full = Arc::new(Flight::traced(wake, Artifact::FullAst, path));
         let loads = self.loading.entry(key.clone()).or_default();
         loads.full = Some(full.clone());
         if provide_declarations && loads.declarations.is_none() {
             loads.declarations = Some((
                 DeclarationProducer::Full,
-                Arc::new(Flight::traced(wake, Artifact::Declarations)),
+                Arc::new(Flight::traced(wake, Artifact::Declarations, path)),
             ));
         }
         SourceRequest::Produce(full)

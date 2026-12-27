@@ -15,7 +15,8 @@ pub(super) struct FlightTrace {
     artifact: Artifact,
     operation: Operation,
     started: Option<Instant>,
-    object: Option<u64>,
+    object: u64,
+    producer: Option<telemetry::Context>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,23 +35,23 @@ impl Operation {
 }
 
 impl FlightTrace {
-    pub(super) fn new(artifact: Artifact, operation: Operation) -> Option<Self> {
+    pub(super) fn new(artifact: Artifact, operation: Operation, path: &Path) -> Option<Self> {
         telemetry::enabled().then(|| Self {
             id: NEXT_FLIGHT.fetch_add(1, Ordering::Relaxed),
             artifact,
             operation,
             started: telemetry::cache_summary().map(|_| Instant::now()),
-            object: None,
+            object: telemetry::object_key(&path_key(path)),
+            producer: telemetry::flight_context(),
         })
-    }
-
-    pub(super) fn with_object(mut self, path: &Path) -> Self {
-        self.object = Some(telemetry::object_key(&path_key(path)));
-        self
     }
 
     pub(super) fn id(self) -> u64 {
         self.id
+    }
+
+    pub(super) fn producer_req_id(self) -> Option<serde_json::Value> {
+        self.producer.map(telemetry::Context::req_id)
     }
 
     pub(super) fn completed(self) {
@@ -61,6 +62,7 @@ impl FlightTrace {
                 self.operation.name(),
                 started.elapsed(),
                 self.object,
+                self.producer,
             );
         }
     }
@@ -71,7 +73,7 @@ impl FlightTrace {
         } else if telemetry::verbose() {
             telemetry::event!("presentation_admission", {
                 "flight_id": self.id, "outcome": outcome.name(),
-                "object": self.object.map(telemetry::object_hash),
+                "object": telemetry::object_hash(self.object),
             });
         }
     }
@@ -83,10 +85,11 @@ impl FlightTrace {
         parse_mode: Option<&'static str>,
     ) {
         if let Some(summary) = telemetry::cache_summary() {
-            summary.phase(self.artifact, phase);
+            summary.phase(self.artifact, phase, duration_ms);
         } else if telemetry::verbose() {
             telemetry::event!("shared_disk_flight", {
                 "flight_id": self.id, "artifact": self.artifact.name(), "phase": phase.name(),
+                "object": telemetry::object_hash(self.object),
                 "operation": self.operation.name(),
                 "duration_ms": duration_ms, "parse_mode": parse_mode,
             });
@@ -95,10 +98,11 @@ impl FlightTrace {
 
     pub(super) fn handoff(self, producer: Self) {
         if let Some(summary) = telemetry::cache_summary() {
-            summary.phase(self.artifact, FlightPhase::Handoff);
+            summary.phase(self.artifact, FlightPhase::Handoff, 0.0);
         } else if telemetry::verbose() {
             telemetry::event!("shared_disk_flight", {
                 "flight_id": self.id, "artifact": self.artifact.name(), "phase": "handoff",
+                "object": telemetry::object_hash(self.object),
                 "operation": self.operation.name(),
                 "producer_flight_id": producer.id,
             });
@@ -106,11 +110,18 @@ impl FlightTrace {
     }
 
     pub(super) fn wait(self, start: Option<Instant>, outcome: WaitOutcome) {
+        if matches!(self.artifact, Artifact::Declarations)
+            && let Some(start) = start
+        {
+            telemetry::declaration_wait(self.id, self.object, self.producer, start, outcome);
+        }
         if let Some(summary) = telemetry::cache_summary() {
             summary.wait(self.artifact, outcome);
         } else if let Some(start) = start {
             telemetry::event!("shared_disk_wait", {
                 "flight_id": self.id, "artifact": self.artifact.name(),
+                "object": telemetry::object_hash(self.object),
+                "producer_req_id": self.producer.map(telemetry::Context::req_id),
                 "operation": self.operation.name(),
                 "wait_ms": telemetry::elapsed(start), "outcome": outcome.name(),
             });
@@ -123,6 +134,7 @@ impl FlightTrace {
         }
         let mut fields = serde_json::json!({
             "flight_id": self.id, "artifact": self.artifact.name(),
+            "object": telemetry::object_hash(self.object),
             "operation": self.operation.name(), "phase": "cache_stats",
         });
         stats.add_fields(&mut fields);
@@ -136,7 +148,7 @@ pub(super) fn measure<T>(
     parse_mode: Option<&'static str>,
     run: impl FnOnce() -> T,
 ) -> T {
-    let start = trace.and_then(|_| verbose_now());
+    let start = trace.map(|_| Instant::now());
     let result = run();
     if let Some(trace) = trace {
         trace.phase(phase, start.map_or(0.0, telemetry::elapsed), parse_mode);
@@ -154,6 +166,9 @@ pub(super) fn lookup(
     trace: Option<FlightTrace>,
 ) {
     telemetry::disk_lookup(artifact, outcome);
+    if matches!(artifact, Artifact::Declarations) {
+        telemetry::declaration_lookup(outcome, trace.map(FlightTrace::id));
+    }
     if let Some(trace) = trace
         && telemetry::verbose()
     {
@@ -165,6 +180,8 @@ pub(super) fn lookup(
                 telemetry::DiskLookup::Join => "join",
             },
             "flight_id": trace.id,
+            "object": telemetry::object_hash(trace.object),
+            "producer_req_id": trace.producer.map(telemetry::Context::req_id),
             "operation": trace.operation.name(),
         });
     }

@@ -49,6 +49,14 @@ impl Default for PresentationCache {
 }
 
 impl PresentationCache {
+    pub(super) fn cached_display(
+        &mut self,
+        text: &NavigationText,
+    ) -> Option<Arc<SharedPresentation>> {
+        let key = presentation_key(&ContentKey::new(text), text.read_ticket.as_ref())?;
+        self.cached.get(&key).cloned()
+    }
+
     pub(super) fn set_overlay(
         &mut self,
         path: &Path,
@@ -83,8 +91,7 @@ impl PresentationCache {
         if let Err(pending) = reserve() {
             return SourceRequest::Busy(pending);
         }
-        let trace = FlightTrace::new(Artifact::Presentation, Operation::Source)
-            .map(|trace| trace.with_object(path));
+        let trace = FlightTrace::new(Artifact::Presentation, Operation::Source, path);
         let flight = Arc::new(Flight::with_trace(Some(wake.clone()), trace));
         self.loading.insert(key.clone(), flight.clone());
         SourceRequest::Produce(flight)
@@ -378,7 +385,7 @@ impl SharedDiskCache {
         self.can_document_recovery(&ContentKey::new(text), foreground)
     }
 
-    fn can_document_recovery(&self, key: &ContentKey, foreground: bool) -> Result<bool> {
+    pub(super) fn can_document_recovery(&self, key: &ContentKey, foreground: bool) -> Result<bool> {
         let parsed = if foreground {
             self.parsed.foreground()?
         } else {
@@ -387,15 +394,14 @@ impl SharedDiskCache {
         Ok(parsed.cached.peek(key).is_some() || parsed.declarations.peek(key).is_some())
     }
 
-    pub(in crate::semantic) fn completion_doc_syntax(
+    pub(super) fn completion_doc_syntax(
         &self,
         parser: &mut Parser,
         path: &Path,
         text: &NavigationText,
         cached: Option<Rc<IndexedSource>>,
-        prepared: bool,
         cancelled: Option<&AtomicBool>,
-    ) -> Result<Option<Rc<IndexedSource>>> {
+    ) -> Result<(Rc<IndexedSource>, bool)> {
         let cancelled = cancelled.unwrap_or(&SHARED_LOAD);
         check_cancelled(cancelled)?;
         if let Some(source) = cached {
@@ -404,20 +410,20 @@ impl SharedDiskCache {
                 && !root.has_error()
                 && has_reliable_package_scope(root, Some(cancelled))?
             {
-                return Ok(Some(source));
+                return Ok((source, false));
             }
         }
         if let Some(full) = self.cached_parse(path, text) {
-            return Ok(Some(Rc::new(full.into_indexed())));
+            return Ok((Rc::new(full.into_indexed()), false));
         }
 
+        #[cfg(test)]
+        self.test_event(&path_key(path), CacheEvent::DocParse);
         let (source, recovered) =
             self.parse_presentation_syntax(parser, path, text.text.clone(), cancelled)?;
-        if recovered && !prepared && !self.can_document_recovery(&ContentKey::new(text), false)? {
-            return Ok(None);
-        }
         check_cancelled(cancelled)?;
-        Ok(Some(Rc::new(source)))
+        // Each subscriber must check the recovery proof at delivery time.
+        Ok((Rc::new(source), recovered))
     }
 
     pub(in crate::semantic) fn source_presentation(
@@ -967,7 +973,7 @@ mod tests {
             .parsed
             .lock()
             .unwrap()
-            .request_declarations(&old_key, &cache.wake.0, producer, || Ok(()))
+            .request_declarations(&path, &old_key, &cache.wake.0, producer, || Ok(()))
         else {
             panic!("first overlay declaration request must produce");
         };
@@ -1446,11 +1452,22 @@ mod tests {
             "package sample\nvar =\n\n// Show is documented.\nvar Show int\n",
         );
         let cache = SharedDiskCache::default();
+        cache.force_export_slices(true);
         let mut parser = super::super::tests::parser();
         let text = cache.read(&file, None, None).unwrap();
         assert!(
             cache
-                .completion_doc_syntax(&mut parser, &file, &text, None, false, None)
+                .eager_completion_doc(
+                    &file,
+                    &text,
+                    Range::new(
+                        lsp_types::Position::new(4, 4),
+                        lsp_types::Position::new(4, 8)
+                    ),
+                    None,
+                    false,
+                    None
+                )
                 .unwrap()
                 .is_none()
         );
@@ -1463,6 +1480,19 @@ mod tests {
                 .can_document_presentation(&text, &display, false)
                 .unwrap()
         );
+        assert!(
+            cache
+                .eager_completion_doc(
+                    &file,
+                    &text,
+                    Range::new(Position::new(4, 4), Position::new(4, 8)),
+                    None,
+                    false,
+                    None
+                )
+                .unwrap()
+                .is_none()
+        );
 
         cache
             .load_declarations(&mut parser, &file, Some(text.clone()), None, None)
@@ -1474,11 +1504,183 @@ mod tests {
         );
         assert!(
             cache
-                .completion_doc_syntax(&mut parser, &file, &text, None, false, None)
+                .eager_completion_doc(
+                    &file,
+                    &text,
+                    Range::new(
+                        lsp_types::Position::new(4, 4),
+                        lsp_types::Position::new(4, 8)
+                    ),
+                    None,
+                    false,
+                    None
+                )
                 .unwrap()
                 .is_some()
         );
         assert_eq!(cache.presentation_builds(&file), 1);
+    }
+
+    #[test]
+    fn doc_syntax_is_bounded_and_does_not_keep_disk_source_alive() {
+        let project = TestProject::new();
+        let file = project.write("revision.go", "package sample\n");
+        let cache = SharedDiskCache::default();
+        let range = Range::new(Position::new(2, 4), Position::new(2, 9));
+        for i in 0..20 {
+            let comment = format!("Value {i:02}");
+            fs::write(
+                &file,
+                format!("package sample\n// {comment}\nvar Value int\n"),
+            )
+            .unwrap();
+            let text = cache.read(&file, None, None).unwrap();
+            let weak = Arc::downgrade(&text.text);
+            let doc = cache
+                .eager_completion_doc(&file, &text, range, None, false, None)
+                .unwrap();
+            assert_eq!(doc.as_deref(), Some(comment.as_str()));
+            drop(text);
+            cache.invalidate_disk_change(&path_key(&file), true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while weak.strong_count() != 0 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert_eq!(weak.strong_count(), 0);
+        }
+        let [(syntax, tree_bytes), (docs, doc_bytes)] = cache.doc_cache_usage();
+        assert_eq!((syntax, docs), (16, 20));
+        assert!(tree_bytes < 80 * 1024 * 1024 && doc_bytes < 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn single_targets_match_the_full_projection_and_reuse_verified_results() {
+        let project = TestProject::new();
+        let code = concat!(
+            "package sample\n",
+            "// Grouped constants.\nconst (\n A = 1 // a tail\n // B only.\n B = 2\n)\n",
+            "// Grouped variables.\nvar (\n C, D = A, B\n // E only.\n E int // e tail\n)\n",
+            "// Grouped types.\ntype (\n F = int\n // G only.\n G struct {\n",
+            " // Embedded.\n F\n /* 😀 */ 字段 int // 中文\n }\n)\n",
+            "// Detached.\n\nvar NoDoc int\n",
+            "// Deprecated: use G.\n//go:noinline\nfunc Example(\n arg F,\n) G { return G{} }\n",
+            "/* A long\n block. */\nvar Wide = 0 // end\n",
+            "type Interface interface {\n // Do something.\n Do()\n}\n",
+            "// Method.\nfunc (G) Method() {}\n",
+        );
+        let file = project.write("doc.go", code);
+        let cache = SharedDiskCache::default();
+        let mut parser = super::super::tests::parser();
+        let text = cache.read(&file, None, None).unwrap();
+        let reference = SharedDiskCache::default()
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .unwrap();
+        let get = |range| {
+            cache
+                .eager_completion_doc(&file, &text, range, None, false, None)
+                .unwrap()
+        };
+        assert!(reference.presentation.len() >= 14);
+        for (&range, entry) in &reference.presentation {
+            assert_eq!(get(range), entry.documentation, "{range:?}");
+        }
+        let total = reference.presentation.len();
+        assert_eq!(cache.doc_counts(&file), (1, total));
+        assert_eq!(cache.projection_counts(&file), (0, 0));
+        assert_eq!(cache.presentation_builds(&file), 0);
+        let (_, stats) = telemetry::capture_shared_disk_stats(|| {
+            for (&range, entry) in &reference.presentation {
+                assert_eq!(get(range), entry.documentation, "{range:?}");
+            }
+        });
+        let mut fields = serde_json::json!({});
+        stats.add_fields(&mut fields);
+        assert_eq!(
+            fields["shared_disk"]["completion_docs"]["target_hit"],
+            total
+        );
+        assert_eq!(cache.doc_counts(&file), (1, total));
+        // A use inside a documented spec must not inherit the spec's docs.
+        let use_of_a = Range::new(Position::new(9, 8), Position::new(9, 9));
+        assert_eq!(&code.lines().nth(9).unwrap()[8..9], "A");
+        assert!(get(use_of_a).is_none());
+        let before = cache.doc_counts(&file);
+        cache
+            .presentation_snapshot(&mut parser, &file, &text, None)
+            .unwrap();
+        cache.clear_completion_docs();
+        for (&range, entry) in &reference.presentation {
+            assert_eq!(get(range), entry.documentation, "{range:?}");
+        }
+        assert_eq!(cache.doc_counts(&file), before);
+    }
+
+    #[test]
+    fn cancellation_does_not_publish_a_target_or_poison_another_subscriber() {
+        for sliced in [false, true] {
+            cancelled_target_with_rewrite(sliced);
+        }
+    }
+
+    fn cancelled_target_with_rewrite(sliced: bool) {
+        let project = TestProject::new();
+        let file = project.write("cancel.go", "package sample\n// Old doc.\nvar Value int\n");
+        let cache = SharedDiskCache::default();
+        cache.force_export_slices(sliced);
+        let parses = usize::from(!sliced);
+        let text = cache.read(&file, None, None).unwrap();
+        let range = Range::new(Position::new(2, 4), Position::new(2, 9));
+        let key = (text.read_ticket.as_ref().unwrap().source_revision(), range);
+        let (entered, started) = bounded(1);
+        let (release, blocked) = bounded(1);
+        let limit = Duration::from_secs(10);
+        cache.set_hook(Some(Arc::new(move |_, event| {
+            if event == CacheEvent::DocBuild {
+                let _ = entered.try_send(());
+                let _ = blocked.recv_timeout(limit);
+            }
+        })));
+        let pending = cache
+            .request_doc(&file, &text, &key, None, None, None)
+            .unwrap();
+        let SourceRequest::Produce(flight) = pending else {
+            panic!("expected cold production")
+        };
+        started.recv_timeout(limit).unwrap();
+        let other = cache
+            .request_doc(&file, &text, &key, None, None, None)
+            .unwrap();
+        let SourceRequest::Join(joined) = other else {
+            panic!("expected a join")
+        };
+        assert!(Arc::ptr_eq(&flight, &joined));
+        assert!(flight.wait(Some(&AtomicBool::new(true))).is_err());
+        cache.set_hook(None);
+        release.send(()).unwrap();
+        let doc = joined.wait(Some(&SHARED_LOAD)).unwrap();
+        assert!(!cache.has_completion_doc(&key));
+        let delivered = cache.deliver_doc(&text, key, doc, false, false).unwrap();
+        assert_eq!(delivered.as_deref(), Some("Old doc."));
+        assert_eq!(cache.doc_counts(&file), (parses, 1));
+
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "package sample\n// New doc.\nvar Value int\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        cache.invalidate_disk_change(&path_key(&file), true);
+        let new = cache.read(&file, None, None).unwrap();
+        let get =
+            |cancelled| cache.eager_completion_doc(&file, &new, range, None, false, cancelled);
+        let cancelled = AtomicBool::new(true);
+        assert!(get(Some(&cancelled)).is_err());
+        assert_eq!(cache.doc_counts(&file), (parses, 1));
+        assert_eq!(get(None).unwrap().as_deref(), Some("New doc."));
+        assert_eq!(cache.doc_counts(&file), (2 * parses, 2));
+        assert_eq!(cache.locator_builds(&file), 2 * usize::from(sliced));
     }
 
     #[test]
@@ -1488,29 +1690,19 @@ mod tests {
         let cache = SharedDiskCache::default();
         let mut parser = super::super::tests::parser();
         let old = cache.read(&file, None, None).unwrap();
-        let old_source = cache
-            .completion_doc_syntax(&mut parser, &file, &old, None, false, None)
-            .unwrap()
+        let (old_source, _) = cache
+            .completion_doc_syntax(&mut parser, &file, &old, None, None)
             .unwrap();
-        let repeated = cache
-            .completion_doc_syntax(
-                &mut parser,
-                &file,
-                &old,
-                Some(old_source.clone()),
-                false,
-                None,
-            )
-            .unwrap()
+        let (repeated, _) = cache
+            .completion_doc_syntax(&mut parser, &file, &old, Some(old_source.clone()), None)
             .unwrap();
         assert!(Rc::ptr_eq(&old_source, &repeated));
 
         fs::write(&file, "package sample\n// New doc.\nvar Value int\n").unwrap();
         cache.invalidate_disk_change(&path_key(&file), true);
         let new = cache.read(&file, None, None).unwrap();
-        let new_source = cache
-            .completion_doc_syntax(&mut parser, &file, &new, Some(old_source), false, None)
-            .unwrap()
+        let (new_source, _) = cache
+            .completion_doc_syntax(&mut parser, &file, &new, Some(old_source), None)
             .unwrap();
         assert!(new_source.text.contains("New doc."));
         assert!(
@@ -1520,7 +1712,6 @@ mod tests {
                     &file,
                     &new,
                     Some(new_source),
-                    false,
                     Some(&AtomicBool::new(true)),
                 )
                 .is_err()

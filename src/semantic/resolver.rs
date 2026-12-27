@@ -10,6 +10,7 @@ use anyhow::Result;
 use lsp_types::{Position, Range};
 use tree_sitter::Node;
 
+use super::completion::exports::{SliceTypes, Unproven};
 use super::implementation::method_sets::MethodReceiver;
 use super::index::{IndexReader, SourceRev};
 use super::inference_memo::{InferenceKey, InferenceMemo, InferenceMode, Lookup};
@@ -207,6 +208,7 @@ enum DeclarationSelection<'a> {
 pub(super) struct Resolver<'w, 'idx> {
     pub(super) workspace: &'w Workspace,
     pub(super) indexes: IndexReader<'idx>,
+    slice_types: Option<Box<SliceTypes>>,
     pub(super) inference_memo: InferenceMemo<'w>,
     symbols: Option<SymbolMemo<'w>>,
     completion_members: Option<CompletionMembers<'w>>,
@@ -243,6 +245,7 @@ impl<'w, 'idx> Resolver<'w, 'idx> {
         Self {
             workspace,
             indexes,
+            slice_types: None,
             inference_memo: InferenceMemo::new(),
             symbols: memoize_symbols.then(HashMap::new),
             completion_members: None,
@@ -999,6 +1002,12 @@ impl<'w> Resolver<'w, '_> {
         let mut declarations = BTreeMap::new();
         let local = !matches!(selection, DeclarationSelection::Exports(_))
             && package_identity(from) == package_identity(target);
+        let _import = (!local).then(|| {
+            crate::telemetry::declaration_scope(
+                crate::telemetry::DeclarationOrigin::ExistingImport,
+                false,
+            )
+        });
         let project = self.workspace.is_project_package(target);
         let can_prefilter = self.indexes.completion.is_some() && !target.load_error;
         let files = self.indexes.files(target);
@@ -1551,8 +1560,32 @@ impl<'w> Resolver<'w, '_> {
         package: &Package,
         name: &str,
     ) -> Result<Option<(PathBuf, TypeDetails)>> {
+        if let Some(slice) = &mut self.slice_types {
+            return slice.lookup(&mut self.indexes, package, name);
+        }
         self.indexes
             .type_details(package, name, self.workspace.is_project_package(package))
+    }
+
+    // Scope both the declaration lookup and the import environment to the
+    // candidate. Restore the normal resolver before any retry or error exit.
+    pub(super) fn with_slice_types<T>(
+        &mut self,
+        types: &mut Option<Box<SliceTypes>>,
+        build: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        debug_assert!(self.slice_types.is_none());
+        self.slice_types = types.take();
+        let result = build(self);
+        *types = self.slice_types.take();
+        result
+    }
+
+    pub(super) fn type_imports(&mut self, file: &Path) -> Result<&[Import]> {
+        match &self.slice_types {
+            Some(slice) => slice.imports(file),
+            None => Ok(&self.indexes.file_index(file)?.imports),
+        }
     }
 
     pub(super) fn type_resolution_epoch(&self) -> (u64, u64) {
@@ -1589,6 +1622,7 @@ impl<'w> Resolver<'w, '_> {
         &mut self,
         mut ty: TypeIdentity<'w>,
     ) -> Result<Option<TypeIdentity<'w>>> {
+        let mut seen = TypeExpansion::default();
         for _ in 0..MAX_TYPE_DEPTH {
             self.check_cancelled()?;
             if !matches!(ty.kind, TypeKind::Named { .. }) {
@@ -1600,22 +1634,63 @@ impl<'w> Resolver<'w, '_> {
             let Some(reference) = details.alias.or(details.underlying) else {
                 return Ok(Some(ty));
             };
-            let imports = &self.indexes.file_index(&file)?.imports;
-            let Some(mut underlying) = materialize_type(
-                self.workspace,
-                ty.package,
-                &file,
-                imports,
-                reference,
-                &substitutions,
-            ) else {
+            let Some(mut underlying) =
+                self.follow_type(&ty, &file, reference, &substitutions, &mut seen)?
+            else {
                 return Ok(None);
             };
             underlying.project_properties(&ty);
             ty = underlying;
         }
+        if self.slice_types.is_some() {
+            return Err(Unproven("type_depth_limit").into());
+        }
         self.inference_memo.transient();
         Ok(None)
+    }
+
+    fn follow_type(
+        &mut self,
+        ty: &TypeIdentity<'w>,
+        file: &Path,
+        reference: TypeRef,
+        substitutions: &Substitutions<'w>,
+        expansion: &mut TypeExpansion,
+    ) -> Result<Option<TypeIdentity<'w>>> {
+        if self.slice_types.is_some()
+            && let TypeKind::Named { name, arguments } = &ty.kind
+            && arguments.is_empty()
+        {
+            if expansion.seen.contains(name) {
+                return Err(Unproven("type_cycle").into());
+            }
+            expansion.seen.push(name.clone());
+        }
+        let workspace = self.workspace;
+        let cancelled = self.indexes.cancelled;
+        let underlying = materialize_bounded(
+            workspace,
+            ty.package,
+            file,
+            self.type_imports(file)?,
+            reference,
+            substitutions,
+            cancelled,
+            expansion,
+            0,
+        );
+        if underlying.is_none() {
+            self.check_cancelled()?;
+            if expansion.exhausted() {
+                self.inference_memo.transient();
+                if self.slice_types.is_some() {
+                    return Err(Unproven("type_expansion_limit").into());
+                }
+            } else if self.slice_types.is_some() {
+                return Err(Unproven("unresolved_underlying").into());
+            }
+        }
+        Ok(underlying)
     }
 
     pub(super) fn find_symbol(
@@ -1733,6 +1808,10 @@ impl<'w> Resolver<'w, '_> {
             self.check_cancelled()?;
             let index =
                 if receiver.is_none() && self.indexes.completion.is_some() && !package.load_error {
+                    let _origin = crate::telemetry::declaration_scope(
+                        crate::telemetry::DeclarationOrigin::TypeOrSymbol,
+                        matches!(files, PackageLookupFiles::All(_)),
+                    );
                     self.indexes.filtered_index(
                         file,
                         self.workspace.is_project_package(package),
@@ -1889,6 +1968,35 @@ impl<'w> Resolver<'w, '_> {
                     self.indexes.cancelled,
                 ) {
                     return self.infer_local(from, source, binding, depth);
+                }
+                if let Some(slice) = &self.slice_types {
+                    let call = expression
+                        .parent()
+                        .is_some_and(|node| node.kind() == "call_expression");
+                    let Some((symbol, operand)) =
+                        slice.initializer_binding(&mut self.indexes, from, name, call)?
+                    else {
+                        return Ok(None);
+                    };
+                    if operand.is_some() && depth > 0 {
+                        return Err(Unproven("untyped_value_init").into());
+                    }
+                    let source = operand.as_deref().unwrap_or(source);
+                    let resolved = ResolvedSymbol {
+                        package: from,
+                        file: source.path.clone(),
+                        symbol,
+                        receiver: None,
+                        method_receiver: None,
+                        completion_revision: None,
+                    };
+                    return self.symbol_type_with_imports(
+                        source,
+                        &resolved,
+                        name,
+                        depth + 1,
+                        Some(&source.imports),
+                    );
                 }
                 let Some(symbol) = self.find_symbol(from, name, None)? else {
                     return Ok(None);
@@ -2110,6 +2218,12 @@ impl<'w> Resolver<'w, '_> {
         result_index: usize,
     ) -> Result<Option<TypeIdentity<'w>>> {
         if result_index == 0 && untyped_default(initializer) == Some("string") {
+            if let Some(slice) = &self.slice_types {
+                return Ok(slice
+                    .initializer_binding(&mut self.indexes, from, "string", false)?
+                    .is_none()
+                    .then(|| TypeIdentity::named(from, "string")));
+            }
             self.builtin_type(from, "string")
         } else {
             self.infer_type(from, source, initializer, depth, result_index)
@@ -2663,6 +2777,7 @@ impl<'w> Resolver<'w, '_> {
         &mut self,
         mut ty: TypeIdentity<'w>,
     ) -> Result<Option<(TypeIdentity<'w>, PathBuf, TypeDetails, Substitutions<'w>)>> {
+        let mut expansion = TypeExpansion::default();
         for _ in 0..MAX_TYPE_DEPTH {
             self.check_cancelled()?;
             let Some((file, details, substitutions)) = self.type_context(&ty)? else {
@@ -2674,15 +2789,9 @@ impl<'w> Resolver<'w, '_> {
             let Some(reference) = details.alias.or(details.underlying) else {
                 return Ok(None);
             };
-            let imports = &self.indexes.file_index(&file)?.imports;
-            let Some(mut next) = materialize_type(
-                self.workspace,
-                ty.package,
-                &file,
-                imports,
-                reference,
-                &substitutions,
-            ) else {
+            let Some(mut next) =
+                self.follow_type(&ty, &file, reference, &substitutions, &mut expansion)?
+            else {
                 return Ok(None);
             };
             next.project_properties(&ty);
@@ -2885,6 +2994,7 @@ impl<'w> Resolver<'w, '_> {
         &mut self,
         mut ty: TypeIdentity<'w>,
     ) -> Result<Option<TypeIdentity<'w>>> {
+        let mut seen = TypeExpansion::default();
         for _ in 0..MAX_TYPE_DEPTH {
             self.check_cancelled()?;
             let TypeKind::Named { name, .. } = &ty.kind else {
@@ -2897,19 +3007,16 @@ impl<'w> Resolver<'w, '_> {
                 return Ok(Some(ty));
             };
             let substitutions = type_substitutions(&ty, &details.parameters, &[]);
-            let imports = &self.indexes.file_index(&file)?.imports;
-            let Some(mut underlying) = materialize_type(
-                self.workspace,
-                ty.package,
-                &file,
-                imports,
-                reference,
-                &substitutions,
-            ) else {
+            let Some(mut underlying) =
+                self.follow_type(&ty, &file, reference, &substitutions, &mut seen)?
+            else {
                 return Ok(None);
             };
             underlying.project_properties(&ty);
             ty = underlying;
+        }
+        if self.slice_types.is_some() {
+            return Err(Unproven("type_depth_limit").into());
         }
         self.inference_memo.transient();
         Ok(None)
@@ -3210,6 +3317,17 @@ impl<'w> Resolver<'w, '_> {
         name: &str,
         depth: usize,
     ) -> Result<Option<TypeIdentity<'w>>> {
+        self.symbol_type_with_imports(source, resolved, name, depth, None)
+    }
+
+    pub(super) fn symbol_type_with_imports(
+        &mut self,
+        source: &Source,
+        resolved: &ResolvedSymbol<'w>,
+        name: &str,
+        depth: usize,
+        imports: Option<&[Import]>,
+    ) -> Result<Option<TypeIdentity<'w>>> {
         match &resolved.symbol.kind {
             SymbolKind::Value(Some(reference)) => {
                 let addressable = resolved.symbol.addressable
@@ -3217,7 +3335,12 @@ impl<'w> Resolver<'w, '_> {
                         .receiver
                         .as_ref()
                         .is_none_or(|ty| ty.addressable || ty.pointers > 0);
-                self.type_from_symbol(resolved, reference.clone(), addressable)
+                self.type_from_symbol_with_imports(
+                    resolved,
+                    reference.clone(),
+                    addressable,
+                    imports,
+                )
             }
             SymbolKind::InferredValue {
                 initializer,
@@ -3260,13 +3383,14 @@ impl<'w> Resolver<'w, '_> {
                 }
                 Ok(ty)
             }
-            SymbolKind::Function(signature) => self.type_from_symbol(
+            SymbolKind::Function(signature) => self.type_from_symbol_with_imports(
                 resolved,
                 TypeRef {
                     pointers: 0,
                     kind: TypeRefKind::Function(signature.clone()),
                 },
                 false,
+                imports,
             ),
             SymbolKind::Type => {
                 let mut ty = TypeIdentity::named(resolved.package, name);
@@ -3283,6 +3407,16 @@ impl<'w> Resolver<'w, '_> {
         reference: TypeRef,
         addressable: bool,
     ) -> Result<Option<TypeIdentity<'w>>> {
+        self.type_from_symbol_with_imports(resolved, reference, addressable, None)
+    }
+
+    fn type_from_symbol_with_imports(
+        &mut self,
+        resolved: &ResolvedSymbol<'w>,
+        reference: TypeRef,
+        addressable: bool,
+        imports: Option<&[Import]>,
+    ) -> Result<Option<TypeIdentity<'w>>> {
         let substitutions = match resolved.receiver.as_ref().map(|receiver| &receiver.kind) {
             Some(TypeKind::Named { name, arguments }) if !arguments.is_empty() => {
                 let receiver = resolved.receiver.as_ref().expect("named receiver");
@@ -3298,12 +3432,15 @@ impl<'w> Resolver<'w, '_> {
             Some(TypeKind::Inline { substitutions, .. }) => substitutions.clone(),
             _ => Vec::new(),
         };
-        let index = self.indexes.file_index(&resolved.file)?;
+        let imports = match imports {
+            Some(imports) => imports,
+            None => &self.indexes.file_index(&resolved.file)?.imports,
+        };
         Ok(materialize_type(
             self.workspace,
             resolved.package,
             &resolved.file,
-            &index.imports,
+            imports,
             reference,
             &substitutions,
         )
@@ -3487,6 +3624,82 @@ pub(super) fn materialize_type<'w>(
     )
 }
 
+// Depth alone cannot bound A[T] -> B[Pair[T,T]]. Charge every copied
+// subtree before cloning and share the allowance across the complete chain.
+#[derive(Default)]
+struct TypeExpansion {
+    seen: Vec<String>,
+    nodes: std::cell::Cell<usize>,
+}
+
+impl TypeExpansion {
+    const LIMIT: usize = 4096;
+
+    fn exhausted(&self) -> bool {
+        self.nodes.get() > Self::LIMIT
+    }
+
+    fn charge(&self, depth: usize) -> Option<()> {
+        if depth >= 2 * MAX_TYPE_DEPTH || self.nodes.get() >= Self::LIMIT {
+            self.nodes.set(Self::LIMIT + 1);
+            return None;
+        }
+        self.nodes.set(self.nodes.get() + 1);
+        Some(())
+    }
+
+    fn copies(
+        &self,
+        substitutions: &[(String, Option<TypeIdentity<'_>>)],
+        depth: usize,
+    ) -> Option<()> {
+        for (_, ty) in substitutions {
+            match ty {
+                Some(ty) => self.copy(ty, depth)?,
+                None => self.charge(depth)?,
+            }
+        }
+        Some(())
+    }
+
+    fn copy(&self, ty: &TypeIdentity<'_>, depth: usize) -> Option<()> {
+        self.charge(depth)?;
+        let next = depth + 1;
+        match &ty.kind {
+            TypeKind::Named { arguments, .. } => {
+                for arg in arguments {
+                    match arg {
+                        Some(ty) => self.copy(ty, next)?,
+                        None => self.charge(next)?,
+                    }
+                }
+            }
+            TypeKind::Container(shape, _) => match shape.as_ref() {
+                Container::Map { key, value } => {
+                    self.copy(key, next)?;
+                    self.copy(value, next)?;
+                }
+                Container::Slice(t)
+                | Container::Channel { element: t, .. }
+                | Container::Array { element: t, .. } => self.copy(t, next)?,
+            },
+            TypeKind::Function {
+                substitutions,
+                method_receiver,
+                ..
+            } => {
+                self.copies(substitutions, next)?;
+                if let Some(receiver) = method_receiver {
+                    self.copy(receiver, next)?;
+                }
+            }
+            TypeKind::Inline { substitutions, .. } => self.copies(substitutions, next)?,
+            TypeKind::Parameter(_) => {}
+        }
+        Some(())
+    }
+}
+
 pub(super) fn materialize_type_cancellable<'w>(
     workspace: &'w Workspace,
     from: &'w Package,
@@ -3496,12 +3709,37 @@ pub(super) fn materialize_type_cancellable<'w>(
     substitutions: &[(String, Option<TypeIdentity<'w>>)],
     cancelled: Option<&AtomicBool>,
 ) -> Option<TypeIdentity<'w>> {
+    materialize_bounded(
+        workspace,
+        from,
+        file,
+        imports,
+        reference,
+        substitutions,
+        cancelled,
+        &TypeExpansion::default(),
+        0,
+    )
+}
+
+fn materialize_bounded<'w>(
+    workspace: &'w Workspace,
+    from: &'w Package,
+    file: &Path,
+    imports: &[Import],
+    reference: TypeRef,
+    substitutions: &[(String, Option<TypeIdentity<'w>>)],
+    cancelled: Option<&AtomicBool>,
+    expansion: &TypeExpansion,
+    depth: usize,
+) -> Option<TypeIdentity<'w>> {
+    expansion.charge(depth)?;
     let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed));
     if is_cancelled() {
         return None;
     }
     let resolve = |reference| {
-        materialize_type_cancellable(
+        materialize_bounded(
             workspace,
             from,
             file,
@@ -3509,6 +3747,8 @@ pub(super) fn materialize_type_cancellable<'w>(
             reference,
             substitutions,
             cancelled,
+            expansion,
+            depth + 1,
         )
     };
     let (package, kind) = match reference.kind {
@@ -3517,7 +3757,9 @@ pub(super) fn materialize_type_cancellable<'w>(
                 && let Some((_, argument)) =
                     substitutions.iter().find(|(name, _)| *name == named.name)
             {
-                let mut ty = argument.clone()?;
+                let argument = argument.as_ref()?;
+                expansion.copy(argument, depth)?;
+                let mut ty = argument.clone();
                 ty.pointers = ty.pointers.saturating_add(reference.pointers);
                 return Some(ty);
             }
@@ -3528,9 +3770,18 @@ pub(super) fn materialize_type_cancellable<'w>(
             let arguments = named
                 .arguments
                 .into_iter()
-                .take_while(|_| !is_cancelled())
-                .map(|arg| arg.and_then(resolve))
+                .take_while(|_| !is_cancelled() && !expansion.exhausted())
+                .map(|arg| match arg {
+                    Some(arg) => resolve(arg),
+                    None => {
+                        expansion.charge(depth + 1)?;
+                        None
+                    }
+                })
                 .collect();
+            if expansion.exhausted() || is_cancelled() {
+                return None;
+            }
             (
                 package,
                 TypeKind::Named {
@@ -3570,7 +3821,10 @@ pub(super) fn materialize_type_cancellable<'w>(
             TypeKind::Function {
                 file: file.to_owned(),
                 signature,
-                substitutions: substitutions.to_vec(),
+                substitutions: {
+                    expansion.copies(substitutions, depth + 1)?;
+                    substitutions.to_vec()
+                },
                 method_receiver: None,
             },
         ),
@@ -3579,7 +3833,10 @@ pub(super) fn materialize_type_cancellable<'w>(
             TypeKind::Inline {
                 file: file.to_owned(),
                 shape,
-                substitutions: substitutions.to_vec(),
+                substitutions: {
+                    expansion.copies(substitutions, depth + 1)?;
+                    substitutions.to_vec()
+                },
             },
         ),
     };
@@ -3841,6 +4098,36 @@ mod enumeration_tests {
 
     fn names<'a>(members: &'a [VisibleMember<'_>]) -> Vec<&'a str> {
         members.iter().map(|member| member.name.as_str()).collect()
+    }
+
+    #[test]
+    fn review_generic_doubling_stops_in_full_and_completion_resolvers() {
+        use std::fmt::Write;
+        let mut text = String::from("package sample\ntype Pair[X, Y any] struct{}\n");
+        for n in 0..24 {
+            writeln!(text, "type A{n}[T any] = A{}[Pair[T,T]]", n + 1).unwrap();
+        }
+        text.push_str("type A24[T any] = T\ntype Root = A0[int]\ntype Short = A23[int]\n");
+        with_resolver(&text, |resolver, package, _| {
+            assert!(
+                resolver
+                    .resolve_alias(TypeIdentity::named(package, "Root"))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                resolver
+                    .underlying_type(TypeIdentity::named(package, "Root"))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                resolver
+                    .resolve_alias(TypeIdentity::named(package, "Short"))
+                    .unwrap()
+                    .is_some()
+            );
+        });
     }
 
     #[test]

@@ -221,6 +221,14 @@ impl MemoType {
 }
 
 impl Expected {
+    pub(super) fn needs_methods(&self) -> bool {
+        !self.shape.methods.is_empty()
+    }
+
+    pub(super) fn callable(&self) -> bool {
+        self.shape.callable
+    }
+
     pub(super) fn accepts_nil(&self) -> bool {
         self.shape.nil && !self.shape.assertion
     }
@@ -284,9 +292,25 @@ impl Expected {
         source: &Source,
         resolved: &ResolvedSymbol<'w>,
         name: &str,
+        export: Option<&super::exports::CompletionExport>,
     ) -> Result<i32> {
         let _scoring = expected_weight_phase(ExpectedWeightPhase::Scoring);
         resolver.check_cancelled()?;
+        if let Some(export) = export {
+            // Use the same initializer resolver on the verified declaration
+            // slice. Do not publish a partial result in the full-path memo.
+            if export.default.is_none_or(|ty| ty == "bool")
+                && let Some(slice) = export.initializer.as_deref()
+                && let Some(ty) = resolver.symbol_type(slice, resolved, name, 0)?
+            {
+                return self.weight(resolver, &ty);
+            }
+            if let Some(default) = export.default {
+                let key = named_key("builtin", default);
+                return Ok(self.keys_weight(&key, Some(&key)));
+            }
+            return Ok(0);
+        }
         let SymbolKind::InferredValue {
             initializer,
             result_index,
@@ -750,10 +774,11 @@ fn build_type_key<'w>(
             method_receiver,
         } => {
             let cancelled = resolver.indexes.cancelled;
-            let imports = &resolver.indexes.file_index(&file)?.imports;
+            let workspace = resolver.workspace;
+            let imports = resolver.type_imports(&file)?;
             let parse = |reference: &Option<TypeRef>| {
                 materialize_type_cancellable(
-                    resolver.workspace,
+                    workspace,
                     ty.package,
                     &file,
                     imports,
@@ -814,12 +839,16 @@ pub(super) fn argument_or_result<'w>(
     file: &std::path::Path,
     substitutions: &Substitutions<'w>,
     reference: Option<&TypeRef>,
+    imports: Option<&[crate::semantic::source::Import]>,
 ) -> Result<Option<TypeIdentity<'w>>> {
     let Some(reference) = reference else {
         return Ok(None);
     };
     let cancelled = resolver.indexes.cancelled;
-    let imports = &resolver.indexes.file_index(file)?.imports;
+    let imports = match imports {
+        Some(imports) => imports,
+        None => &resolver.indexes.file_index(file)?.imports,
+    };
     let ty = materialize_type_cancellable(
         resolver.workspace,
         package,
@@ -1053,7 +1082,7 @@ fn call_arg_type<'w>(
                 .flatten()
         })
         .and_then(Option::as_ref);
-    argument_or_result(resolver, ty.package, &file, &substitutions, param)
+    argument_or_result(resolver, ty.package, &file, &substitutions, param, None)
 }
 
 pub(super) fn literal_type<'w>(

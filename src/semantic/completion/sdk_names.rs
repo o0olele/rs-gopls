@@ -92,6 +92,7 @@ pub(in crate::semantic) fn embed_directives(text: &str, start: usize) -> Option<
         text,
         offset: start,
         cancelled: None,
+        multiline_comment: false,
     };
     while let Some(token) = tokens.next_observing_comments(|offset, comment| {
         if let Some(arguments) = comment.strip_prefix("//go:embed")
@@ -332,6 +333,7 @@ pub(in crate::semantic) struct Tokens<'a> {
     text: &'a str,
     offset: usize,
     cancelled: Option<&'a AtomicBool>,
+    pub(super) multiline_comment: bool,
 }
 
 impl<'a> Tokens<'a> {
@@ -340,6 +342,7 @@ impl<'a> Tokens<'a> {
             text,
             offset: usize::from(text.starts_with('\u{feff}')) * 3,
             cancelled: None,
+            multiline_comment: false,
         }
     }
 
@@ -449,6 +452,7 @@ impl<'a> Tokens<'a> {
                     if self.end_of_line(&rest[..end])? == end {
                         continue;
                     }
+                    self.multiline_comment = true;
                     Token::Newline
                 }
                 b'`' => {

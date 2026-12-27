@@ -11,6 +11,7 @@ use crate::semantic::index::{DeclarationSummary, FileIndex, IndexedSource};
 use crate::semantic::resolver::untyped_default;
 use crate::semantic::source::{DiagnosticImport, EditorNames, Import, check_cancelled};
 use crate::symbols::{WorkspaceSymbolProjection, collect_workspace_symbol_projection};
+use crate::telemetry::DeclarationWeights;
 
 /// File declarations for the exact disk content or overlay syntax revision.
 /// Offsets refer to that input, including when function interiors were elided.
@@ -105,14 +106,14 @@ impl DeclarationCore {
         weights.index + weights.remaining
     }
 
-    pub(super) fn weights(&self) -> DeclarationWeights {
-        let index = size_of::<FileIndex>()
+    pub(in crate::semantic) fn weights(&self) -> DeclarationWeights {
+        let symbols = self.index.symbols.heap_weight();
+        let completion_metadata = self.index.completion.heap_weight();
+        let export_names = self.index.export_names.as_ref().map_or(0, |names| {
+            ARC_HEADER + size_of_val(names.as_ref()) + names.heap_weight()
+        });
+        let other_index = size_of::<FileIndex>()
             + ARC_HEADER
-            + self.index.symbols.heap_weight()
-            + self.index.completion.heap_weight()
-            + self.index.export_names.as_ref().map_or(0, |names| {
-                ARC_HEADER + size_of_val(names.as_ref()) + names.heap_weight()
-            })
             + self.index.package_name.as_ref().map_or(0, String::capacity)
             + self
                 .index
@@ -131,13 +132,15 @@ impl DeclarationCore {
                 ARC_HEADER + size_of::<WorkspaceSymbolProjection>() + projection.heap_weight()
             })
             + size_of_val(self.initializers.as_ref());
-        DeclarationWeights { index, remaining }
+        DeclarationWeights {
+            index: symbols + completion_metadata + export_names + other_index,
+            symbols,
+            completion_metadata,
+            export_names,
+            other_index,
+            remaining,
+        }
     }
-}
-
-pub(super) struct DeclarationWeights {
-    pub(super) index: usize,
-    pub(super) remaining: usize,
 }
 
 fn collect_initializers(

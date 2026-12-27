@@ -61,6 +61,15 @@ pub struct Client {
 
 impl Client {
     pub fn start(project: &Project, mode: Mode) -> Self {
+        Self::start_with_options(project, mode, json!({}), Value::Null)
+    }
+
+    pub fn start_with_options(
+        project: &Project,
+        mode: Mode,
+        mut caps: Value,
+        options: Value,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rs-gopls"));
         let gate = project.0.join("_gate");
         if gate.exists() {
@@ -100,7 +109,7 @@ impl Client {
             id: 0,
         };
         // Advertise Push even in Pull mode to exercise capability precedence.
-        let mut caps = json!({"textDocument": {"publishDiagnostics": {"versionSupport": true}}});
+        caps["textDocument"]["publishDiagnostics"] = json!({"versionSupport": true});
         if mode != Mode::Push {
             caps["textDocument"]["diagnostic"] = json!({});
             caps["workspace"] = json!({"diagnostics": {"refreshSupport": mode == Mode::Refresh}});
@@ -112,6 +121,7 @@ impl Client {
                 "rootUri": root.as_str(),
                 "workspaceFolders": [{"uri": root.as_str(), "name": "foo"}],
                 "capabilities": caps,
+                "initializationOptions": options,
             }),
         );
         let provider = &result["capabilities"]["diagnosticProvider"];
@@ -206,6 +216,10 @@ impl Client {
 
     pub fn finish(mut self) {
         self.request("shutdown", Value::Null);
+        self.exit_after_shutdown();
+    }
+
+    pub fn exit_after_shutdown(mut self) {
         self.notify("exit", Value::Null);
         let deadline = Instant::now() + TIMEOUT;
         loop {

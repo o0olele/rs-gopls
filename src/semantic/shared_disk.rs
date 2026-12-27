@@ -30,11 +30,14 @@ use crate::telemetry;
 use crate::workspace::{CancelToken, path_key};
 
 mod batch;
+mod completion_docs;
+pub(super) use completion_docs::EagerFileDocs;
 mod declarations;
 mod diagnostic_outlines;
 mod foreground;
 #[cfg(all(test, target_pointer_width = "64"))]
 mod large_core_tests;
+mod locators;
 mod package_views;
 mod parsing;
 mod persistent;
@@ -263,6 +266,8 @@ pub(super) struct SharedDiskCache {
     disk_generation: Arc<AtomicU64>,
     persistent_active: Arc<AtomicBool>,
     presentation: Arc<CacheLock<presentation::PresentationCache>>,
+    completion_docs: Arc<CacheLock<completion_docs::DocCache>>,
+    locators: Arc<Mutex<locators::LocatorCache>>,
     queue_wake: Arc<QueueWake>,
     builtin_paths: Arc<CacheLock<foreground::BuiltinPaths>>,
     package_views: Arc<CacheLock<package_views::PackageViews>>,
@@ -990,6 +995,11 @@ impl SharedDiskCache {
                 presentation::PresentationCache::default(),
                 &wake.0,
             )),
+            completion_docs: Arc::new(CacheLock::new(
+                completion_docs::DocCache::default(),
+                &wake.0,
+            )),
+            locators: Arc::default(),
             queue_wake: QueueWake::register(&wake.0),
             builtin_paths: Arc::new(CacheLock::new(foreground::BuiltinPaths::default(), &wake.0)),
             package_views: Arc::new(CacheLock::registry(package_views::PackageViews::default())),
@@ -1621,6 +1631,16 @@ impl SharedDiskCache {
         };
         let weight = entry.weight();
         if weight > LARGE_CORE_ITEM_BYTES {
+            #[cfg(test)]
+            {
+                let mut checks = self.checks.lock().unwrap();
+                let rejected = checks
+                    .large_core_rejections
+                    .entry(entry.ticket.key.clone())
+                    .or_default();
+                rejected.0 += 1;
+                rejected.1 = weight;
+            }
             Self::report_large_core_rejection(path, core, weight, trace);
             return None;
         }
@@ -2056,7 +2076,7 @@ impl SharedDiskCache {
         key: &Path,
         observation: FileObservation,
     ) -> Arc<ReadFlight> {
-        let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Text));
+        let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Text, key));
         files.loading.insert(
             key.to_owned(),
             FileLoad {
@@ -2566,17 +2586,17 @@ impl<T> Flight<T> {
         Self::with_trace(wake, None)
     }
 
-    fn traced(wake: &Sender<()>, artifact: Artifact) -> Self {
+    fn traced(wake: &Sender<()>, artifact: Artifact, path: &Path) -> Self {
         Self::with_trace(
             Some(wake.clone()),
-            FlightTrace::new(artifact, Operation::Source),
+            FlightTrace::new(artifact, Operation::Source, path),
         )
     }
 
-    fn validation(wake: &Sender<()>, artifact: Artifact) -> Self {
+    fn validation(wake: &Sender<()>, artifact: Artifact, path: &Path) -> Self {
         Self::with_trace(
             Some(wake.clone()),
-            FlightTrace::new(artifact, Operation::Validation),
+            FlightTrace::new(artifact, Operation::Validation, path),
         )
     }
 
@@ -2618,7 +2638,7 @@ impl<T: Clone> Flight<T> {
     }
 
     fn wait(&self, cancelled: Option<&AtomicBool>) -> Result<T> {
-        let start = self.trace.and_then(|_| trace::verbose_now());
+        let start = self.trace.map(|_| Instant::now());
         let result = self.wait_result(cancelled);
         if let Some(trace) = self.trace {
             let outcome = match &result {
@@ -3041,9 +3061,15 @@ type TestHook = Arc<dyn Fn(&Path, CacheEvent) + Send + Sync>;
 #[cfg(test)]
 #[derive(Default)]
 struct TestChecks {
+    slice_exports: Option<bool>,
+    locator_builds: HashMap<PathBuf, usize>,
+    locator_imports: HashMap<PathBuf, usize>,
+    locator_refs: HashMap<PathBuf, Weak<super::completion::exports::Locator>>,
     counts: HashMap<PathBuf, (usize, usize)>,
     projections: HashMap<PathBuf, (usize, usize)>,
     presentations: HashMap<PathBuf, usize>,
+    doc_counts: HashMap<PathBuf, (usize, usize)>,
+    large_core_rejections: HashMap<PathBuf, (usize, usize)>,
     hook: Option<TestHook>,
 }
 
@@ -3060,6 +3086,11 @@ pub(crate) enum CacheEvent {
     WaitDeclarations,
     DeclarationBuild,
     PresentationBuild,
+    DocParse,
+    DocBuild,
+    LocatorQueued,
+    LocatorBuild,
+    LocatorJoin,
     PackageIndexCollected,
 }
 
@@ -3090,6 +3121,26 @@ impl SharedDiskCache {
             .lock()
             .unwrap()
             .presentations
+            .get(&path_key(path))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(in crate::semantic) fn doc_counts(&self, path: &Path) -> (usize, usize) {
+        self.checks
+            .lock()
+            .unwrap()
+            .doc_counts
+            .get(&path_key(path))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(super) fn large_core_rejections(&self, path: &Path) -> (usize, usize) {
+        self.checks
+            .lock()
+            .unwrap()
+            .large_core_rejections
             .get(&path_key(path))
             .copied()
             .unwrap_or_default()
@@ -3147,6 +3198,11 @@ impl SharedDiskCache {
             }
             if event == CacheEvent::PresentationBuild {
                 *checks.presentations.entry(key.to_owned()).or_default() += 1;
+            }
+            if matches!(event, CacheEvent::DocParse | CacheEvent::DocBuild) {
+                let counts = checks.doc_counts.entry(key.to_owned()).or_default();
+                counts.0 += usize::from(event == CacheEvent::DocParse);
+                counts.1 += usize::from(event == CacheEvent::DocBuild);
             }
             checks.hook.clone()
         };
@@ -3500,7 +3556,10 @@ mod tests {
         }
 
         let project = TestProject::new();
-        let path = project.write("private-shared-disk-source.go", "package p\n");
+        let path = project.write(
+            "private-shared-disk-source.go",
+            "package p\nvar PrivateTelemetryFixture int\n",
+        );
         let log = project.root.join("shared-disk.jsonl");
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -3519,6 +3578,7 @@ mod tests {
         );
         let raw = fs::read_to_string(log).unwrap();
         assert!(!raw.contains("private-shared-disk-source"));
+        assert!(!raw.contains("PrivateTelemetryFixture"));
         let rows = raw
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -3608,14 +3668,30 @@ mod tests {
         assert_eq!(oversized["limit_bytes"], LARGE_CORE_ITEM_BYTES);
         assert!(weight > LARGE_CORE_ITEM_BYTES as u64);
         let parts = oversized["weight_parts"].as_object().unwrap();
-        assert_eq!(parts.len(), 4);
+        assert_eq!(parts.len(), 8);
         assert_eq!(parts["source_capacity"], 0);
-        assert!(parts["file_index"].as_u64().unwrap() > 0);
+        let sum = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| parts[*key].as_u64().unwrap())
+                .sum::<u64>()
+        };
+        assert!(parts["symbols"].as_u64().unwrap() > 0);
         assert_eq!(
-            parts
-                .values()
-                .map(|part| part.as_u64().unwrap())
-                .sum::<u64>(),
+            sum(&[
+                "symbols",
+                "completion_metadata",
+                "export_names",
+                "other_index"
+            ]),
+            parts["file_index"]
+        );
+        assert_eq!(
+            sum(&[
+                "source_capacity",
+                "file_index",
+                "other_declarations",
+                "cache_key"
+            ]),
             weight
         );
     }

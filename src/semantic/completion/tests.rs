@@ -18,6 +18,7 @@ use crate::workspace::Workspace;
 use super::cursor::{LiteralMode, Probe, Site};
 use super::*;
 
+mod perf_auto_import_resolve;
 mod perf_p0;
 mod perf_p1;
 mod perf_p1_imports;
@@ -4848,7 +4849,8 @@ fn lsp_completion_negotiates_capabilities_and_resolves_docs_detail_and_import_ed
     let resolved: CompletionItem =
         serde_json::from_value(rich.resolve(2, proposal).result.unwrap()).unwrap();
     assert_eq!(cache.projection_counts(&dep), core);
-    assert_eq!(cache.presentation_builds(&dep), display + 1);
+    assert_eq!(cache.presentation_builds(&dep), display);
+    assert_eq!(cache.doc_counts(&dep), (1, 1));
     assert_eq!(resolved.documentation, baseline_docs);
     assert_eq!(resolved.text_edit, proposal.text_edit);
     assert_eq!(resolved.filter_text, proposal.filter_text);
@@ -5015,7 +5017,8 @@ fn lsp_resolve_uses_inline_member_docs_and_rejects_a_changed_overlay() {
         serde_json::from_value(lsp.resolve(2, proposal).result.unwrap()).unwrap();
     assert_eq!(resolved.documentation, expected);
     assert_eq!(cache.projection_counts(&dep), core);
-    assert_eq!(cache.presentation_builds(&dep), display + 1);
+    assert_eq!(cache.presentation_builds(&dep), display);
+    assert_eq!(cache.doc_counts(&dep), (1, 1));
 
     lsp.running()
         .engine

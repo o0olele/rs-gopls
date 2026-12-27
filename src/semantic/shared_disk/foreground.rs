@@ -7,6 +7,7 @@ use std::sync::{LockResult, MutexGuard, PoisonError, TryLockError, TryLockResult
 use crate::go_environment::GoEnvironment;
 use crate::workspace::find_builtin_source;
 
+use super::completion_docs::{Doc, DocKey};
 use super::*;
 
 #[cfg(test)]
@@ -46,6 +47,12 @@ pub(in crate::semantic) struct DiskSourceRev {
     identity: (u64, u64, i64, i64),
     #[serde(with = "wire_integer")]
     fingerprint: u64,
+}
+
+impl DiskSourceRev {
+    pub(in crate::semantic) fn object_hash(&self) -> String {
+        telemetry::path_key(&self.key)
+    }
 }
 
 impl FileReadTicket {
@@ -111,6 +118,7 @@ pub(crate) struct QueryReadMemo {
     full: RefCell<HashMap<ContentKey, ReadState<Arc<IndexedSourceRevision>>>>,
     declarations: RefCell<HashMap<ContentKey, ReadState<Arc<SharedDeclarations>>>>,
     presentation: RefCell<HashMap<ContentKey, ReadState<Arc<SharedPresentation>>>>,
+    completion_docs: RefCell<HashMap<DocKey, ReadState<Doc>>>,
     display_verification: RefCell<HashMap<ProjectionContentKey, ReadState<bool>>>,
     builtin: RefCell<HashMap<BuiltinKey, ReadState<Arc<PathBuf>>>>,
     validated: RefCell<HashMap<ValidationKey, ReadState<()>>>,
@@ -401,7 +409,7 @@ impl QueryReadMemo {
         result
     }
 
-    fn try_reserve(&self, wake: &QueueWake) -> Result<LoadSlot, SharedLoadPending> {
+    pub(super) fn try_reserve(&self, wake: &QueueWake) -> Result<LoadSlot, SharedLoadPending> {
         if self.collecting_batch.get() {
             return Err(SharedLoadPending(PendingLoad::Unsubmitted));
         }
@@ -481,6 +489,7 @@ enum ParsedArtifact {
     Full,
     Declarations,
     Presentation,
+    CompletionDoc,
     ScanText(usize),
 }
 
@@ -490,6 +499,7 @@ impl ParsedArtifact {
             Self::Full => Artifact::FullAst,
             Self::Declarations => Artifact::Declarations,
             Self::Presentation => Artifact::Presentation,
+            Self::CompletionDoc => Artifact::CompletionDoc,
             Self::ScanText(_) => Artifact::Text,
         }
     }
@@ -767,7 +777,7 @@ impl SharedDiskCache {
                         return Ok(request);
                     }
                     let slot = memo.try_reserve(&self.queue_wake)?;
-                    let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Text));
+                    let flight = Arc::new(Flight::traced(&self.wake.0, Artifact::Text, path));
                     let declarations = (product == QueryTextProduct::InlineDeclarations)
                         .then(InlineDeclarations::default);
                     if let Some(declarations) = &declarations {
@@ -883,11 +893,13 @@ impl SharedDiskCache {
         let key = ContentKey::disk(text.fingerprint, text.text.text.clone());
         let producer = DeclarationProducer::Stub;
         // This job was admitted with the text stage.
-        let request =
-            self.parsed
-                .lock()
-                .unwrap()
-                .request_declarations(&key, &self.wake.0, producer, || Ok(()));
+        let request = self.parsed.lock().unwrap().request_declarations(
+            path,
+            &key,
+            &self.wake.0,
+            producer,
+            || Ok(()),
+        );
         request.trace(Artifact::Declarations);
         let declaration = match request {
             SourceRequest::Cached(cached) => InlineDeclaration::Cached(cached),
@@ -1007,10 +1019,10 @@ impl SharedDiskCache {
             },
             || {
                 let mut slot = None;
-                let request = self
-                    .parsed
-                    .foreground()?
-                    .request_full(&key, &self.wake.0, || self.reserve(memo, &mut slot));
+                let request =
+                    self.parsed
+                        .foreground()?
+                        .request_full(path, &key, &self.wake.0, || self.reserve(memo, &mut slot));
                 request.trace(Artifact::FullAst);
                 if let (Some(slot), SourceRequest::Produce(flight)) = (slot, &request) {
                     slot.submit_traced(
@@ -1065,6 +1077,36 @@ impl SharedDiskCache {
         self.project_foreground(path, memo, probe, true)
     }
 
+    pub(in crate::semantic) fn completion_doc_foreground(
+        &self,
+        path: &Path,
+        text: &NavigationText,
+        key: DocKey,
+        memo: &QueryReadMemo,
+    ) -> Result<Option<Arc<str>>> {
+        // The caller has already matched this ticket's revision to the item.
+        let doc = memo.product(
+            &memo.completion_docs,
+            &key,
+            |doc| doc.value.as_ref().map_or(0, |s| s.len()),
+            || {
+                let request = self.request_doc(path, text, &key, Some(memo), None, None)?;
+                request.trace(Artifact::CompletionDoc);
+                Ok(request)
+            },
+        )?;
+        if matches!(
+            memo.completion_docs.borrow().get(&key),
+            Some(ReadState::Ready {
+                origin: ReadOrigin::Joined | ReadOrigin::Produced,
+                ..
+            })
+        ) {
+            self.validate_artifact(path, text, memo, ParsedArtifact::CompletionDoc, None)?;
+        }
+        self.deliver_doc(text, key, doc, true, false)
+    }
+
     pub(in crate::semantic) fn presentation_foreground(
         &self,
         path: &Path,
@@ -1116,8 +1158,7 @@ impl SharedDiskCache {
             |_| 0,
             || {
                 let slot = memo.try_reserve(&self.queue_wake)?;
-                let trace = FlightTrace::new(Artifact::Presentation, Operation::Validation)
-                    .map(|trace| trace.with_object(path));
+                let trace = FlightTrace::new(Artifact::Presentation, Operation::Validation, path);
                 let flight = Arc::new(Flight::with_trace(Some(self.wake.0.clone()), trace));
                 let producer = flight.clone();
                 let path = path.to_owned();
@@ -1362,6 +1403,7 @@ impl SharedDiskCache {
             || {
                 let mut slot = None;
                 let request = self.parsed.foreground()?.request_declarations(
+                    path,
                     key,
                     &self.wake.0,
                     producer,
@@ -1430,7 +1472,7 @@ impl SharedDiskCache {
                         return Ok(request);
                     }
                     let slot = memo.try_reserve(&self.queue_wake)?;
-                    let flight = Arc::new(Flight::validation(&self.wake.0, trace_artifact));
+                    let flight = Arc::new(Flight::validation(&self.wake.0, trace_artifact, path));
                     files.checking.insert(key.clone(), flight.clone());
                     (flight, slot)
                 };

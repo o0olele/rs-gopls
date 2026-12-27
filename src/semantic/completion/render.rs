@@ -16,7 +16,6 @@ use crate::semantic::{
     actions::{ImportEditError, ImportOperation, import_edits_cancellable},
     index::CompletionRead,
     presentation::{documentation, function_signature, syntax_text},
-    shared_disk::SharedPresentation,
     snapshot::{DocumentSnapshot, EngineSnapshot},
     source::{Source, check_optional_cancelled, node_at_range},
 };
@@ -109,7 +108,48 @@ pub(in crate::semantic) fn describe_with_docs(
     (description, docs)
 }
 
-fn owner(token: Node<'_>) -> Option<Node<'_>> {
+// Disk ranges can arrive from the client. An identifier in an initializer,
+// signature or function body is not a declaration in SharedPresentation.
+pub(in crate::semantic) fn target_documentation(token: Node<'_>, text: &str) -> Option<String> {
+    let decl = owner(token)?;
+    let member = matches!(decl.kind(), "field_declaration" | "method_elem");
+    if !member
+        && !matches!(
+            decl.kind(),
+            "function_declaration"
+                | "method_declaration"
+                | "type_spec"
+                | "type_alias"
+                | "var_spec"
+                | "const_spec"
+        )
+    {
+        return None;
+    }
+    if !token.is_named()
+        || token.is_missing()
+        || (!member && &text[token.byte_range()] == "_")
+        || ancestors(decl).any(|parent| parent.kind() == "block")
+    {
+        return None;
+    }
+    let embedded = decl.kind() == "field_declaration"
+        && decl.child_by_field_name("name").is_none()
+        && decl
+            .child_by_field_name("type")
+            .and_then(crate::symbols::named_type_name)
+            == Some(token);
+    if !embedded
+        && !decl
+            .children_by_field_name("name", &mut decl.walk())
+            .any(|n| n == token)
+    {
+        return None;
+    }
+    Some(documentation(decl, text))
+}
+
+pub(super) fn owner(token: Node<'_>) -> Option<Node<'_>> {
     ancestors(token).find(|node| {
         matches!(
             node.kind(),
@@ -149,7 +189,7 @@ pub(in crate::semantic) fn describe(
     description
 }
 
-fn describe_owner(
+pub(super) fn describe_owner(
     owner: Option<Node<'_>>,
     text: &str,
     name: &str,
@@ -587,6 +627,7 @@ pub(super) fn markup(
     range: Range,
     caps: &CompletionClientCapabilities,
 ) -> Option<Documentation> {
+    crate::telemetry::completion_doc(crate::telemetry::CompletionDocPath::TargetSyntax);
     let value = documentation(owner(node_at_range(source, range)?)?, &source.text);
     (!value.is_empty()).then(|| documentation_markup(value, caps))
 }
@@ -655,20 +696,32 @@ impl EagerDocs {
         disk.recover_presentation_proof(&self.file, &mut text, cancelled)?;
         request.remember_text(&self.key, &text)?;
         let cached_syntax = request.get_syntax(&self.key, &text.text);
-        let source = match disk.completion_doc_syntax(
-            snapshot.parser(),
-            &self.file,
-            &text,
-            cached_syntax,
-            prepared.is_some(),
-            cancelled,
-        ) {
-            Ok(source) => source,
-            Err(error) if stale_presentation(&error) => return Err(error),
-            Err(_) => return check_optional_cancelled(cancelled),
-        };
-        if let Some(source) = source {
-            self.fill_from(&source, caps, items, cancelled)?;
+        let file_docs = crate::semantic::shared_disk::EagerFileDocs::new(
+            request.export_locators.take(expected),
+        );
+        let mut docs = HashMap::new();
+        for &(item, range) in &self.ranges {
+            check_optional_cancelled(cancelled)?;
+            let doc = match docs.entry(range) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let value = match disk.eager_completion_doc_with_locator(
+                        &self.file,
+                        &text,
+                        range,
+                        cached_syntax.as_ref(),
+                        prepared.is_some(),
+                        cancelled,
+                        Some(&file_docs),
+                    ) {
+                        Ok(value) => value,
+                        Err(error) if stale_presentation(&error) => return Err(error),
+                        Err(_) => return check_optional_cancelled(cancelled),
+                    };
+                    entry.insert(value.map(|s| documentation_markup(s.to_string(), caps)))
+                }
+            };
+            items[item].documentation = doc.clone();
         }
         if !request.validates_completion_text(&disk, &self.file, &self.key, &text) {
             return Err(StaleCompletion.into());
@@ -695,16 +748,10 @@ impl EagerDocs {
     }
 }
 
-pub(super) fn declaration_markup(
-    source: &SharedPresentation,
-    range: Range,
+pub(super) fn documentation_markup(
+    value: String,
     caps: &CompletionClientCapabilities,
-) -> Option<Documentation> {
-    let value = source.presentation.get(&range)?.documentation.as_deref()?;
-    Some(documentation_markup(value.to_owned(), caps))
-}
-
-fn documentation_markup(value: String, caps: &CompletionClientCapabilities) -> Documentation {
+) -> Documentation {
     Documentation::MarkupContent(MarkupContent {
         kind: if caps.markdown_docs {
             MarkupKind::Markdown

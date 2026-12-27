@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{CONTEXT, Context, DiskArtifact, DiskLookup, Entry, millis, object_hash};
+use super::{Context, DiskArtifact, DiskLookup, Entry, millis, object_hash};
 
 const SAMPLE_LIMIT: usize = 16;
 pub(super) const WINDOW: Duration = Duration::from_secs(30);
@@ -46,6 +46,9 @@ labels!(CacheKind {
     LargeDeclarations => "large_declarations",
     FullAst => "full_ast",
     Presentation => "presentation",
+    CompletionDocs => "completion_docs",
+    CompletionSyntax => "completion_syntax",
+    CompletionLocators => "completion_locators",
     PackageIndexes => "package_indexes",
     LivePackageIndexes => "live_package_indexes",
     PackageNames => "package_names",
@@ -89,6 +92,14 @@ labels!(PresentationMemo {
     Eviction => "eviction",
     Bypass => "bypass",
 });
+// Count the final document lookup, not foreground polling/replays.
+labels!(CompletionDocPath {
+    TargetSyntax => "target_syntax",
+    DiskPresentation => "disk_presentation",
+    TargetHit => "target_hit",
+    TargetBuild => "target_build",
+    RecoverySkipped => "recovery_skipped",
+});
 #[derive(Clone, Copy)]
 pub(crate) enum PackageOutcome {
     VerifyHit,
@@ -97,12 +108,34 @@ pub(crate) enum PackageOutcome {
     Consumed,
 }
 
+/// Snapshot of the shared locator LRU. Unlike window deltas these gauges
+/// and lifetime totals must not be added across completion replays.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(crate) struct LocatorStats {
+    pub(crate) entry_limit: usize,
+    pub(crate) byte_limit: usize,
+    pub(crate) item_limit: usize,
+    pub(crate) entries: usize,
+    pub(crate) bytes: usize,
+    pub(crate) peak_bytes: usize,
+    pub(crate) oversized_rejects: usize,
+    pub(crate) evictions: usize,
+    pub(crate) retired_bytes: usize,
+    pub(crate) producers: usize,
+    pub(crate) joins: usize,
+    pub(crate) hits: usize,
+    pub(crate) abandoned: usize,
+    pub(crate) failures: usize,
+}
+
 /// Fixed-size counters keep JSON encoding, allocations and locks out of the common case.
 #[derive(Default)]
 pub(crate) struct CacheSummary {
+    locators: Mutex<Option<LocatorStats>>,
     lookup: [[AtomicU64; 3]; DiskArtifact::LABELS.len()],
     wait: [[AtomicU64; WaitOutcome::LABELS.len()]; DiskArtifact::LABELS.len()],
     flight: [[AtomicU64; FlightPhase::LABELS.len()]; DiskArtifact::LABELS.len()],
+    flight_us: [[AtomicU64; FlightPhase::LABELS.len()]; DiskArtifact::LABELS.len()],
     lru: [[AtomicU64; Removal::LABELS.len()]; CacheKind::LABELS.len()],
     large_core_hits: AtomicU64,
     stub: [[AtomicU64; StubOutcome::LABELS.len()]; StubKind::LABELS.len()],
@@ -119,7 +152,7 @@ struct SlowFlight {
     operation: &'static str,
     duration: Duration,
     context: Option<Context>,
-    object: Option<u64>,
+    object: u64,
 }
 
 impl SlowFlight {
@@ -133,16 +166,29 @@ impl SlowFlight {
         if let Some(context) = self.context {
             context.add_fields(fields.as_object_mut().unwrap());
         }
-        if let Some(object) = self.object {
-            fields["object"] = json!(object_hash(object));
-        }
+        fields["object"] = json!(object_hash(self.object));
         fields
     }
 }
 
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(crate) struct DeclarationWeights {
+    #[serde(rename = "file_index")]
+    pub(crate) index: usize,
+    pub(crate) symbols: usize,
+    pub(crate) completion_metadata: usize,
+    pub(crate) export_names: usize,
+    pub(crate) other_index: usize,
+    #[serde(rename = "other_declarations")]
+    pub(crate) remaining: usize,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum RejectionSize {
-    SourceCapacity(usize),
+    Declarations {
+        source_capacity: usize,
+        parts: DeclarationWeights,
+    },
     FileCount(usize),
 }
 
@@ -175,7 +221,13 @@ impl RejectionSample {
             "count": self.count,
         });
         match rejection.size {
-            RejectionSize::SourceCapacity(bytes) => fields["source_capacity"] = json!(bytes),
+            RejectionSize::Declarations {
+                source_capacity,
+                parts,
+            } => {
+                fields["source_capacity"] = json!(source_capacity);
+                fields["weight_parts"] = json!(parts);
+            }
             RejectionSize::FileCount(count) => fields["file_count"] = json!(count),
         }
         fields
@@ -236,6 +288,10 @@ impl WindowSamples {
 }
 
 impl CacheSummary {
+    pub(crate) fn locators(&self, stats: LocatorStats) {
+        *self.locators.lock().unwrap() = Some(stats);
+    }
+
     pub(super) fn lookup(&self, artifact: DiskArtifact, outcome: DiskLookup) {
         self.lookup[artifact as usize][outcome as usize].fetch_add(1, Relaxed);
     }
@@ -244,8 +300,10 @@ impl CacheSummary {
         self.wait[artifact as usize][outcome as usize].fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn phase(&self, artifact: DiskArtifact, phase: FlightPhase) {
+    pub(crate) fn phase(&self, artifact: DiskArtifact, phase: FlightPhase, duration_ms: f64) {
         self.flight[artifact as usize][phase as usize].fetch_add(1, Relaxed);
+        self.flight_us[artifact as usize][phase as usize]
+            .fetch_add((duration_ms * 1000.0).round() as u64, Relaxed);
     }
 
     pub(crate) fn completed(
@@ -254,7 +312,8 @@ impl CacheSummary {
         artifact: DiskArtifact,
         operation: &'static str,
         duration: Duration,
-        object: Option<u64>,
+        object: u64,
+        context: Option<Context>,
     ) {
         if duration >= SLOW_FLIGHT {
             let sample = SlowFlight {
@@ -262,7 +321,7 @@ impl CacheSummary {
                 artifact,
                 operation,
                 duration,
-                context: CONTEXT.get(),
+                context,
                 object,
             };
             self.samples.lock().unwrap().flight(sample);
@@ -361,25 +420,43 @@ pub(super) struct CacheWindows {
     elapsed: Duration,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum CachePhase {
+    Window,
+    ShutdownRequest,
+    Shutdown,
+}
+
 impl CacheWindows {
     pub(super) fn entry(
         &mut self,
         summary: &CacheSummary,
         elapsed: Duration,
-        shutdown: bool,
+        phase: CachePhase,
     ) -> Entry {
-        let phase = if shutdown { "shutdown" } else { "window" };
+        // Drain each window exactly once. The session samples and locator
+        // gauges are lifetime snapshots, including at the pre-response barrier.
+        let label = match phase {
+            CachePhase::Window => "window",
+            CachePhase::ShutdownRequest => "shutdown_request",
+            CachePhase::Shutdown => "shutdown",
+        };
         let window = std::mem::take(&mut *summary.samples.lock().unwrap());
         let mut fields = json!({
-            "phase": phase,
+            "phase": label,
             "window_start_ms": millis(self.elapsed),
             "window_end_ms": millis(elapsed),
             "counts": summary.take_counts(),
+            "flight_us": drain_grid(&summary.flight_us, DiskArtifact::LABELS, FlightPhase::LABELS),
             "slow_flights": window.slow_flights.iter().map(SlowFlight::fields).collect::<Vec<_>>(),
             "rejections": window.rejections.iter().map(RejectionSample::fields).collect::<Vec<_>>(),
         });
+        let locators = *summary.locators.lock().unwrap();
+        if let Some(stats) = locators {
+            fields["completion_locators"] = json!(stats);
+        }
         self.session.merge(window);
-        if shutdown {
+        if phase != CachePhase::Window {
             fields["session_slow_flights"] = json!(
                 self.session
                     .slow_flights

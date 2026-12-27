@@ -122,15 +122,11 @@ impl LoadSlot {
         let Some(trace) = trace else {
             return self.submit(job);
         };
-        let context = telemetry::context();
-        let enqueued = trace::verbose_now();
+        let context = telemetry::flight_context();
+        let enqueued = Instant::now();
         self.submit(Box::new(move |parser| {
             telemetry::with_context(context, || {
-                trace.phase(
-                    FlightPhase::PoolQueue,
-                    enqueued.map_or(0.0, telemetry::elapsed),
-                    None,
-                );
+                trace.phase(FlightPhase::PoolQueue, telemetry::elapsed(enqueued), None);
                 job(parser);
                 trace.report_stats(telemetry::take_shared_disk_stats());
             });

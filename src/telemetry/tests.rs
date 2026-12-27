@@ -241,6 +241,8 @@ fn configured_sessions_emit_private_jsonl() {
                 })
                 .unwrap();
             assert_eq!(parsed["artifact"], "declarations");
+            assert!(producer["object"].as_str().unwrap().starts_with("h:"));
+            assert_eq!(producer["object"], parsed["object"]);
             assert_eq!(parsed["parse_mode"], "body_elided");
             if producer["job"].is_number() {
                 for key in ["job", "run", "stage", "lane"] {
@@ -403,8 +405,9 @@ fn full_queue_reports_drops_on_shutdown() {
     let (stop, stopped) = bounded(1);
     let logger = Logger {
         events,
+        snapshots: bounded(1).0,
         stop,
-        writer: Mutex::new(None),
+        finished: never(),
         dropped: Arc::new(AtomicU64::new(0)),
         summary: None,
         origin: Instant::now(),
@@ -417,6 +420,7 @@ fn full_queue_reports_drops_on_shutdown() {
     write_log(
         &log,
         receiver,
+        never(),
         stopped,
         &logger.dropped,
         logger.origin,
@@ -443,16 +447,68 @@ fn request_presentation_memo_counts_merge_without_altering_disk_lookups() {
         stats
     };
     let mut request = stats(PresentationMemo::Hit, 2);
+    let (_, docs) = capture_shared_disk_stats(|| {
+        completion_doc(CompletionDocPath::TargetSyntax);
+        completion_doc(CompletionDocPath::DiskPresentation);
+    });
+    request.merge(docs);
     request.merge(stats(PresentationMemo::Hit, 1));
     request.merge(stats(PresentationMemo::Miss, 1));
     let mut fields = json!({});
     request.add_fields(&mut fields);
+    assert_eq!(
+        fields["shared_disk"]["completion_docs"],
+        json!({"target_syntax":1, "disk_presentation":1})
+    );
     assert_eq!(
         fields["shared_disk"]["presentation_memo"],
         json!({"hit": 3, "miss": 1})
     );
     assert_eq!(fields["shared_disk"]["cache_hits"], 0);
     assert!(fields["shared_disk"].get("artifacts").is_none());
+}
+
+#[test]
+fn completion_locator_snapshots_are_not_accumulated_across_windows() {
+    let summary = CacheSummary::default();
+    let mut windows = CacheWindows::default();
+    let snapshot = LocatorStats {
+        entry_limit: 32,
+        byte_limit: 16 << 20,
+        item_limit: 8 << 20,
+        entries: 2,
+        bytes: 150,
+        peak_bytes: 180,
+        oversized_rejects: 1,
+        evictions: 2,
+        retired_bytes: 90,
+        producers: 5,
+        joins: 3,
+        hits: 2,
+        abandoned: 1,
+        failures: 1,
+    };
+    summary.locators(snapshot);
+    summary.lookup(DiskArtifact::CompletionLocator, DiskLookup::Produce);
+    summary.lookup(DiskArtifact::CompletionLocator, DiskLookup::Join);
+    summary.removal(CacheKind::CompletionLocators, Removal::OversizedReject, 1);
+    let first = windows
+        .entry(&summary, Duration::from_secs(1), CachePhase::Window)
+        .fields;
+    assert_eq!(first["completion_locators"], json!(snapshot));
+    assert_eq!(
+        first["counts"]["lookup"]["completion_locator"],
+        json!({"producer_requested":1,"join":1})
+    );
+    assert_eq!(
+        first["counts"]["lru"]["completion_locators"]["oversized_reject"],
+        1
+    );
+    let next = windows
+        .entry(&summary, Duration::from_secs(2), CachePhase::Shutdown)
+        .fields;
+    assert_eq!(next["completion_locators"], first["completion_locators"]);
+    assert!(next["counts"]["lookup"]["completion_locator"].is_null());
 }
 
 #[test]
@@ -466,7 +522,17 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
         object,
         weight,
         limit: 50,
-        size: RejectionSize::SourceCapacity(weight - 20),
+        size: RejectionSize::Declarations {
+            source_capacity: weight - 20,
+            parts: DeclarationWeights {
+                index: 20,
+                symbols: 13,
+                completion_metadata: 5,
+                export_names: 1,
+                other_index: 1,
+                remaining: 0,
+            },
+        },
         largest: ("source_capacity", weight - 20),
         flight_id: Some(3),
     };
@@ -475,7 +541,7 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
         summary.lookup(DiskArtifact::Text, DiskLookup::Produce);
     });
     summary.wait(DiskArtifact::Text, WaitOutcome::Ready);
-    summary.phase(DiskArtifact::Declarations, FlightPhase::Parse);
+    summary.phase(DiskArtifact::Declarations, FlightPhase::Parse, 2.125);
     summary.large_core_hit();
     summary.stub(StubKind::File, StubOutcome::PersistentHit);
     summary.package(PackageOutcome::VerifyMiss);
@@ -485,10 +551,10 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
     summary.presentation_memo(PresentationMemo::Hit);
     summary.presentation_memo(PresentationMemo::Miss);
     for (id, micros) in [(1, 19_999), (2, 20_000), (3, 100_000)] {
-        let (artifact, object) = if id == 3 {
-            (DiskArtifact::Presentation, Some(object))
+        let artifact = if id == 3 {
+            DiskArtifact::Presentation
         } else {
-            (DiskArtifact::Declarations, None)
+            DiskArtifact::Declarations
         };
         summary.completed(
             id,
@@ -496,6 +562,7 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
             "source",
             Duration::from_micros(micros),
             object,
+            Some(Context::request(&114.into()).with_job_seq(4)),
         );
     }
     summary.reject(source_rejection(object, 65));
@@ -508,6 +575,7 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
             write_log(
                 &log,
                 events,
+                never(),
                 stopped,
                 &AtomicU64::new(0),
                 Instant::now(),
@@ -531,6 +599,7 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
                 DiskArtifact::FullAst,
                 "source",
                 Duration::from_millis(id + 10),
+                object,
                 None,
             );
         }
@@ -553,6 +622,7 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
     });
 
     assert_eq!(first["event"], "cache_summary");
+    assert_eq!(first["flight_us"]["declarations"]["parse"], 2125);
     assert_eq!(first["phase"], "window");
     assert_eq!(first["window_start_ms"], 0.0);
     assert!(first["window_end_ms"].as_f64().unwrap() > 0.0);
@@ -587,7 +657,12 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
         first["slow_flights"][0]["object"],
         first["rejections"][0]["object"]
     );
-    assert!(first["slow_flights"][1].get("object").is_none());
+    assert_eq!(
+        first["slow_flights"][1]["object"],
+        first["rejections"][0]["object"]
+    );
+    assert_eq!(first["slow_flights"][1]["req_id"], 114);
+    assert_eq!(first["slow_flights"][1]["job_seq"], 4);
     assert_eq!(first["slow_flights"][1]["duration_ms"], 20.0);
     assert!(first.get("session_slow_flights").is_none());
     assert_eq!(first["rejections"][0]["count"], 2);
@@ -630,10 +705,134 @@ fn cache_writer_flushes_windows_and_merges_bounded_session_samples() {
             "weight_bytes": 70,
             "limit_bytes": 50,
             "source_capacity": 50,
+            "weight_parts": {
+                "file_index": 20, "symbols": 13, "completion_metadata": 5, "export_names": 1,
+                "other_index": 1, "other_declarations": 0,
+            },
             "largest_component": "source_capacity",
             "largest_component_bytes": 50,
             "flight_id": 3,
             "count": 3,
         })
     );
+}
+
+#[test]
+fn shutdown_snapshot_drains_busy_queue_and_partitions_windows() {
+    let project = TestProject::new();
+    let log = project.root.join("barrier.jsonl");
+    let (events, receiver) = bounded(1);
+    let (stop, stopped) = bounded(1);
+    let (snapshots, barriers) = bounded(1);
+    let summary = Arc::new(CacheSummary::default());
+    let logger = Logger {
+        events,
+        stop,
+        snapshots,
+        finished: never(),
+        dropped: Arc::new(AtomicU64::new(0)),
+        summary: Some(summary.clone()),
+        origin: Instant::now(),
+        source: "test",
+    };
+    let mut earlier = CacheWindows::default();
+    summary.lookup(DiskArtifact::Declarations, DiskLookup::Produce);
+    let window = earlier.entry(&summary, Duration::ZERO, CachePhase::Window);
+    assert_eq!(
+        window.fields["counts"]["lookup"]["declarations"]["producer_requested"],
+        1
+    );
+    summary.lookup(DiskArtifact::CompletionLocator, DiskLookup::Hit);
+    logger.send("queued", json!({}));
+    logger.send("overflow", json!({}));
+    // Fill the control queue before starting the writer as well.
+    let (ack, flushed) = bounded(1);
+    logger.snapshots.try_send(ack).unwrap();
+    assert!(!logger.snapshot(Duration::ZERO));
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            write_log(
+                &log,
+                receiver,
+                barriers,
+                stopped,
+                &logger.dropped,
+                logger.origin,
+                Some(&summary),
+                cache::WINDOW,
+            )
+        });
+        flushed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let partial = fs::read_to_string(&log).unwrap();
+        assert!(partial.contains("queued") && partial.contains("log_dropped"));
+        let snapshot: Value = serde_json::from_str(
+            partial
+                .lines()
+                .find(|s| s.contains("shutdown_request"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot["counts"]["lookup"]["completion_locator"]["cache_hit"],
+            1
+        );
+        assert!(snapshot["counts"]["lookup"]["declarations"].is_null());
+        summary.lookup(DiskArtifact::Declarations, DiskLookup::Join);
+        logger.stop.try_send(()).unwrap();
+        writer.join().unwrap().unwrap();
+    });
+    let final_log = fs::read_to_string(log).unwrap();
+    let end: Value = serde_json::from_str(final_log.lines().last().unwrap()).unwrap();
+    assert_eq!(end["phase"], "shutdown");
+    assert_eq!(end["counts"]["lookup"]["declarations"], json!({"join":1}));
+    assert!(end["counts"]["lookup"]["completion_locator"].is_null());
+}
+
+#[test]
+fn review_exit_does_not_wait_forever_for_a_stalled_writer() {
+    let (stop, stopped) = bounded(1);
+    let (done, finished) = bounded(1);
+    let (release, gate) = bounded(1);
+    let writer = thread::spawn(move || {
+        stopped.recv().unwrap();
+        gate.recv_timeout(Duration::from_secs(4)).unwrap();
+        done.send(()).unwrap();
+    });
+    let logger = Logger {
+        events: bounded(1).0,
+        snapshots: bounded(1).0,
+        stop,
+        finished,
+        dropped: Arc::default(),
+        summary: None,
+        origin: Instant::now(),
+        source: "test",
+    };
+    let started = Instant::now();
+    logger.stop_writer(Duration::from_millis(15));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(logger.finished.is_empty());
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    logger.finished.try_recv().unwrap();
+}
+
+#[test]
+fn shutdown_snapshot_handles_disabled_failed_and_stalled_writers() {
+    let project = TestProject::new();
+    // Opening a directory as a file fails on both Windows and Unix.
+    let logger = Logger::spawn(project.root.clone(), Instant::now(), "test", 1, false).unwrap();
+    logger
+        .finished
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(!logger.snapshot(Duration::from_millis(10)));
+    let (snapshots, _pending) = bounded(1);
+    let mut logger = Logger {
+        snapshots,
+        ..logger
+    };
+    assert!(!logger.snapshot(Duration::from_millis(5)));
+    logger.summary = None;
+    assert!(!logger.snapshot(Duration::ZERO));
 }

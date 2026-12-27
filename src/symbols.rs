@@ -1110,7 +1110,15 @@ impl Indexer<'_> {
         } else if let Some(node) = outline_inline_type(ty) {
             // Named declarations store members separately. Structural fields
             // are needed only for inline and alias type references.
-            let inline = inline_type(node, self.text, self.range, self.cancelled, false, false);
+            let inline = inline_type(
+                node,
+                self.text,
+                self.range,
+                self.cancelled,
+                false,
+                false,
+                TYPE_REF_DEPTH,
+            );
             details.interface = inline.interface;
             details.structure = !inline.interface;
             details.has_type_terms = inline.has_type_terms;
@@ -1224,7 +1232,7 @@ pub(crate) fn type_ref_inner(
     range: &dyn Fn(Node<'_>) -> Range,
     cancelled: Option<&AtomicBool>,
 ) -> Option<TypeRef> {
-    parse_type_ref(node, text, range, cancelled, false)
+    parse_type_ref(node, text, range, cancelled, false, TYPE_REF_DEPTH)
 }
 
 pub(crate) fn type_ref_with_local_results(
@@ -1235,8 +1243,12 @@ pub(crate) fn type_ref_with_local_results(
 ) -> Option<TypeRef> {
     // Implementation attaches the captured lexical substitutions before using
     // any method result, including results of nested function types.
-    parse_type_ref(node, text, range, cancelled, true)
+    parse_type_ref(node, text, range, cancelled, true, TYPE_REF_DEPTH)
 }
+
+// All recursive edges, including inline fields and function results, share
+// this limit. An unavailable type remains unknown to either indexing path.
+const TYPE_REF_DEPTH: usize = 32;
 
 fn parse_type_ref(
     node: Node<'_>,
@@ -1244,12 +1256,14 @@ fn parse_type_ref(
     range: &dyn Fn(Node<'_>) -> Range,
     cancelled: Option<&AtomicBool>,
     retain_local_results: bool,
+    remaining: usize,
 ) -> Option<TypeRef> {
+    let remaining = remaining.checked_sub(1)?;
     if is_cancelled(cancelled) {
         return None;
     }
     let node = unparenthesized_type(node)?;
-    let parse = |ty| parse_type_ref(ty, text, range, cancelled, retain_local_results);
+    let parse = |ty| parse_type_ref(ty, text, range, cancelled, retain_local_results, remaining);
     let field = |name| parse(node.child_by_field_name(name)?);
     let container = |container| {
         let token = node.child(0)?;
@@ -1293,6 +1307,7 @@ fn parse_type_ref(
             cancelled,
             true,
             retain_local_results,
+            remaining,
         ))),
         "function_type"
         | "func_literal"
@@ -1304,6 +1319,7 @@ fn parse_type_ref(
             range,
             cancelled,
             retain_local_results,
+            remaining,
         )),
         _ => TypeRefKind::Named(named_type(node, text, cancelled, parse)?),
     };
@@ -1346,8 +1362,9 @@ fn inline_type(
     cancelled: Option<&AtomicBool>,
     retain_fields: bool,
     retain_local_results: bool,
+    remaining: usize,
 ) -> InlineType {
-    let parse = |ty| parse_type_ref(ty, text, range, cancelled, retain_local_results);
+    let parse = |ty| parse_type_ref(ty, text, range, cancelled, retain_local_results, remaining);
     let mut inline = InlineType {
         origin: range(node.child(0).unwrap_or(node)),
         interface: node.kind() == "interface_type",
@@ -1368,6 +1385,7 @@ fn inline_type(
                             range,
                             cancelled,
                             retain_local_results,
+                            remaining,
                         );
                         let symbol = Symbol::new(range(name), SymbolKind::Function(results), false);
                         inline
@@ -1693,7 +1711,7 @@ fn function_signature(
     range: &dyn Fn(Node<'_>) -> Range,
     cancelled: Option<&AtomicBool>,
 ) -> Arc<FunctionSignature> {
-    parse_function_signature(function, text, range, cancelled, false)
+    parse_function_signature(function, text, range, cancelled, false, TYPE_REF_DEPTH)
 }
 
 fn parse_function_signature(
@@ -1702,6 +1720,7 @@ fn parse_function_signature(
     range: &dyn Fn(Node<'_>) -> Range,
     cancelled: Option<&AtomicBool>,
     retain_local_results: bool,
+    remaining: usize,
 ) -> Arc<FunctionSignature> {
     let type_parameters = type_parameters(function, text, range, cancelled);
     let parameters = function.child_by_field_name("parameters");
@@ -1714,7 +1733,16 @@ fn parse_function_signature(
     let parameters = parameters.map_or_else(Vec::new, |list| {
         parameter_types_inner(
             list,
-            |node| parse_type_ref(node, text, range, cancelled, retain_local_results),
+            |node| {
+                parse_type_ref(
+                    node,
+                    text,
+                    range,
+                    cancelled,
+                    retain_local_results,
+                    remaining,
+                )
+            },
             cancelled,
         )
     });
@@ -1733,7 +1761,14 @@ fn parse_function_signature(
     Arc::new(FunctionSignature {
         origin,
         result_tuple,
-        results: function_results(function, text, range, cancelled, retain_local_results),
+        results: function_results(
+            function,
+            text,
+            range,
+            cancelled,
+            retain_local_results,
+            remaining,
+        ),
         parameters,
         parameters_known,
         variadic,
@@ -1747,6 +1782,7 @@ fn function_results(
     range: &dyn Fn(Node<'_>) -> Range,
     cancelled: Option<&AtomicBool>,
     retain_local_results: bool,
+    remaining: usize,
 ) -> Arc<[Option<TypeRef>]> {
     let Some(result) = function.child_by_field_name("result") else {
         return Arc::from([]);
@@ -1760,10 +1796,17 @@ fn function_results(
         && std::iter::successors(function.parent(), |node| node.parent())
             .any(|owner| owner.kind() == "block");
     let parse = |node| {
-        if reject_shadowed_results && has_shadowed_result_type(node, text, cancelled) {
+        if reject_shadowed_results && has_shadowed_result_type(node, text, cancelled, remaining) {
             return None;
         }
-        parse_type_ref(node, text, range, cancelled, retain_local_results)
+        parse_type_ref(
+            node,
+            text,
+            range,
+            cancelled,
+            retain_local_results,
+            remaining,
+        )
     };
     if result.kind() != "parameter_list" {
         return Arc::from([parse(result)]);
@@ -1809,7 +1852,15 @@ fn parameter_types_inner<'tree>(
 }
 
 // Package-indexed result types cannot stand in for similarly named local declarations.
-fn has_shadowed_result_type(ty: Node<'_>, text: &str, cancelled: Option<&AtomicBool>) -> bool {
+fn has_shadowed_result_type(
+    ty: Node<'_>,
+    text: &str,
+    cancelled: Option<&AtomicBool>,
+    remaining: usize,
+) -> bool {
+    let Some(remaining) = remaining.checked_sub(1) else {
+        return true;
+    };
     if is_cancelled(cancelled) {
         return false;
     }
@@ -1825,7 +1876,7 @@ fn has_shadowed_result_type(ty: Node<'_>, text: &str, cancelled: Option<&AtomicB
         _ => ty
             .named_children(&mut ty.walk())
             .take_while(|_| !is_cancelled(cancelled))
-            .any(|child| has_shadowed_result_type(child, text, cancelled)),
+            .any(|child| has_shadowed_result_type(child, text, cancelled, remaining)),
     }
 }
 
@@ -1844,6 +1895,33 @@ mod outline_tests {
             .set_language(&tree_sitter_go::LANGUAGE.into())
             .unwrap();
         parser.parse(text, None).unwrap()
+    }
+
+    #[test]
+    fn review_type_depth_applies_to_pointers_and_containers() {
+        for prefix in ["*", "[]", "map[int]", "chan "] {
+            for count in [2, 1024] {
+                let text = format!("package p\ntype Value {}int\n", prefix.repeat(count));
+                let tree = parse(&text);
+                let ty = tree
+                    .root_node()
+                    .named_child(1)
+                    .unwrap()
+                    .named_child(0)
+                    .unwrap()
+                    .child_by_field_name("type")
+                    .unwrap();
+                let range = |_: Node<'_>| Range::default();
+                assert_eq!(
+                    type_ref_inner(ty, &text, &range, None).is_some(),
+                    count == 2
+                );
+                assert_eq!(
+                    type_ref_with_local_results(ty, &text, &range, None).is_some(),
+                    count == 2
+                );
+            }
+        }
     }
 
     #[test]
