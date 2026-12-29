@@ -253,6 +253,45 @@ fn idle_test_view_install_does_not_invalidate_a_definition_read() {
 }
 
 #[test]
+fn generic_method_expression_navigates_across_packages_in_utf16() {
+    let project = TestProject::new();
+    let text = concat!(
+        "package sample\n",
+        "import \"example.test/dep\"\n",
+        "func use[P any]() { _ = \"😀\"; _ = (*dep.Pair[int, *P]).Get }\n",
+    );
+    let origin = project.write("use.go", text);
+    let target = project.write(
+        "dep/pair.go",
+        concat!(
+            "package dep\n",
+            "type Pair[A, B any] struct{}\n",
+            "func (*Pair[A, B]) /*😀*/ Get() B { panic(\"stub\") }\n",
+        ),
+    );
+    let listing = format!(
+        "{}\n{}",
+        json!({"Dir": project.root, "ImportPath": "example.test/sample", "Name": "sample", "GoFiles": ["use.go"]}),
+        json!({"Dir": target.parent(), "ImportPath": "example.test/dep", "Name": "dep", "GoFiles": ["pair.go"]}),
+    );
+    let mut session = Session::start(&project);
+    session.open(&origin, text);
+    let engine = &mut session.running().engine;
+    let workspace =
+        Workspace::from_test_listing(std::slice::from_ref(&project.root), &listing, false);
+    assert!(engine.install_workspace(engine.workspace_load(), workspace));
+    session.request(1, GotoDefinition::METHOD, position(&origin, 2, 55));
+    session.finish_searches();
+    assert_eq!(
+        session.reply(1).result.as_ref().unwrap(),
+        &json!({
+            "uri": path_uri(&target).unwrap(),
+            "range": {"start": {"line": 2, "character": 26}, "end": {"line": 2, "character": 29}}
+        })
+    );
+}
+
+#[test]
 fn idle_test_view_install_does_not_invalidate_a_semantic_tokens_read() {
     let (result, _) = query_during_idle_test_view_install(
         SemanticTokensFullRequest::METHOD,

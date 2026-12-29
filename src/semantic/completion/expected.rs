@@ -118,7 +118,7 @@ enum MemoKind {
         Option<Box<MemoType>>,
     ),
     Inline(PathBuf, SameArc<InlineType>, MemoSubstitutions),
-    Parameter(usize),
+    Parameter(usize, Option<Box<MemoType>>),
 }
 
 type MemoSubstitutions = Vec<(String, Option<MemoType>)>;
@@ -207,7 +207,13 @@ impl MemoType {
                 SameArc(Arc::clone(shape)),
                 substitutions(values),
             ),
-            TypeKind::Parameter(index) => MemoKind::Parameter(*index),
+            TypeKind::Parameter(index) => MemoKind::Parameter(
+                *index,
+                ty.parameter_constraint
+                    .as_deref()
+                    .map(Self::new)
+                    .map(Box::new),
+            ),
         };
         Self {
             package: ty.package.id().to_owned(),

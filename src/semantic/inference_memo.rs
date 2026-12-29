@@ -448,7 +448,11 @@ impl PartialEq for ExactType<'_, '_> {
                     && Arc::ptr_eq(ak, bk)
                     && substitution_types(as_).eq(substitution_types(bs))
             }
-            (TypeKind::Parameter(a), TypeKind::Parameter(b)) => a == b,
+            (TypeKind::Parameter(left), TypeKind::Parameter(right)) => {
+                left == right
+                    && a.parameter_constraint.as_deref().map(ExactType)
+                        == b.parameter_constraint.as_deref().map(ExactType)
+            }
             _ => false,
         }
     }
@@ -494,7 +498,13 @@ impl Hash for ExactType<'_, '_> {
                 Arc::as_ptr(shape).hash(state);
                 hash_types(substitution_types(substitutions), state);
             }
-            TypeKind::Parameter(index) => index.hash(state),
+            TypeKind::Parameter(index) => {
+                index.hash(state);
+                ty.parameter_constraint
+                    .as_deref()
+                    .map(ExactType)
+                    .hash(state);
+            }
         }
     }
 }
@@ -578,7 +588,9 @@ fn type_heap_weight(value: &TypeIdentity<'_>) -> usize {
                 + crate::symbols::InlineType::shared_heap_weight(shape)
                 + substitutions_heap_weight(substitutions)
         }
-        TypeKind::Parameter(_) => 0,
+        TypeKind::Parameter(_) => value.parameter_constraint.as_ref().map_or(0, |constraint| {
+            size_of::<TypeIdentity<'_>>() + type_heap_weight(constraint)
+        }),
     };
     kind + value
         .type_parameter_name
@@ -783,6 +795,17 @@ mod tests {
             id(&file.with_file_name("other.go"), &signature, &only_t)
         );
         assert_ne!(absent_u, id(&file, &signature, &pointer_t));
+
+        let mut parameter = TypeIdentity::new(package, TypeKind::Parameter(17), 0);
+        parameter.type_parameter_name = Some("P".into());
+        let opaque = vec![("T".to_owned(), Some(parameter.clone()))];
+        parameter.parameter_constraint = Some(Arc::new(TypeIdentity::named(package, "Reader")));
+        let constrained = vec![("T".to_owned(), Some(parameter))];
+        assert_ne!(
+            id(&file, &signature, &opaque),
+            id(&file, &signature, &constrained)
+        );
+        assert!(substitutions_heap_weight(&opaque) < substitutions_heap_weight(&constrained));
     }
 
     #[test]
